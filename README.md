@@ -1,4 +1,4 @@
-# MotorStorm: PC-ific Rift
+# MotorStorm: PCific Rift
 
 **Mud. Volcanoes. Native x64.**
 
@@ -19,16 +19,31 @@ It boots, it loads races, and you can drive a full race at a steady 30 fps.
 - ✅ Boots to the front-end menus on D3D12
 - ✅ Races load (~10 s) and are drivable with a pad or keyboard
 - ✅ In-race rendering: sky, water, tyre tracks, shadows, decals, HUD and exposure fixed
-- ✅ Performance: ~28-30 fps in races at the game's native 30 fps cap
+- ✅ Performance: a steady 30 fps (the game's native cap) on the 8 tracks tested so far, with
+  only a brief dip in the first seconds of a race
 - ✅ Mods and cheats, with an in-game menu
-- 🚧 Optional 60 fps mode: ~55-56 fps on average and close to 60 most of the time, but it
-  still dips in busy parts of a race and the camera can stutter
-- 🚧 Audio polish, remaining visual glitches
-- ❌ Not fully playable yet
+- 🚧 Optional 60 fps mode: ~50-59 fps on average depending on the track, but not steady yet.
+  The start of a race is the weakest part, and the camera can stutter
 
 Frame rates above were measured on a high-end PC: Intel Core i9-14900K, NVIDIA GeForce
 RTX 4070, 64 GB DDR4-2133, Windows 11, at 1280x720. The recomp is mostly CPU-bound (PPU and SPU
 code run on the host CPU), so slower CPUs will see lower numbers.
+
+### System requirements
+
+*These are for the current build. I'm still actively optimising, so they should come down
+in future releases.*
+
+- **Processor:** this is what matters most. You want a recent, fast desktop processor from
+  Intel or AMD with a boost speed of around 5 GHz or more (the "max turbo" or "boost"
+  figure on its spec sheet), and at least 6 cores, or 4 cores with hyper-threading. A fast
+  processor with fewer cores beats a slow one with lots of cores.
+- **Graphics card:** almost anything works, as long as it supports DirectX 12. A better
+  graphics card won't make the game run faster.
+- **Older processors:** the race still runs fine, but the first few seconds can feel a
+  little sluggish.
+- **Too slow a processor:** the whole game plays in slow motion, because it was built to run
+  at an exact speed and slows down with your frame rate instead of skipping frames.
 
 ### Screenshots
 
@@ -42,16 +57,22 @@ All shots are taken straight from the D3D12 backbuffer at 1280x720.
 
 ### Recent progress
 
+- Tested 8 of the game's 16 tracks: Kanaloa Bay, Sugar Rush, Mudslide, Cascade Falls, Beachcomber,
+  Colossus Canyon, Caldera Ridge and Badlands. 30 fps holds on every one and they all look right
+- 60 fps per track: best on Caldera Ridge and Badlands (~59), hardest on Colossus Canyon (~50)
+- A small 60 fps gain from faster hand-off of the game's background jobs
+- Worked out the system requirements above by limiting the game to fewer or slower cores
+  on the test PC
+
+#### Earlier
+
 - Mods: change tracks, textures and trees, add cheats, or write your own (see [Mods](#mods))
 - A launcher to pick your mods, cheats, screen, 30 or 60 fps, and volume before you play
 - Fixed the strange pale patches of sand near the Kanaloa Bay sign
 - Water splashes no longer turn into dark squares
 - Less stutter at the start of a race, especially from the second time you play
 - 60 fps mode is up from ~52 to ~55-56 fps on average, and most of the time it sits at
-  58-59 fps. A steady 60 is the next goal
-
-#### Earlier
-
+  58-59 fps
 - Race frame rate up from ~10-17 fps to ~30 fps: SPURS contention fix, MFC lookup cache,
   double-buffered draw batching, PSO/SRV/texture-environment caches, vertex program
   hash cache and bulk upload, SIMD vertex decode
@@ -101,7 +122,6 @@ Some example mods to try:
 - **Autumn jungle**: the palms and plants turn orange
 - **Tall palms**: palm trees grow 2.5 times taller
 - **Trainer**: infinite boost, super speed and a turbo burst
-- **Stopwatch**: time your laps with F7 and F8
 
 ---
 
