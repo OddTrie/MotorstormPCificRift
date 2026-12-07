@@ -33,6 +33,9 @@ Frame rates above were measured on a high-end PC: Intel Core i9-14900K, NVIDIA G
 RTX 4070, 64 GB DDR4-2133, Windows 11, at 1280x720. The recomp is mostly CPU-bound (PPU and SPU
 code run on the host CPU), so slower CPUs will see lower numbers.
 
+**Steam Deck:** about 22-24 fps on average in a race (lows around 16), at the default
+settings. It's playable, but below the game's 30 fps target; the Deck's CPU is the limit.
+
 ### System requirements
 
 *These are for the current build. I'm still actively optimising, so they should come down
@@ -59,43 +62,6 @@ in future releases.*
 
 All shots are taken straight from the D3D12 backbuffer at 1280x720.
 
-### Recent progress
-
-- Tested all 16 tracks: Kanaloa Bay, Sugar Rush, Mudslide, Cascade Falls, Beachcomber,
-  Colossus Canyon, Caldera Ridge, Badlands, The Edge, Paradise Beach, The Rift, Scorched,
-  Razorback, Rain God Spires, Wildfire and Riptide. 30 fps holds on every one
-- Fixed the bright blue distant trees and hillsides on The Rift
-- 60 fps per track: best on Caldera Ridge and Badlands (~59), hardest on Colossus Canyon (~50)
-- A small 60 fps gain from faster hand-off of the game's background jobs
-- Worked out the system requirements above by limiting the game to fewer or slower cores
-  on the test PC
-
-#### Earlier
-
-- Mods: change tracks, textures and trees, add cheats, or write your own (see [Mods](#mods))
-- A launcher to pick your mods, cheats, screen, 30 or 60 fps, and volume before you play
-- Fixed the strange pale patches of sand near the Kanaloa Bay sign
-- Water splashes no longer turn into dark squares
-- Less stutter at the start of a race, especially from the second time you play
-- 60 fps mode is up from ~52 to ~55-56 fps on average, and most of the time it sits at
-  58-59 fps
-- Race frame rate up from ~10-17 fps to ~30 fps: SPURS contention fix, MFC lookup cache,
-  double-buffered draw batching, PSO/SRV/texture-environment caches, vertex program
-  hash cache and bulk upload, SIMD vertex decode
-- Optional 60 fps mode (game speed stays correct): profile-guided build, native SPU
-  rounding helpers, hardware FMA and VMX paths
-- Race HUD font sizing fixed (lap timer, position and boost readouts)
-- Keyboard controls: W/S accelerate/brake, A/D steer, Space boost, Esc pause
-- Water spray no longer renders as squares (DXT block un-rotation), 3D shadow textures,
-  particle shadows fixed
-- Experimental internal resolution scaling (up to 4x), still has cropping issues
-- Race loads cut from ~4 min to ~10 s (real lwcond wake-ups instead of polling)
-- Race intro no longer white: small luminance targets are clipped correctly, so auto-exposure works
-- sRGB output encode and per-texture sRGB degamma, matching the RSX: no more washed-out scenes
-- Fixed the shoreline seam, cyan water glow, white sky while driving, edge streaks, flicker and see-through tyre tracks
-- Vehicle shadow blobs no longer draw as boxes (depth-to-colour copy, depth bounds, decal-edge clip)
-- Fixed a driving crash in the SPU-filled command FIFO
-
 ## What you need
 
 Your own legally dumped copy of the game (BCES00129). This repo contains **no game
@@ -118,8 +84,6 @@ It then builds the game on your PC: it decrypts the EBOOT with the official RPCS
 that it is the tested version, recompiles the code and compiles it. This needs about
 12 GB of free space, and the first build takes a while. The installers contain no game
 files.
-
-On the Steam Deck the game currently runs at about 25-28 fps.
 
 ## Launcher
 
