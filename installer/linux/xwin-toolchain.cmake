@@ -1,0 +1,27 @@
+# Cross-compiles the Windows game on Linux: clang-cl + lld-link against the MSVC CRT and Windows SDK
+# that xwin downloads (Microsoft's license, accepted by the player in install.sh). The .exe runs
+# under Proton or Wine. build_game.sh sets XWIN (the splat folder) and the tool paths.
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(XWIN "$ENV{XWIN}")
+set(CMAKE_C_COMPILER "$ENV{CLANG_CL}")
+set(CMAKE_CXX_COMPILER "$ENV{CLANG_CL}")
+set(CMAKE_LINKER "$ENV{LLD_LINK}")
+set(CMAKE_RC_COMPILER "$ENV{LLVM_RC}")
+set(CMAKE_AR "$ENV{LLVM_LIB}")
+if(DEFINED ENV{LLVM_MT} AND NOT "$ENV{LLVM_MT}" STREQUAL "")
+    set(CMAKE_MT "$ENV{LLVM_MT}")
+endif()
+set(_inc "--target=x86_64-pc-windows-msvc -fuse-ld=lld-link \"/imsvc${XWIN}/crt/include\" \"/imsvc${XWIN}/sdk/include/ucrt\" \"/imsvc${XWIN}/sdk/include/um\" \"/imsvc${XWIN}/sdk/include/shared\" \"/imsvc${XWIN}/sdk/include/winrt\"")
+set(CMAKE_C_FLAGS_INIT "${_inc}")
+set(CMAKE_CXX_FLAGS_INIT "${_inc}")
+set(CMAKE_RC_FLAGS_INIT "\"-I${XWIN}/sdk/include/um\" \"-I${XWIN}/sdk/include/shared\" \"-I${XWIN}/crt/include\"")
+set(_lib "\"/libpath:${XWIN}/crt/lib/x86_64\" \"/libpath:${XWIN}/sdk/lib/um/x86_64\" \"/libpath:${XWIN}/sdk/lib/ucrt/x86_64\"")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "${_lib}")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "${_lib}")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "${_lib}")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+# xwin ships only the release CRT (no msvcrtd.lib): build CMake's checks and the game against it.
+set(CMAKE_TRY_COMPILE_CONFIGURATION Release)
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+cmake_policy(SET CMP0091 NEW)

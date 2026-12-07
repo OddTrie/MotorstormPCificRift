@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Builds MotorStorm PCific Rift on Linux from the player's own disc (install.sh runs it, and so
+# does "launch.sh --rebuild"). Nothing from the game ships with the installer:
+#   1. EBOOT.elf: the player's own (--eboot), or the disc's EBOOT.BIN decrypted with the official
+#      RPCS3 AppImage (downloaded, run with --decrypt, then deleted). Checked against SHA-256.
+#   2. The disc tree (the game's data) (PS3_GAME only) is copied from a .iso into game/disc, or used in place.
+#   3. Lifts the SPU and PPU code (installer/common/regen_*.py).
+#   4. Cross-builds the Windows .exe with clang-cl/lld-link against xwin's CRT and SDK.
+# Prints "STEP text" and "PROGRESS n".
+#
+#   build_game.sh [--disc <folder|.iso|PS3_DISC.SFB>] [--eboot <EBOOT.elf>] [--background] [--clean-tools]
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+EBOOT_SHA=bbb7fe2545e54847483439f59cda54e907db23a111d7afe9a1b655624886b287
+RPCS3_API=https://api.github.com/repos/RPCS3/rpcs3-binaries-linux/releases/latest
+XWIN_API=https://api.github.com/repos/Jake-Shadle/xwin/releases/latest
+DISC="" EBOOT="" BG=0; CLEAN_TOOLS=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --disc) DISC="$2"; shift 2 ;;
+        --eboot) EBOOT="$2"; shift 2 ;;
+        --background) BG=1; shift ;;
+        --clean-tools) CLEAN_TOOLS=1; shift ;;
+        *) echo "Unknown option $1" >&2; exit 2 ;;
+    esac
+done
+step() { echo "STEP $1"; echo "PROGRESS $2"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+WORK="$ROOT/installer/work"; mkdir -p "$WORK" "$ROOT/game"
+if [ "$BG" = 1 ]; then renice -n 10 $$ >/dev/null 2>&1 || true; fi
+
+# ---- Tools from the distro (install.sh lists the packages)
+need() { local c; for c in "$@"; do if command -v "$c" >/dev/null 2>&1; then command -v "$c"; return 0; fi; done; return 1; }
+llvm() { need "$1" "$1-22" "$1-21" "$1-20" "$1-19" "$1-18" "$1-17" "$1-16" "$1-15" "$1-14"; }
+PY=$(need python3) || die "python3 is missing"
+# Downloads and unpacking: curl/wget/tar when present, else Python's standard library (pytools.py),
+# so any distro works without installing packages.
+PYT="$ROOT/installer/linux/pytools.py"
+http() {
+    if need curl >/dev/null; then curl -fsSL --retry 3 -H "User-Agent: recomp-installer" "$1"
+    elif need wget >/dev/null; then wget -q --tries=3 --header="User-Agent: recomp-installer" -O - "$1"
+    else "$PY" -I "$PYT" get "$1"; fi
+}
+fetch() { http "$1" > "$2"; }
+# untar <archive> <dir>: drops the archive's top folder; Python handles .xz when tar can't.
+untar() { tar -xf "$1" -C "$2" --strip-components=1 2>/dev/null || { rm -rf "${2:?}"/*; "$PY" -I "$PYT" untar "$1" "$2" 1; }; }
+# latest_asset <owner/repo> <regex>: download URL of a release asset from GitHub's latest release.
+latest_asset() {
+    http "https://api.github.com/repos/$1/releases/latest" | "$PY" -I -c "
+import json, re, sys
+for a in json.load(sys.stdin)['assets']:
+    if re.fullmatch(sys.argv[1], a['name']):
+        print(a['browser_download_url']); break" "$2"
+}
+# cmake and ninja: the distro's, else the official builds in tools/ (Steam Deck has neither and a
+# read-only system).
+PATH="$ROOT/tools/cmake/bin:$ROOT/tools/ninja:$PATH"; export PATH
+if ! need cmake >/dev/null; then
+    step "Downloading CMake" 1
+    URL=$(latest_asset Kitware/CMake 'cmake-[0-9.]+-linux-x86_64\.tar\.gz') && [ -n "$URL" ] || die "No CMake release found."
+    rm -rf "$ROOT/tools/cmake.tmp"; mkdir -p "$ROOT/tools/cmake.tmp"
+    fetch "$URL" "$WORK/cmake.tgz" && untar "$WORK/cmake.tgz" "$ROOT/tools/cmake.tmp" || die "Could not download CMake."
+    rm -f "$WORK/cmake.tgz"
+    rm -rf "$ROOT/tools/cmake"; mv "$ROOT/tools/cmake.tmp" "$ROOT/tools/cmake"
+fi
+if ! need ninja >/dev/null; then
+    step "Downloading Ninja" 1
+    URL=$(latest_asset ninja-build/ninja 'ninja-linux\.zip') && [ -n "$URL" ] || die "No Ninja release found."
+    mkdir -p "$ROOT/tools/ninja"; fetch "$URL" "$WORK/ninja.zip"
+    "$PY" -I -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract('ninja', sys.argv[2])" "$WORK/ninja.zip" "$ROOT/tools/ninja" \
+        || die "Could not unpack Ninja."
+    chmod +x "$ROOT/tools/ninja/ninja"; rm -f "$WORK/ninja.zip"
+fi
+CMAKE=$(need cmake) || die "cmake is missing"
+# Microsoft's current C++ library needs Clang 19+. Older distros (Ubuntu 22.04: 15, 24.04: 18) get
+# LLVM's own official Linux release in tools/llvm (downloaded once, about 1 GB unpacked).
+cver() { "$1" --version 2>/dev/null | sed -n 's/.*version \([0-9]*\).*/\1/p' | head -n1; }
+SYS_CLANG=$(llvm clang) || SYS_CLANG=""
+if [ -x "$ROOT/tools/llvm/bin/clang" ] || [ -z "$SYS_CLANG" ] || [ "$(cver "$SYS_CLANG")" -lt 19 ]; then
+    if [ ! -x "$ROOT/tools/llvm/bin/clang" ]; then
+        step "Downloading LLVM (this distro's clang is older than 19)" 1
+        URL=$(latest_asset llvm/llvm-project 'LLVM-[0-9.]+-Linux-X64\.tar\.xz') || URL=""
+        [ -n "$URL" ] || die "No LLVM Linux release found."
+        rm -rf "$WORK/llvm" "$ROOT/tools/llvm.tmp"; mkdir -p "$WORK/llvm" "$ROOT/tools/llvm.tmp"
+        fetch "$URL" "$WORK/llvm/llvm.tar.xz"
+        untar "$WORK/llvm/llvm.tar.xz" "$ROOT/tools/llvm.tmp" || die "Could not unpack LLVM."
+        rm -rf "$WORK/llvm" "$ROOT/tools/llvm"; mv "$ROOT/tools/llvm.tmp" "$ROOT/tools/llvm"
+    fi
+    PATH="$ROOT/tools/llvm/bin:$PATH"; export PATH
+fi
+CLANG_CL=$(llvm clang-cl) || {
+    # Some distros (Ubuntu 22.04) ship clang without the clang-cl name; the driver picks its mode from it.
+    CLANG=$(llvm clang) || die "clang is missing"
+    mkdir -p "$WORK/bin"; ln -sf "$(realpath "$CLANG")" "$WORK/bin/clang-cl"; CLANG_CL="$WORK/bin/clang-cl"; }
+LLD_LINK=$(llvm lld-link) || die "lld-link is missing"
+LLVM_RC=$(llvm llvm-rc) || die "llvm-rc is missing"
+LLVM_LIB=$(llvm llvm-lib) || die "llvm-lib is missing"
+LLVM_MT=$(llvm llvm-mt) || LLVM_MT=""
+PROFDATA=$(llvm llvm-profdata) || PROFDATA=""
+export CLANG_CL LLD_LINK LLVM_RC LLVM_LIB LLVM_MT
+# The first asset of a GitHub release whose name matches a regex.
+latest() {
+    http "$1" | "$PY" -I -c "
+import json, re, sys
+for a in json.load(sys.stdin)['assets']:
+    if re.search(sys.argv[1], a['name']):
+        print(a['browser_download_url']); break" "$2"
+}
+
+# ---- Disc
+if [ -n "$DISC" ]; then
+    [ -e "$DISC" ] || die "Disc not found: $DISC"
+    DISC="$(realpath "$DISC")"
+    # A file in the disc folder (PS3_DISC.SFB at its root) stands for the folder.
+    if [ -f "$DISC" ] && [[ "${DISC,,}" != *.iso ]]; then DISC="$(dirname "$DISC")"; fi
+    echo "$DISC" > "$ROOT/disc.txt"
+elif [ -f "$ROOT/disc.txt" ]; then DISC="$(head -n1 "$ROOT/disc.txt")"; fi
+TREE="$DISC"
+COPY="$ROOT/game/disc"
+if [ -d "$COPY/PS3_GAME/USRDIR" ]; then
+    # Already copied out of an .iso earlier: the image is no longer needed (it may be deleted).
+    TREE="$COPY"
+elif [ -f "$DISC" ]; then
+    # Only PS3_GAME (the game's data) is kept. PS3_UPDATE (Sony's console firmware) is skipped.
+    step "Copying the game data out of the disc image" 1
+    rm -rf "$COPY.tmp"; mkdir -p "$COPY.tmp"
+    if need bsdtar >/dev/null; then bsdtar -xf "$DISC" -C "$COPY.tmp" PS3_GAME
+    elif need 7z >/dev/null; then 7z x -y "-o$COPY.tmp" "$DISC" "PS3_GAME" -r >/dev/null
+    else "$PY" -I "$PYT" iso "$DISC" "$COPY.tmp" PS3_GAME; fi
+    [ -d "$COPY.tmp/PS3_GAME/USRDIR" ] || die "The .iso holds no PS3_GAME folder (it must be a decrypted image)."
+    rm -rf "$COPY"; mv "$COPY.tmp" "$COPY"
+    echo "The game data is now in $COPY. You can delete $DISC to get the space back."
+    TREE="$COPY"
+fi
+[ -n "$TREE" ] || die "No disc given (--disc)."
+[ "$(basename "$TREE")" = PS3_GAME ] && TREE="$(dirname "$TREE")"
+[ -d "$TREE/PS3_GAME/USRDIR" ] || die "$TREE holds no PS3_GAME/USRDIR. Pick the disc folder or a decrypted .iso."
+# launch.sh reads the disc tree from here.
+echo "$TREE" > "$ROOT/game/disc_tree.txt"
+
+# ---- EBOOT.elf
+ELF="$ROOT/game/EBOOT.elf"
+ok_eboot() { [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$EBOOT_SHA" ]; }
+if [ -f "$ELF" ] && ok_eboot "$ELF"; then
+    step "Game executable already present" 3
+elif [ -n "$EBOOT" ]; then
+    step "Checking your EBOOT.elf" 3
+    ok_eboot "$EBOOT" || die "That EBOOT.elf is not the BCES00129 (Europe) executable this port is built from."
+    cp "$EBOOT" "$ELF"
+else
+    BIN="$TREE/PS3_GAME/USRDIR/EBOOT.BIN"
+    [ -f "$BIN" ] || die "$BIN not found."
+    DEC="$WORK/decrypt"; rm -rf "$DEC"; mkdir -p "$DEC/home"; cp "$BIN" "$DEC/EBOOT.BIN"
+    step "Downloading RPCS3 to decrypt EBOOT.BIN" 2
+    URL=$(latest "$RPCS3_API" '\.AppImage$') || URL=""
+    [ -n "$URL" ] || die "No RPCS3 Linux build found."
+    fetch "$URL" "$DEC/rpcs3.AppImage"; chmod +x "$DEC/rpcs3.AppImage"
+    # Unpacked rather than mounted: no FUSE needed (the Steam Deck and containers may lack it).
+    (cd "$DEC" && ./rpcs3.AppImage --appimage-extract >/dev/null)
+    step "Decrypting EBOOT.BIN" 3
+    (cd "$DEC" && QT_QPA_PLATFORM=offscreen HOME="$DEC/home" XDG_CONFIG_HOME="$DEC/home/.config" \
+        ./squashfs-root/AppRun --decrypt "$DEC/EBOOT.BIN" >"$WORK/decrypt.log" 2>&1) || true
+    OUT=$(find "$DEC" -name EBOOT.elf -print -quit)
+    [ -n "$OUT" ] || die "RPCS3 did not write EBOOT.elf (installer/work/decrypt.log)."
+    ok_eboot "$OUT" || die "The decrypted EBOOT is not the BCES00129 (Europe) executable this port is built from."
+    cp "$OUT" "$ELF"; rm -rf "$DEC"
+fi
+
+# ---- Lift
+step "Writing the MP3 decoder stand-in" 4
+mkdir -p "$ROOT/fw_hle/dev_flash/sys/external"
+"$PY" -I "$ROOT/tools/make_flashmp3_stub.py" "$ROOT/fw_hle/dev_flash/sys/external/flashMP3.pic"
+COMMON="$ROOT/installer/common"; SDK="$ROOT/ps3recomp-v0.18.0-win-x64/tools"
+step "Lifting the SPU code" 5
+"$PY" -I "$COMMON/regen_spu.py" "$ROOT" "$ELF" "$SDK"
+echo "PROGRESS 10"
+"$PY" -I "$COMMON/regen_ppu.py" "$ROOT" "$ELF" "$SDK" "$ROOT/ps3recomp/tools"
+echo "PROGRESS 25"
+
+# ---- Microsoft's CRT and Windows SDK (xwin; the player accepted Microsoft's license in install.sh)
+export XWIN="$ROOT/tools/xwin"
+if [ ! -d "$XWIN/sdk/include" ]; then
+    step "Downloading the Windows SDK and C runtime (xwin)" 25
+    URL=$(latest "$XWIN_API" 'x86_64-unknown-linux-musl\.tar\.gz$') || URL=""
+    [ -n "$URL" ] || die "No xwin build found."
+    rm -rf "$WORK/xwin"; mkdir -p "$WORK/xwin"
+    fetch "$URL" "$WORK/xwin/xwin.tgz"; tar -xzf "$WORK/xwin/xwin.tgz" -C "$WORK/xwin" 2>/dev/null \
+        || "$PY" -I "$PYT" untar "$WORK/xwin/xwin.tgz" "$WORK/xwin"
+    X=$(find "$WORK/xwin" -name xwin -type f -print -quit)
+    "$X" --accept-license --cache-dir "$WORK/xwin/cache" splat --output "$XWIN" >"$WORK/xwin.log" 2>&1 \
+        || die "xwin failed (installer/work/xwin.log)"
+    rm -rf "$WORK/xwin"
+fi
+
+# ---- Configure
+AVX=OFF
+if grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo; then AVX=ON; fi
+CORES=$(nproc); RAM=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 ))
+# The lifted files are ~150k lines each; clang needs ~3 GB per job on them.
+JOBS=$(( RAM / 3 )); [ "$JOBS" -gt "$CORES" ] && JOBS=$CORES; [ "$JOBS" -lt 1 ] && JOBS=1
+if [ "$BG" = 1 ] && [ "$JOBS" -gt 1 ]; then JOBS=$(( JOBS / 2 )); fi
+# The profile comes from a newer LLVM than some distros ship; use it only if this LLVM reads it.
+PGO=(-DPORT_PROFILE_MODE=OFF)
+if [ -n "$PROFDATA" ] && "$PROFDATA" show "$COMMON/game.profdata" >/dev/null 2>&1; then
+    PGO=(-DPORT_PROFILE_MODE=USE "-DPORT_PROFILE_DATA=$COMMON/game.profdata")
+fi
+step "Configuring the build ($JOBS jobs, AVX2 $AVX)" 26
+B="$ROOT/build"
+"$CMAKE" -S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port \
+    "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY" \
+    -DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$AVX -DPORT_PPU_FMA=$AVX -DPORT_PPU_VMX_FMA4=$AVX -DPORT_THINLTO_SPU=ON \
+    -DPORT_SPU_NATIVE_RZ=$AVX -DPORT_SPU_ASSUME_RZ=$AVX -DPORT_SPU_HASWELL_TUNE=$AVX "${PGO[@]}" \
+    >"$WORK/configure.log" 2>&1 || { tail -n 30 "$WORK/configure.log"; die "Configuring the build failed (installer/work/configure.log)"; }
+
+# ---- Build: ninja's [n/total] becomes PROGRESS 27..99
+step "Compiling (this is the long part)" 27
+: > "$WORK/build.log"
+set +e
+"$CMAKE" --build "$B" -j "$JOBS" --target MotorStormPR 2>&1 | {
+    LAST=-1
+    while IFS= read -r l; do
+        echo "$l" >> "$WORK/build.log"
+        if [[ "$l" =~ ^\[([0-9]+)/([0-9]+)\] ]]; then
+            P=$(( 27 + 72 * BASH_REMATCH[1] / BASH_REMATCH[2] ))
+            if [ "$P" != "$LAST" ]; then echo "PROGRESS $P"; LAST=$P; fi
+        elif [[ "$l" =~ error|FAILED ]]; then echo "$l"; fi
+    done
+}
+RC=${PIPESTATUS[0]}
+set -e
+[ "$RC" = 0 ] && [ -f "$B/MotorStormPR.exe" ] || die "The build failed (installer/work/build.log)"
+# Online: the EOS credentials go next to the exe (the SDK DLL is copied there by the build).
+[ -f "$ROOT/eos.ini" ] && cp -f "$ROOT/eos.ini" "$B/"
+if [ "$CLEAN_TOOLS" = 1 ]; then
+    step "Removing the downloaded build tools" 99
+    rm -rf "$ROOT/tools/llvm" "$ROOT/tools/xwin" "$ROOT/tools/cmake" "$ROOT/tools/ninja"
+    echo "Build tools removed. A future update or rebuild downloads them again."
+fi
+step "Done" 100

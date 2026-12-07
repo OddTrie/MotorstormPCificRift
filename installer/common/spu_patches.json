@@ -1,0 +1,78 @@
+{
+ "spu_0002_at_00F88780/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../edgezlib_hle.h\""
+   ]
+  ],
+  [
+   7007,
+   [
+    "        { int ezm = edgezlib_hle_mode(); if (ezm == 1) { edgezlib_inflate_fast_ls(ctx->ls, ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0]); SPU_RET(ctx); } if (ezm == 2) edgezlib_validate_begin(ctx); }"
+   ]
+  ],
+  [
+   7420,
+   [
+    "        if (edgezlib_hle_mode() == 2) edgezlib_validate_end(ctx);"
+   ]
+  ]
+ ],
+ "jobmod_e8d076563401_e0F90/spu_recomp.c": [
+  [
+   251,
+   [
+    "/* HAND PATCH (not lifter output): SPU_IDIOM_COPY. 0x4310 is a 32-byte-per-",
+    " * iteration word copy LS[r22..r24) <- LS[r23..) (lqd/rotqby/cwd/shufb/stqd),",
+    " * 0xC000 bytes per call, ~8% of lane time. With both ranges word-aligned,",
+    " * disjoint and inside LS, it is a plain byte copy: do all but the last",
+    " * iteration with memcpy and let the lifted loop run the last one, so every",
+    " * register ends exactly as the lifted code leaves it. LS stores have no side",
+    " * effects beyond the diagnostics gated by g_spu_ls_rdiag/wdiag, so it is",
+    " * skipped while either is armed. =1 on, =2 verify (full lifted loop, compare",
+    " * against the memcpy result, report mismatches). Default off. */",
+    "static int s_idiom_copy_4310 = -1;",
+    "static unsigned s_idiom_verify_n, s_idiom_verify_bad;"
+   ]
+  ],
+  [
+   252,
+   [
+    "        uint8_t* idiom_ref = NULL; uint32_t idiom_d = 0, idiom_n = 0;",
+    "        if (s_idiom_copy_4310 < 0) {",
+    "            const char* e = getenv(\"SPU_IDIOM_COPY\");",
+    "            s_idiom_copy_4310 = e ? atoi(e) : 1; /* default on 2026-11-28 */",
+    "        }",
+    "        if (s_idiom_copy_4310 && g_spu_ls_rdiag == 0 && g_spu_ls_wdiag == 0) {",
+    "            const uint32_t s = ctx->gpr[23]._u32[0], d = ctx->gpr[22]._u32[0];",
+    "            const uint32_t n = ctx->gpr[24]._u32[0] - d;",
+    "            if (((s | d) & 3u) == 0 && (n & 31u) == 0 && n >= 64 && n <= 0x40000u &&",
+    "                s <= 0x40000u - n && d <= 0x40000u - n && (s + n <= d || d + n <= s)) {",
+    "                if (s_idiom_copy_4310 == 2) {",
+    "                    idiom_ref = (uint8_t*)malloc(n);",
+    "                    if (idiom_ref) { memcpy(idiom_ref, ctx->ls + s, n); idiom_d = d; idiom_n = n; }",
+    "                } else {",
+    "                    const uint32_t m = n - 32;",
+    "                    memcpy(ctx->ls + d, ctx->ls + s, m);",
+    "                    for (int i = 0; i < 4; i++) { ctx->gpr[23]._u32[i] += m; ctx->gpr[22]._u32[i] += m; }",
+    "                }",
+    "            }",
+    "        }"
+   ]
+  ],
+  [
+   314,
+   [
+    "        if (idiom_ref) {",
+    "            const int bad = memcmp(idiom_ref, ctx->ls + idiom_d, idiom_n) != 0;",
+    "            unsigned k = ++s_idiom_verify_n; if (bad) ++s_idiom_verify_bad;",
+    "            if (bad || (k & (k - 1)) == 0)",
+    "                fprintf(stderr, \"[idiom-4310] verify #%u n=0x%X %s (bad so far %u)\\n\",",
+    "                        k, idiom_n, bad ? \"MISMATCH\" : \"ok\", s_idiom_verify_bad);",
+    "            free(idiom_ref);",
+    "        }"
+   ]
+  ]
+ ]
+}
