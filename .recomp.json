@@ -5,10 +5,10 @@
   "type": "recomp",
   "original": { "region": "Europe", "revision": "01.01", "serial": "BCES00129" },
   "project": "MotorStorm: PCific Rift",
-  "status": "in-progress",
-  "targets": ["Windows"],
+  "status": "released",
+  "targets": ["Windows", "Linux", "Steam Deck"],
   "toolchain": "Ps3recomp",
   "approach": "Static recompilation of PPU and SPU code to C/C++, D3D12 RSX backend",
-  "tags": ["racing", "ps3", "d3d12", "spu", "mods"],
-  "notes": "Full races are drivable at a steady 30 fps on Windows (8 of 16 tracks tested), with an optional 60 fps mode, a launcher and Lua mods. PPU fully recompiled, SPU jobs and SPURS workloads lifted. No game data in the repo: bring your own dump."
+  "tags": ["racing", "ps3", "d3d12", "spu", "mods", "widescreen"],
+  "notes": "Released for Windows and Linux / Steam Deck: the installer builds the game on the player's PC from their own disc. All 16 tracks run at a steady 30 fps on a fast desktop CPU, with an optional 60 fps mode (not steady yet), ultrawide support, a launcher, an in-game settings page and Lua mods. Steam Deck runs at about 22-24 fps. PPU fully recompiled, SPU jobs and SPURS workloads lifted. No game data in the repo: bring your own dump."
 }

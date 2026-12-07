@@ -8,7 +8,7 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.0](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.0)**
+**[Download v0.1.1](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.1)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -45,8 +45,15 @@ in future releases.*
   Intel or AMD with a boost speed of around 5 GHz or more (the "max turbo" or "boost"
   figure on its spec sheet), and at least 6 cores, or 4 cores with hyper-threading. A fast
   processor with fewer cores beats a slow one with lots of cores.
-- **Graphics card:** almost anything works, as long as it supports DirectX 12. A better
-  graphics card won't make the game run faster.
+- **Graphics card:** almost anything works, as long as it supports DirectX 12 (the game
+  needs only its most basic level, feature level 11_0). A better graphics card won't make
+  the game run faster at the default resolution. The oldest cards that can run it:
+  - **NVIDIA:** GeForce GTX 600 series (for example a GTX 650) or newer.
+  - **AMD:** Radeon HD 7000 series (for example an HD 7750) or newer.
+  - **Linux / SteamOS:** Proton needs a newer card: GeForce GTX 900 series or Radeon RX 400
+    series and newer. The Steam Deck works.
+
+  Older cards (GeForce GTX 400/500, Radeon HD 6000 and earlier) aren't supported. The higher resolutions in the launcher (3x and 4x) do need a stronger card.
 - **Older processors:** the race still runs fine, but the first few seconds can feel a
   little sluggish.
 - **Too slow a processor:** the whole game plays in slow motion, because it was built to run
@@ -73,10 +80,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.0-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.1-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.0-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.0-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.1-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.1-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
