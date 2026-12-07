@@ -1,0 +1,4 @@
+name = "Example: tall palms"
+version = "1.0"
+author = "examples"
+description = "Geometry mod: Kanaloa Bay's palm trees grow 2.5x taller. Run build.py first."

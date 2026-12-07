@@ -1,0 +1,4 @@
+name = "Example: autumn jungle"
+version = "1.0"
+author = "examples"
+description = "Texture mod: Kanaloa Bay's palms and plants turn orange. Run build.py first."

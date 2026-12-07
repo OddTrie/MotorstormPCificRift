@@ -1,0 +1,4 @@
+name = "Example: collision check"
+version = "1.0"
+author = "examples"
+description = "Lua memory reads: checks in game that example_tall_palms' stretched collision is loaded. Run build.py first."

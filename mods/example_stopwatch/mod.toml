@@ -1,0 +1,4 @@
+name = "Example: stopwatch"
+version = "1.0"
+author = "examples"
+description = "Lua script: F7 starts/stops a stopwatch, F8 logs splits."

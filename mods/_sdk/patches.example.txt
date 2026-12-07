@@ -1,0 +1,16 @@
+# Example patches.txt -- copy it to mods/<name>/patches.txt and replace the
+# placeholder addresses with real guest addresses. See mods/README.md.
+
+# Always on while the mod is enabled:
+# be32 0x00A1B2C0 0x00000001
+
+[Infinite boost]
+desc = Boost never runs out
+mode = frame
+default = off
+# f32 0x00C0FFEE 1.0
+
+[Some flag]
+desc = Written once; switching it off puts the old bytes back
+# u8    0x00ABCDEF 1
+# bytes 0x00ABCE00 DE AD BE EF
