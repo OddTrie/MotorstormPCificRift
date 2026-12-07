@@ -107,9 +107,11 @@ typedef struct {
     int   sw_bt;
     u8    sw_cnt;
     int   xlayout;                /* generic: Xbox/Android button numbering (A1 B2 X4 Y5 ...) */
+    USHORT vid, pid;
 } PadHidDev;
 
 static PadHidDev s_hid[PAD_HID_MAX];
+static int pad_wheel_claims_hid(USHORT vid, USHORT pid);   /* pad_wheel_win.inc */
 static CRITICAL_SECTION s_hid_list_cs;
 static int s_hid_off;
 
@@ -416,6 +418,7 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
 static int pad_hid_classify(USHORT vid, USHORT pid, const WCHAR* path, USHORT page, USHORT usage)
 {
     if (vid == 0x28DE) return 0;                         /* Valve / Steam virtual */
+    if (pad_wheel_claims_hid(vid, pid)) return 0;        /* read as a wheel (MS_WHEEL=1) */
     if (wcsstr(path, L"IG_") || wcsstr(path, L"ig_")) return 0;   /* XInput pad: read there */
     if (vid == 0x054C) {
         if (pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0) return HK_DS4;
@@ -467,6 +470,7 @@ static void pad_hid_scan(void)
         EnterCriticalSection(&dv->cs);
         wcscpy(dv->path, path);
         dv->kind = kind; dv->h = h;
+        dv->vid = at.VendorID; dv->pid = at.ProductID;
         dv->in_len = caps.InputReportByteLength; dv->out_len = caps.OutputReportByteLength;
         dv->xlayout = 0;
         if (kind == HK_GENERIC) {
@@ -628,6 +632,7 @@ static void pad_poll_hid(void)
     for (int i = 0; i < PAD_HID_MAX; i++) {
         PadHidDev* dv = &s_hid[i];
         if (!dv->live) continue;
+        if (pad_wheel_claims_hid(dv->vid, dv->pid)) continue;   /* claimed by the wheel since */
         while (port < PAD_MAX_HOST_PORTS && s_host_state[port].connected) port++;
         if (port >= PAD_MAX_HOST_PORTS) return;
         PadHostState s;

@@ -6916,6 +6916,7 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
 /* Snapshot the VP constant bank + viewport epilogue for one draw into its
  * vp_cb slot. Runs at record time so every draw keeps the constants that
  * were live when the guest issued it. */
+void rsx_host_hud_scale(float* sx, float* sy);   /* below, with the host overlays */
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -7165,6 +7166,92 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
     }
     if (vs_[2] != 0.0f) { vpx[2] = vs_[2]; vpx[6] = vo_[2]; }
     else                { vpx[2] = 1.0f;   vpx[6] = 0.0f;   }
+    /* 2D overlays on a window not shaped like the frame: blended draws into the
+     * display buffer itself (rt 0, after the post-process composite, which is
+     * not blended) are the HUD and the menus (found with HUD_DIAG in a race:
+     * composite = vs 5 unblended, HUD = vs 7/70 blended, all at rt 0; the HUD's
+     * VP passes attribute 0 straight through as the clip position). Each such
+     * draw keeps its shape (rsx_host_hud_scale) and is pinned by where it sits:
+     * wholly left of centre to the left edge, wholly right to the right edge,
+     * across the middle stays centred; backgrounds and fades fill the window.
+     * On a narrower window the layer stays together in the middle. hud_place
+     * does the same for the host layers. */
+    if (dr && dr->rt_off == 0 && dr->rt_w == 0 && dr->blend) {
+        float sx, sy; rsx_host_hud_scale(&sx, &sy);
+        if (sx < 1.0f || sy < 1.0f) {
+            float mn[2] = { 1e30f, 1e30f }, mx[2] = { -1e30f, -1e30f };
+            int known = 0;
+            if (dr->is_vp && !dr->gpu_vb && s_d3d.vp_vb_mapped && (dr->vmask & 1u) && dr->vertex_count) {
+                const u32 vst = dr->vstride ? dr->vstride : 256;
+                const u8* vb = (const u8*)s_d3d.vp_vb_mapped + (u64)t_batch->vp_parity * VP_VB_BYTES + dr->vb_byte_offset;
+                u32 nv = dr->vertex_count; if (nv > 4096) nv = 4096;
+                for (u32 v = 0; v < nv; v++) {
+                    const float* p = (const float*)(vb + (u64)v * vst);   /* attribute 0 = slot 0 */
+                    const float w = p[3] != 0.0f ? p[3] : 1.0f;
+                    for (int k = 0; k < 2; k++) { const float f = p[k] / w;
+                        if (f < mn[k]) mn[k] = f; if (f > mx[k]) mx[k] = f; }
+                }
+                known = mn[0] <= mx[0];
+            }
+            float s[2] = { sx, sy }, off[2] = { 0.0f, 0.0f };
+            /* Across (nearly) the whole screen in an axis: a background, a
+             * fade or a full-width bar. The menus draw their backdrops a
+             * little inside or outside the edges (a slow zoom), so 90%. */
+            const int full[2] = { known && mn[0] <= -0.9f && mx[0] >= 0.9f, known && mn[1] <= -0.9f && mx[1] >= 0.9f };
+            for (int k = 0; k < 2; k++) {
+                if (s[k] >= 1.0f) continue;
+                if (!known) continue;                                 /* centred */
+                if (full[k]) {                                        /* spans the long axis */
+                    /* Fills the screen both ways: keep its shape and fill
+                     * the window, cropping the short axis (no bars). A bar
+                     * only as long as the screen just gets longer. */
+                    if (full[k ^ 1]) s[k ^ 1] = 1.0f / s[k];
+                    s[k] = 1.0f;
+                    break;
+                }
+                /* Pinned to a side only across: menus stack their rows
+                 * above and below the middle, and pinning those to the top
+                 * and bottom pulls them apart, so a taller window keeps the
+                 * 2D layer together in the middle. */
+                if (k == 1) continue;
+                if (mx[k] < -0.05f) off[k] = -(1.0f - s[k]);          /* left */
+                else if (mn[k] > 0.05f) off[k] = 1.0f - s[k];         /* right */
+            }
+            vpx[0] *= s[0]; vpx[1] *= s[1];
+            vpx[4] = vpx[4] * s[0] + off[0]; vpx[5] = vpx[5] * s[1] + off[1];
+            static int logn = -1; if (logn < 0) logn = getenv("HUD_PLACE_LOG") ? 800 : 0;
+            static u32 seen[1024]; static int nseen = 0; int fresh = 0;
+            if (logn > 0) { const u32 k = (u32)vs_idx * 2654435761u ^ (u32)(int)(mn[0] * 50) * 40503u ^ (u32)(int)(mx[0] * 50) * 69069u
+                                        ^ (u32)(int)(mn[1] * 50) * 1103515245u ^ (u32)(int)(mx[1] * 50) * 22695477u ^ dr->fp_addr;
+                fresh = 1; for (int q = 0; q < nseen; q++) if (seen[q] == k) { fresh = 0; break; }
+                if (fresh && nseen < 1024) seen[nseen++] = k; }
+            if (fresh && logn-- > 0) fprintf(stderr, "[HUDPLACE] f=%llu slot=%u vs=%d fp=%08X vc=%u gvb=%d vm=%X t0=%ux%u known=%d x=(%.3f %.3f) y=(%.3f %.3f) s=(%.3f %.3f) off=(%.3f %.3f)%c",
+                                        (unsigned long long)s_d3d.frame_count, slot, vs_idx, dr->fp_addr, dr->vertex_count, dr->gpu_vb, dr->vmask, dr->tex[0].set ? dr->tex[0].w : 0, dr->tex[0].set ? dr->tex[0].h : 0, known, mn[0], mx[0], mn[1], mx[1], s[0], s[1], off[0], off[1], 10);
+        }
+    }
+    /* HUD_DIAG=<frame>: every draw of that frame, to tell 2D overlay draws apart. */
+    { static long long want = -2;
+      if (want == -2) { const char* e = getenv("HUD_DIAG"); want = e ? atoll(e) : -1; }
+      if (want >= 0 && dr && (long long)s_d3d.frame_count >= want && (long long)s_d3d.frame_count < want + 2) {
+          const float* c = st->vertex_constants[0];
+          fprintf(stderr, "[HUDDIAG] f=%llu slot=%u vs=%d fp=%08X rt=%08X %ux%u blend=%d bk=%08X zs=%llX topo=%u vc=%u ic=%u"
+                          " vps=(%g %g) vpo=(%g %g) c0=(%g %g %g %g) c1=(%g %g %g %g) c3=(%g %g %g %g) t0=%ux%u@%X%c",
+                  (unsigned long long)s_d3d.frame_count, slot, vs_idx, dr->fp_addr, dr->rt_off, dr->rt_w, dr->rt_h,
+                  dr->blend, dr->blend_key, (unsigned long long)dr->zs_key, dr->topology, dr->vertex_count, dr->index_count,
+                  vs_[0], vs_[1], vo_[0], vo_[1], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[12], c[13], c[14], c[15],
+                  dr->tex[0].set ? dr->tex[0].w : 0, dr->tex[0].set ? dr->tex[0].h : 0, dr->tex[0].set ? dr->tex[0].off : 0, 10);
+          if (dr->rt_off == 0) {
+              const rsx_vertex_attrib* va = &st->vertex_attribs[0];
+              float mn[4] = {1e30f,1e30f,1e30f,1e30f}, mx[4] = {-1e30f,-1e30f,-1e30f,-1e30f};
+              u32 nv = dr->vertex_count ? dr->vertex_count : 64; if (nv > 256) nv = 256;
+              for (u32 vi = 0; vi < nv; vi++) { float o4[4]; rsx_fetch_attrib(st, 0, vi, o4);
+                  for (int k = 0; k < 4; k++) { if (o4[k] < mn[k]) mn[k] = o4[k]; if (o4[k] > mx[k]) mx[k] = o4[k]; } }
+              fprintf(stderr, "[HUDDIAG]   a0 type=%u size=%u stride=%u min=(%g %g %g %g) max=(%g %g %g %g)%c",
+                      va->type, va->size, va->stride, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3], 10);
+              for (int r = 0; r < 8; r++)
+                  fprintf(stderr, "[HUDDIAG]   c%d=(%g %g %g %g)%c", r, c[r*4], c[r*4+1], c[r*4+2], c[r*4+3], 10);
+          }
+      } }
     /* DBG_ZOOM=<k> with DBG_CENTER="cx,cy": a debug camera applied in CLIP space,
      * not a framebuffer crop -- the geometry is re-rasterized at full resolution.
      * The shader epilogue already computes
@@ -8384,6 +8471,28 @@ static void composite_present(u32 fi)
  * size (0 = nothing to draw), then again to fill dst with RGBA8. */
 int (*volatile rsx_host_overlay)(unsigned bw, unsigned bh, unsigned* w, unsigned* h,
                                  unsigned char* dst, unsigned pitch, unsigned cap) = NULL;
+/* The game window's client size (the area DXGI stretches the picture to); 0 when
+ * there is no window yet or it is minimised. */
+int rsx_host_client_size(unsigned* w, unsigned* h)
+{
+    RECT r;
+    if (!s_d3d.hwnd || IsIconic(s_d3d.hwnd) || !GetClientRect(s_d3d.hwnd, &r)) return 0;
+    *w = (unsigned)(r.right - r.left); *h = (unsigned)(r.bottom - r.top);
+    return *w && *h;
+}
+/* How much 2D overlays (HUD, mod gauges, menus) must be squeezed, about the
+ * centre of the backbuffer, to keep their shape once the backbuffer is
+ * stretched to the window: sx < 1 on a wider window, sy < 1 on a narrower one.
+ * 1, 1 for a window of the backbuffer's own shape. */
+void rsx_host_hud_scale(float* sx, float* sy)
+{
+    unsigned w, h;
+    *sx = *sy = 1.0f;
+    if (!s_d3d.width || !s_d3d.height || !rsx_host_client_size(&w, &h)) return;
+    const float win = (float)w / (float)h, buf = (float)s_d3d.width / (float)s_d3d.height;
+    if (fabsf(win / buf - 1.0f) < 0.01f) return;
+    if (win > buf) *sx = buf / win; else *sy = win / buf;
+}
 void rsx_host_set_fullscreen(int on)
 {
     if (s_d3d.hwnd) PostMessageA(s_d3d.hwnd, WM_APP_FULLSCREEN, (WPARAM)(on != 0), 0);
@@ -8536,6 +8645,18 @@ static void hl_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESO
     s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &br);
 }
 
+/* New start of a span [p, p+d) of a screen `full` wide, scaled by s about
+ * the edge it sits nearest: the left/top edge, the right/bottom edge, or the
+ * centre when it crosses the middle (5% dead zone each side). */
+static float hud_place(float p, float d, float full, float s)
+{
+    if (s >= 1.0f) return p;
+    const float c = full * 0.5f, dz = full * 0.025f;
+    if (p + d < c - dz) return p * s;                      /* left / top */
+    if (p > c + dz)     return full - (full - p) * s;      /* right / bottom */
+    return c + (p - c) * s;                                /* centred */
+}
+
 static void host_layers_draw(u32 fi)
 {
     if (!rsx_host_layers || !s_present_this_frame) return;
@@ -8621,7 +8742,16 @@ static void host_layers_draw(u32 fi)
         s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh);
         gh.ptr += (u64)(HL_SRV_BASE + i) * s_d3d.srv_inc;
         cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, gh);
-        const float c[6] = { (float)L[i].x, (float)L[i].y, (float)L[i].dw, (float)L[i].dh, (float)bw, (float)bh };
+        /* The frame is stretched to the window; on a wider (or narrower) window
+         * than the backbuffer the layer keeps its shape (rsx_host_hud_scale)
+         * and is pinned like the game's HUD draws (vp_record_cb): wholly left
+         * of centre to the left edge, wholly right to the right edge, across
+         * the middle (the mod menu) stays centred. */
+        float sx, sy; rsx_host_hud_scale(&sx, &sy);
+        const float cy = bh * 0.5f;   /* up and down: kept together in the middle, like the HUD */
+        const float c[6] = { hud_place((float)L[i].x, (float)L[i].dw, (float)bw, sx),
+                             cy + ((float)L[i].y - cy) * sy,
+                             (float)L[i].dw * sx, (float)L[i].dh * sy, (float)bw, (float)bh };
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 6, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
     }
@@ -13390,7 +13520,18 @@ static int gf_env(void)
     return on;
 }
 static inline int gf_on(void) { return s_d3d.gf_ready && gf_env(); }
-static inline int gf_mode(const rsx_state* st) { return gf_on() && !vpar_mode(st); }
+/* On a window not shaped like the frame, the HUD draws (blended, into the
+ * display buffer) take the CPU vertex path, so vp_record_cb can read where
+ * they sit and pin them to an edge. Only a handful of small draws a frame. */
+static int hud_cpu_draw(const rsx_state* st)
+{
+    static unsigned long long fr = ~0ull; static int on = 0;
+    if (fr != s_d3d.frame_count) { fr = s_d3d.frame_count;
+        float sx, sy; rsx_host_hud_scale(&sx, &sy); on = sx < 1.0f || sy < 1.0f; }
+    if (!on || !st || !st->blend_enable) return 0;
+    u32 w = 0; return current_rt_off(&w, NULL, NULL) == 0 && w == 0;
+}
+static inline int gf_mode(const rsx_state* st) { return gf_on() && !vpar_mode(st) && !hud_cpu_draw(st); }
 
 /* May this batch extend the indexed run of the previous record? Mirrors the
  * list path's merge test, plus the run's own buffers lining up. */

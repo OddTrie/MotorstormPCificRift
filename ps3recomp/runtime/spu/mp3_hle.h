@@ -129,6 +129,14 @@ static mp3h_slot* mp3h_slot_for(uint32_t ea, int fresh) {
 
 /* Decode one frame into the slot's FIFO. Returns bytes consumed. */
 static int mp3h_feed(mp3h_slot* s, const uint8_t* in, int fsize, int rate, int ch) {
+    static int silent = -1;   /* MP3_HLE_SILENT=1 (test only): no decode, silence out; measures the decoder's cost */
+    if (silent < 0) { const char* e = getenv("MP3_HLE_SILENT"); silent = (e && e[0] == '1'); }
+    if (silent) {
+        s->rate = rate; s->ch = ch; s->last_pcm = MP3H_FRAME;
+        for (int i = 0; i < MP3H_FRAME && s->fifo_n < MP3H_FIFO; i++, s->fifo_n++)
+            s->fifo[0][s->fifo_n] = s->fifo[1][s->fifo_n] = 0;
+        return fsize;
+    }
     if (!s->has || s->rate != rate || s->ch != ch)
         if (!mp3h_open(s, rate, ch, fsize)) { g_mp3h_fail++; return fsize; }
     memcpy(s->src, in, fsize);

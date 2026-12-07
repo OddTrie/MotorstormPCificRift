@@ -294,6 +294,9 @@ int (*volatile cellPad_host_ui_state)(void) = 0;
  * DIGITAL2 << 8) on each poll. Nonzero = the game sees a neutral pad. */
 int (*volatile cellPad_host_menu_input)(unsigned buttons) = 0;
 
+/* Experimental steering wheels (DirectInput), MS_WHEEL=1. */
+#include "pad_wheel_win.inc"
+
 /* PAD_KEY_TEST=<ms>:<vk hex>:<hold ms>[,...]: press keys at these times after
  * the first poll, without window focus (unattended tests). */
 static int pad_key_test(int vk)
@@ -630,6 +633,7 @@ static void pad_init_backend(void)
 {
     /* XInput needs no explicit init, only the run-time load of the DLL */
     pad_xinput_load();
+    pad_wheel_init();        /* before the HID scan, so the wheel is not read as a stick */
     pad_host_ext_init();
 }
 
@@ -948,6 +952,9 @@ static void pad_poll_backend(void)
           if (s_host_state[0].connected && !s_nohost) pad_merge_keyboard(&s_host_state[0], &kb);
           else s_host_state[0] = kb;
       } }
+#if PAD_BACKEND_XINPUT
+    if (!s_nohost || cellPad_wheel_active()) pad_wheel_merge(&s_host_state[0]);
+#endif
     /* One line per Start press and per pause, with where the Start came from:
      * a pad (XInput/HID on port 0) or the keyboard (Enter/Esc, or keys that
      * Steam Input / Proton's Xalia send for pad buttons). */
@@ -1672,6 +1679,10 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
     s_rumble[port_no].hi = hi;
 
 #if PAD_BACKEND_XINPUT
+    pad_wheel_rumble(port_no, param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+                     param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE]);
+#endif
+#if PAD_BACKEND_XINPUT
     /* XInput keeps the motors at what they were last set to: no renewal. */
     if (s_host_state[port_no].connected && s_port_xi[port_no]) {
         XINPUT_VIBRATION vib;
@@ -1689,6 +1700,13 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 
     return CELL_OK;
 }
+
+#if !PAD_BACKEND_XINPUT
+/* No wheel support with the SDL2 backend: the title's hooks get nothing. */
+int cellPad_wheel_axis(int slot, float* out) { (void)slot; (void)out; return 0; }
+void cellPad_wheel_speed(float mps) { (void)mps; }
+int cellPad_wheel_active(void) { return 0; }
+#endif
 
 s32 cellPadClearBuf(u32 port_no)
 {
