@@ -8,7 +8,7 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.1](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.1)**
+**[Download v0.1.2](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.2)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -80,10 +80,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.1-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.2-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.1-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.1-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.2-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.2-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).

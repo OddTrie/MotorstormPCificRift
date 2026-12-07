@@ -209,12 +209,15 @@ else
     echo "The speed profile could not be read (installer/work/profdata.log): building without it."
     rm -f "$COMMON/game.profdata"
 fi
+# Native float range in the SPURS jobs and SPU tasks (not bit-exact; the sound code stays exact).
+# Linux builds are the Steam Deck's, where it is worth a few percent; it is what Deck tests measure.
+FPN=(-DPORT_SPU_FP_NATIVE=ON -DPORT_SPU_FP_NATIVE_TASKS=ON -DPORT_SPU_FP_NATIVE_SOUND=OFF)
 step "Configuring the build ($JOBS jobs, AVX2 $AVX)" 26
 B="$ROOT/build"
 "$CMAKE" -S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port \
     "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY" \
     -DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$AVX -DPORT_PPU_FMA=$AVX -DPORT_PPU_VMX_FMA4=$AVX -DPORT_THINLTO_SPU=ON \
-    -DPORT_SPU_NATIVE_RZ=$AVX -DPORT_SPU_ASSUME_RZ=$AVX -DPORT_SPU_HASWELL_TUNE=$AVX "${PGO[@]}" \
+    -DPORT_SPU_NATIVE_RZ=$AVX -DPORT_SPU_ASSUME_RZ=$AVX -DPORT_SPU_HASWELL_TUNE=$AVX "${PGO[@]}" "${FPN[@]}" \
     >"$WORK/configure.log" 2>&1 || { tail -n 30 "$WORK/configure.log"; die "Configuring the build failed (installer/work/configure.log)"; }
 
 # ---- Build: ninja's [n/total] becomes PROGRESS 27..99
