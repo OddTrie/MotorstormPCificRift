@@ -2,13 +2,15 @@
 
 **Mud. Volcanoes. Native x64.**
 
+<a href="https://recomplauncher.com/game/motorstormpcificrift"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 A static recompilation of *MotorStorm: Pacific Rift* (PS3, 2008) into a native Windows
 executable. No emulator, no JIT: the game's PowerPC and SPU code is translated ahead of
 time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RSX.
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.3](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.3)**
+**[Download v0.1.4](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.4)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -35,6 +37,8 @@ code run on the host CPU), so slower CPUs will see lower numbers.
 
 **Steam Deck:** about 22-24 fps on average in a race (lows around 16), at the default
 settings. It's playable, but below the game's 30 fps target; the Deck's CPU is the limit.
+Setting Shadows and Effects to Low (in the game's Options > Settings) makes races about a
+quarter faster.
 
 ### System requirements
 
@@ -80,10 +84,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.3-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.4-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.3-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.3-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.4-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.4-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
@@ -92,6 +96,13 @@ that it is the tested version, recompiles the code and compiles it. This needs a
 12 GB of free space, and the first build takes a while. The installers contain no game
 files.
 
+**With [RecompLauncher](https://recomplauncher.com/game/motorstormpcificrift):** install it
+from the launcher's catalog and drop in your disc. The launcher uses the release's
+`-windows-x64.zip` or `-linux-x64.tar.xz` (the same files, without the installer), builds the
+game for you and shows its settings on the game's page. A disc folder is played from
+where it is, so keep it; from an `.iso` the game data (12 GB) is copied into the game's
+folder, and the image can then be deleted.
+
 ## Launcher
 
 Start the game with `MotorStormLauncher.exe`. Before you play, it lets you:
@@ -99,8 +110,15 @@ Start the game with `MotorStormLauncher.exe`. Before you play, it lets you:
 - turn mods on or off and choose which one wins when two change the same thing
 - turn cheats on or off
 - pick which screen to play on, 30 or 60 fps, and the volume
+- set the graphics (the **Graphics...** button): shadows, effects and detail distance
+  (Low, Medium, High), and motion blur and debris (on or off). High is the game as it
+  was made; Detail distance also has Ultra, which needs a fast CPU.
 
 It remembers your choices for next time.
+
+The same settings are in the game itself, under **Options > Settings** (also in the pause
+menu's Options), which is the way to change them on Linux and the Steam Deck. Graphics
+changes apply the next time the game starts.
 
 ## Mods
 
