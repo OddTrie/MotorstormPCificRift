@@ -1,0 +1,204 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "MotorStorm: PCific Rift",
+  "repo": "OddTrie/MotorstormPCificRift",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your European disc of MotorStorm: Pacific Rift (BCES00129): a decrypted .iso, or the disc folder with PS3_GAME in it.",
+      "help": "Only the European release works. An .iso has to be decrypted (often named .dec.iso); its data is copied, so it can be deleted afterwards. A disc folder is played from where it is, so keep it.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": { "ids": ["BCES00129"] }
+    }
+  ],
+  "prepare": {
+    "program": ["MotorStormLauncher.exe", "MotorStormPR.sh"],
+    "args": ["--prepare", "--disc={input:game}"],
+    "label": "Building the game from your disc (30 to 90 minutes)",
+    "done": ["{install}/build/build-version.txt"],
+    "keeps_copy": true,
+    "options": [
+      {
+        "id": "vs_build_tools",
+        "label": "Microsoft Visual Studio Build Tools",
+        "note": "The game is built on your PC with Microsoft's C++ tools. Installed if this PC doesn't have them (about 3 to 6 GB; Windows asks for permission).",
+        "os": ["windows"],
+        "required": true,
+        "args": ["--install-vs"],
+        "license": { "name": "Microsoft Visual Studio license terms", "url": "https://visualstudio.microsoft.com/license-terms/" }
+      },
+      {
+        "id": "windows_sdk",
+        "label": "Microsoft's Windows SDK and C runtime",
+        "note": "The game is built for Proton with Microsoft's SDK and C runtime, downloaded from Microsoft by xwin.",
+        "os": ["linux"],
+        "required": true,
+        "args": ["--accept-xwin"],
+        "license": { "name": "Microsoft software license terms", "url": "https://go.microsoft.com/fwlink/?LinkId=2086102" }
+      }
+    ]
+  },
+  "start": {
+    "program": ["MotorStormLauncher.exe", "MotorStormPR.sh"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{install}/launcher.ini" }],
+      "new": {
+        "launcher/fps": "30",
+        "launcher/volume": "100",
+        "launcher/res_scale": "1",
+        "launcher/fxc_o3": "1",
+        "launcher/recomp_logo": "1",
+        "launcher/fullscreen": "0"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "fps", "label": "Frame rate", "group": "Video",
+      "help": "30 is the original speed. 60 is optional and not steady yet.",
+      "choices": [
+        { "label": "30 FPS", "set": { "launcher/fps": "30" } },
+        { "label": "60 FPS", "set": { "launcher/fps": "60" } }
+      ],
+      "defaults": { "launcher/fps": "30" }
+    },
+    {
+      "id": "res_scale", "label": "Resolution", "group": "Video",
+      "help": "Higher is sharper, but needs a faster graphics card. 720p is the PS3's own.",
+      "choices": [
+        { "label": "720p", "set": { "launcher/res_scale": "1" } },
+        { "label": "1440p", "set": { "launcher/res_scale": "2" } },
+        { "label": "2160p (4K)", "set": { "launcher/res_scale": "3" } },
+        { "label": "2880p", "set": { "launcher/res_scale": "4" } }
+      ],
+      "defaults": { "launcher/res_scale": "1" }
+    },
+    {
+      "id": "fullscreen", "label": "Fullscreen", "group": "Video",
+      "help": "Fills the screen the game is on. Big Picture mode always plays full screen.",
+      "choices": [
+        { "label": "Off", "set": { "launcher/fullscreen": "0" } },
+        { "label": "On", "set": { "launcher/fullscreen": "1" } }
+      ],
+      "defaults": { "launcher/fullscreen": "0" }
+    },
+    {
+      "id": "shadows", "label": "Shadows", "group": "Graphics",
+      "help": "Shadow sharpness and distance. Lower runs faster on a Steam Deck.",
+      "choices": [
+        { "label": "Low", "set": { "launcher/gfx_shadows": "0" } },
+        { "label": "Medium", "set": { "launcher/gfx_shadows": "1" } },
+        { "label": "High", "set": { "launcher/gfx_shadows": "2" } }
+      ],
+      "defaults": { "launcher/gfx_shadows": "2" }
+    },
+    {
+      "id": "effects", "label": "Effects", "group": "Graphics",
+      "help": "Smoke, dust, mud spray and rain. Lower runs faster on a Steam Deck.",
+      "choices": [
+        { "label": "Low", "set": { "launcher/gfx_effects": "0" } },
+        { "label": "Medium", "set": { "launcher/gfx_effects": "1" } },
+        { "label": "High", "set": { "launcher/gfx_effects": "2" } }
+      ],
+      "defaults": { "launcher/gfx_effects": "2" }
+    },
+    {
+      "id": "detail", "label": "Detail distance", "group": "Graphics",
+      "help": "How far objects keep their detail. Ultra needs a fast CPU.",
+      "choices": [
+        { "label": "Low", "set": { "launcher/gfx_detail": "0" } },
+        { "label": "Medium", "set": { "launcher/gfx_detail": "1" } },
+        { "label": "High", "set": { "launcher/gfx_detail": "2" } },
+        { "label": "Ultra", "set": { "launcher/gfx_detail": "3" } }
+      ],
+      "defaults": { "launcher/gfx_detail": "2" }
+    },
+    {
+      "id": "motion_blur", "label": "Motion blur", "group": "Graphics",
+      "help": "Blur at high speed.",
+      "choices": [
+        { "label": "Off", "set": { "launcher/gfx_motion_blur": "0" } },
+        { "label": "On", "set": { "launcher/gfx_motion_blur": "1" } }
+      ],
+      "defaults": { "launcher/gfx_motion_blur": "1" }
+    },
+    {
+      "id": "debris", "label": "Debris", "group": "Graphics",
+      "help": "Flying wreckage from crashes.",
+      "choices": [
+        { "label": "Off", "set": { "launcher/gfx_debris": "0" } },
+        { "label": "On", "set": { "launcher/gfx_debris": "1" } }
+      ],
+      "defaults": { "launcher/gfx_debris": "1" }
+    },
+    {
+      "id": "volume", "label": "Volume", "group": "Audio",
+      "help": "Volume of the whole game. Music and effects are in the game's Audio menu.",
+      "slider": { "key": "launcher/volume", "min": 0, "max": 100, "step": 5, "format": "%.0f" },
+      "defaults": { "launcher/volume": "100" }
+    },
+    {
+      "id": "fxc_o3", "label": "Faster shaders", "group": "Advanced",
+      "help": "Takes longer to prepare shaders the first time they are used.",
+      "choices": [
+        { "label": "On", "set": { "launcher/fxc_o3": "1" } },
+        { "label": "Off", "set": { "launcher/fxc_o3": "0" } }
+      ],
+      "defaults": { "launcher/fxc_o3": "1" }
+    },
+    {
+      "id": "recomp_logo", "label": "PCific logo", "group": "Advanced",
+      "help": "Shows the PCific logo when the game starts.",
+      "choices": [
+        { "label": "On", "set": { "launcher/recomp_logo": "1" } },
+        { "label": "Off", "set": { "launcher/recomp_logo": "0" } }
+      ],
+      "defaults": { "launcher/recomp_logo": "1" }
+    },
+    {
+      "id": "window", "label": "Mods and cheats window", "group": "Advanced", "in": "args",
+      "help": "Play can open the game's own window first, to turn mods and cheats on and off. Windows only.",
+      "choices": [
+        { "label": "Off", "args": [] },
+        { "label": "On", "args": ["--window"] }
+      ]
+    }
+  ],
+  "groups": [{ "id": "Advanced", "advanced": true }],
+  "saves": [
+    "{install}/gamedata",
+    "{install}/hdd0",
+    "{install}/launcher.ini",
+    "{install}/mods/mods.toml"
+  ],
+  "folders": {
+    "game": [{ "path": "{install}/game" }],
+    "logs": [{ "path": "{install}/analysis/play60" }],
+    "mods": [{ "path": "{install}/mods" }]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "open": "mods" },
+    { "id": "logs", "label": "Open Logs Folder", "open": "logs" }
+  ],
+  "exit_codes": {
+    "3": "The game isn't built yet. Press Set Up Again on the game's page.",
+    "4": "The game is already running.",
+    "5": "Your disc folder isn't where it was when the game was set up. Press Set Up Again and pick it."
+  },
+  "looks": {
+    "allowed": false,
+    "reason": "The game is started through MotorStormLauncher.exe and runs as build\\MotorStormPR.exe, so a look can't be put beside it."
+  },
+  "system": {
+    "windows": { "version": "10", "graphics": { "d3d12": "11_0" } },
+    "linux": { "graphics": { "vulkan": "1.3" } }
+  }
+}
