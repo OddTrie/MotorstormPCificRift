@@ -320,7 +320,7 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX,
     TIMER_WATCH = 1,
     WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
 };
@@ -354,7 +354,7 @@ static void log_text(const wstring& s)
     SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)s.c_str());
     SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
 }
-static void post_log(const wstring& s) { PostMessageW(g_wnd, WM_APP_LOG, 0, (LPARAM)new wstring(s)); }
+static void post_log(const wstring& s) { if (g_wnd) PostMessageW(g_wnd, WM_APP_LOG, 0, (LPARAM)new wstring(s)); }
 static void set_status(const wstring& s) { SetWindowTextW(g_status, s.c_str()); }
 
 static int selected(HWND lv) { return (int)SendMessageW(lv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED); }
@@ -760,7 +760,8 @@ static void create_controls()
     g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 572, 609, 82, 28, ID_BUILD_GAME);
     g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 660, 609, 100, 28, ID_LAST_LOG);
 
-    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 672, 286, 22, ID_STATUS);
+    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 672, 200, 22, ID_STATUS);
+    ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 218, 667, 80, 28, ID_GFX);
     ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 304, 667, 80, 28, ID_WHEEL);
     ctl(L"STATIC", L"Online name", SS_LEFT, 392, 673, 76, 20, 0);
     g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 470, 669, 160, 26, ID_NAME);
@@ -965,6 +966,102 @@ static void wheel_settings()
     ShowWindow(p, SW_SHOW);
 }
 
+/* ---------------------------------------------------------------- graphics */
+/* launcher.ini gfx_*: the game's mod loader edits its quality file
+   (scripts/viewportquality.xml) with them at boot (src/mods/mod_loader.cpp).
+   The PCific settings page in the game shows the same settings. */
+enum { ID_G_OK = 500, ID_G_CANCEL, ID_G_DEFAULTS, ID_G_FIRST };
+struct GfxRow { const wchar_t* label; const wchar_t* key; int def; int nopt; const wchar_t* opts[4]; const wchar_t* hint; };
+static const GfxRow kGfx[] = {
+    { L"Shadows", L"gfx_shadows", 2, 3, { L"Low", L"Medium", L"High" }, L"Lower runs faster on a Steam Deck." },
+    { L"Effects", L"gfx_effects", 2, 3, { L"Low", L"Medium", L"High" }, L"Smoke, dust, mud spray and rain." },
+    { L"Detail distance", L"gfx_detail", 2, 4, { L"Low", L"Medium", L"High", L"Ultra" }, L"Ultra needs a fast CPU." },
+    { L"Motion blur", L"gfx_motion_blur", 1, 2, { L"Off", L"On" }, L"Blur at high speed." },
+    { L"Debris", L"gfx_debris", 1, 2, { L"Off", L"On" }, L"Flying wreckage from crashes." },
+};
+static const int N_GFX = (int)(sizeof kGfx / sizeof kGfx[0]);
+static HWND g_gfx_wnd, g_gfx_cb[N_GFX];
+
+static void gfx_close(bool save)
+{
+    if (save) {
+        for (int i = 0; i < N_GFX; i++)
+            ini_set(kGfx[i].key, std::to_wstring(std::max(0, (int)SendMessageW(g_gfx_cb[i], CB_GETCURSEL, 0, 0))));
+        set_status(L"Graphics saved: they apply from the next Play.");
+    }
+    EnableWindow(g_wnd, TRUE);
+    SetForegroundWindow(g_wnd);
+    DestroyWindow(g_gfx_wnd);
+    g_gfx_wnd = nullptr;
+}
+
+static LRESULT CALLBACK gfx_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_G_OK: gfx_close(true); return 0;
+        case ID_G_CANCEL: gfx_close(false); return 0;
+        case ID_G_DEFAULTS:
+            for (int i = 0; i < N_GFX; i++) SendMessageW(g_gfx_cb[i], CB_SETCURSEL, kGfx[i].def, 0);
+            return 0;
+        }
+        break;
+    case WM_CLOSE: gfx_close(false); return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, GetDlgCtrlID((HWND)lp) == 0 && (GetWindowLongW((HWND)lp, GWL_STYLE) & SS_NOPREFIX) ? C_DIM : C_TEXT);
+        SetBkColor(dc, C_BG); SetBkMode(dc, TRANSPARENT);
+        return (LRESULT)g_bg_brush;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void gfx_settings()
+{
+    if (g_gfx_wnd) { SetForegroundWindow(g_gfx_wnd); return; }
+    static bool reg;
+    if (!reg) {
+        WNDCLASSEXW wc = {sizeof wc};
+        wc.lpfnWndProc = gfx_proc; wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = g_bg_brush;
+        wc.lpszClassName = L"PCificGraphicsSettings";
+        RegisterClassExW(&wc); reg = true;
+    }
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    const int ch = 64 + N_GFX * 36 + 56;
+    RECT r = {0, 0, S(440), S(ch)};
+    AdjustWindowRectEx(&r, style, FALSE, 0);
+    RECT o; GetWindowRect(g_wnd, &o);
+    const int w = r.right - r.left, hh = r.bottom - r.top;
+    g_gfx_wnd = CreateWindowExW(0, L"PCificGraphicsSettings", L"Graphics", style,
+                                o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - hh) / 2, w, hh,
+                                g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND p = g_gfx_wnd;
+    wctl(p, L"STATIC", L"High is the game as it was made; lower helps a slow PC or a Steam Deck. "
+                       L"From the next Play. Also in the game: Options, Settings.",
+         SS_LEFT | SS_NOPREFIX, 16, 12, 408, 44, 0);
+    int y = 64;
+    for (int i = 0; i < N_GFX; i++) {
+        const GfxRow& g = kGfx[i];
+        wctl(p, L"STATIC", g.label, SS_LEFT, 16, y + 4, 110, 20, 0);
+        g_gfx_cb[i] = wctl(p, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 128, y, 96, 200, ID_G_FIRST + i);
+        for (int k = 0; k < g.nopt; k++) SendMessageW(g_gfx_cb[i], CB_ADDSTRING, 0, (LPARAM)g.opts[k]);
+        const int v = std::clamp(_wtoi(ini_get(g.key, std::to_wstring(g.def).c_str()).c_str()), 0, g.nopt - 1);
+        SendMessageW(g_gfx_cb[i], CB_SETCURSEL, v, 0);
+        wctl(p, L"STATIC", g.hint, SS_LEFT | SS_NOPREFIX, 234, y + 4, 196, 20, 0);
+        y += 36;
+    }
+    y += 12;
+    wctl(p, L"BUTTON", L"Defaults", BS_PUSHBUTTON | WS_TABSTOP, 16, y, 78, 28, ID_G_DEFAULTS);
+    wctl(p, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 260, y, 78, 28, ID_G_OK);
+    wctl(p, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, 346, y, 78, 28, ID_G_CANCEL);
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(p, SW_SHOW);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -976,7 +1073,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_game_running = game_running();
         update_buttons();
         set_status(g_game_running ? L"The game is running. Mods and cheats unlock when it closes."
-                                  : game_build_stale() ? STALE_MSG : L"Tick the mods you want, then press Play.");
+                                  : game_build_stale() ? STALE_MSG : L"Tick the mods you want, then Play.");
         SetTimer(h, TIMER_WATCH, 1000, nullptr);
         return 0;
     case WM_TIMER: {
@@ -1041,6 +1138,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_PLAY: play(); break;
         case ID_BUILD_GAME: build_game(); break;
         case ID_WHEEL: wheel_settings(); break;
+        case ID_GFX: gfx_settings(); break;
         case ID_LAST_LOG: {
             wstring d = last_run_dir();
             if (d.empty()) set_status(L"No game logs yet: they appear in analysis\\play60\\ after Play.");
@@ -1144,17 +1242,108 @@ static wstring find_root()
     return L"";
 }
 
+/* ---------------------------------------------------------------- RecompLauncher */
+/* Run cmd with this process's own standard handles (the pipes RecompLauncher reads) and no window. */
+static DWORD run_inherited(const wstring& cmd)
+{
+    STARTUPINFOW si = {sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    wstring c = cmd;
+    if (!CreateProcessW(nullptr, &c[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_root.c_str(), &si, &pi)) return 2;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return code;
+}
+
+static wstring env(const wchar_t* n)
+{
+    wchar_t b[512]; DWORD k = GetEnvironmentVariableW(n, b, 512);
+    return k && k < 512 ? b : L"";
+}
+
+/* --prepare: RecompLauncher's setup step. Builds the game (installer\windows\build_game.ps1) with no
+ * window, printing "progress" lines; when this release is already built it says so and stops.
+ *   --disc=<.iso, disc folder or PS3_DISC.SFB>   left out when rebuilding from what was kept
+ *   --eboot=<EBOOT.elf>  --install-vs  --background */
+static int cli_prepare(int argc, wchar_t** argv)
+{
+    wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root +
+                  L"\\installer\\windows\\build_game.ps1\" -Machine -IfNeeded";
+    for (int i = 1; i < argc; i++) {
+        wstring a = argv[i];
+        if (!a.compare(0, 7, L"--disc=") && a.size() > 7) cmd += L" -Disc \"" + a.substr(7) + L"\"";
+        else if (!a.compare(0, 8, L"--eboot=") && a.size() > 8) cmd += L" -Eboot \"" + a.substr(8) + L"\"";
+        else if (a == L"--install-vs") cmd += L" -InstallVs";
+        else if (a == L"--background") cmd += L" -Background";
+    }
+    return (int)run_inherited(cmd);
+}
+
+/* Play straight away with launcher.ini's settings (RecompLauncher's Play, or --play), waiting for the
+ * game to close so the launcher knows when to back up the save. */
+static int cli_play()
+{
+    if (!is_file(g_root + L"\\build\\MotorStormPR.exe")) return 3;   /* recomplauncher.json exit_codes */
+    if (game_running()) return 4;
+    /* A disc folder is played from where it is (an .iso's data is copied into game\disc): moved or
+     * deleted, say so rather than failing inside play60.ps1. */
+    if (!is_file(g_root + L"\\game\\disc\\PS3_GAME\\USRDIR\\EBOOT.BIN")) {
+        string line;
+        if (FILE* f = _wfopen((g_root + L"\\disc.txt").c_str(), L"rb")) {
+            char b[1024] = {}; if (fgets(b, sizeof b, f)) line = b; fclose(f);
+        }
+        if (line.size() >= 3 && (unsigned char)line[0] == 0xEF) line.erase(0, 3);   /* UTF-8 BOM */
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        const wstring d = W(line);
+        const bool iso = d.size() > 4 && !_wcsicmp(d.c_str() + d.size() - 4, L".iso");
+        if (!d.empty() && !iso && !is_file(d + L"\\PS3_GAME\\USRDIR\\EBOOT.BIN")) return 5;   /* exit_codes */
+    }
+    wheel_env();
+    const int fps = ini_get(L"fps", L"60") == L"30" ? 30 : 60;
+    const int vol = std::clamp(_wtoi(ini_get(L"volume", L"100").c_str()), 0, 100);
+    const int res = std::clamp(_wtoi(ini_get(L"res_scale", L"1").c_str()), 1, 4);
+    const int o3 = ini_get(L"fxc_o3", L"1") == L"0" ? 0 : 1;
+    const int logo = ini_get(L"recomp_logo", L"1") == L"0" ? 0 : 1;
+    /* Big Picture mode is played from the couch: full screen. */
+    const int fs = ini_get(L"fullscreen", L"0") == L"1" || env(L"RECOMPLAUNCHER_MODE") == L"bigpicture" ? 1 : 0;
+    const wstring display = ini_get(L"display", L"");
+    wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
+                  std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) + L" -ResScale " + std::to_wstring(res) +
+                  L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
+    if (!display.empty()) cmd += L" -Display " + display;
+    return (int)run_inherited(cmd);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     g_root = find_root();
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool prepare = false, play_now = false, window = false;
+    for (int i = 1; i < argc; i++) {
+        if (!wcscmp(argv[i], L"--prepare")) prepare = true;
+        else if (!wcscmp(argv[i], L"--play")) play_now = true;
+        else if (!wcscmp(argv[i], L"--window")) window = true;
+    }
     if (g_root.empty()) {
+        if (prepare || play_now) return 2;
         MessageBoxW(nullptr, L"Put MotorStormLauncher.exe in the MotorStorm PC-ific Rift folder (next to play.bat).", L"PCific Rift Recomp", MB_ICONERROR);
         return 1;
     }
     g_mods_dir = g_root + L"\\mods";
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
     SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
+    if (prepare) return cli_prepare(argc, argv);
+    /* Started by RecompLauncher: its game page has the settings, so Play goes straight to the game.
+     * --window opens this window instead (the launcher's "Mods and cheats window" setting). */
+    if (play_now || (env(L"RECOMPLAUNCHER") == L"1" && !window)) return cli_play();
 
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);

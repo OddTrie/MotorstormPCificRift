@@ -31,6 +31,8 @@ EXE="$ROOT/build/MotorStormPR.exe"
 [ -f "$EXE" ] || { echo "The game is not built yet: run $0 --rebuild" >&2; exit 1; }
 [ -f "$ROOT/game/disc_tree.txt" ] || { echo "No disc set: run $0 --rebuild" >&2; exit 1; }
 TREE="$(head -n1 "$ROOT/game/disc_tree.txt")"
+# A disc folder is played from where it is: moved or deleted, say so (RecompLauncher shows exit 5's message).
+[ -f "$TREE/PS3_GAME/USRDIR/EBOOT.BIN" ] || { echo "Your disc folder is no longer at $TREE: set the game up again with it." >&2; exit 5; }
 
 # launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen (the Windows launcher's settings).
 ini() { sed -n "s/^$1=//p" "$ROOT/launcher.ini" 2>/dev/null | tail -n1 | tr -d '\r'; }
@@ -51,12 +53,16 @@ export VTX_STAGE=1 SRV_USED=0 VP_CB_USED=0 VTX_GPU_NORMAL=1
 export RSX_RES_SCALE="${RES:-1}" FXC_O3="${O3:-1}"
 export USLEEP_LOCKREADY=0 USLEEP_LOCKWAKE=1 MOTORSTORM_JOB_POLL_US=30
 export MS_RECOMP_LOGO="${LOGO:-1}"
+# RecompLauncher's Big Picture mode is played from the couch: full screen.
+[ "${RECOMPLAUNCHER_MODE:-}" = bigpicture ] && FS=1
 if [ "${FS:-0}" = 1 ]; then export PS3_FULLSCREEN=1; else unset PS3_FULLSCREEN; fi
 # Sound effects (FMOD's DSP plugins) and music (the MP3 decoder stand-in).
 export SPU_INTERP_UNLIFTED=1 MS_MP3_HLE=decode PS3_DEV_FLASH="$(w "$ROOT/fw_hle/dev_flash")"
 export PS3_DEBUG="$(w "$LOGS/debug.txt")" RSX_CAP_DIR="$(w "$LOGS/rsxcap")"
 # The game's own log: under Proton its stdout/stderr reach no file otherwise.
 export PS3_LOG_FILE="$(w "$LOGS/game.log")"
+# The last run's log at a fixed place: RecompLauncher sends the newest .log in analysis/play60 with a crash report.
+ln -sfn "$LOGS/game.log" "$ROOT/analysis/play60/latest.log" 2>/dev/null || true
 export WINEDEBUG="${WINEDEBUG:--all}"
 # Under Proton the Deck controls (and any pad Steam Input wraps) only exist as Steam's virtual XInput pad.
 export PAD_ALLOW_STEAM="${PAD_ALLOW_STEAM:-1}"

@@ -10,10 +10,17 @@ try {
     $elf=Join-Path $root 'game\EBOOT.elf'
     if(-not(Test-Path -LiteralPath $exe) -or -not(Test-Path -LiteralPath $elf)) {throw 'Build executable or game EBOOT is missing'}
     if(Get-Process MotorStormPR -ErrorAction SilentlyContinue) {throw 'MotorStorm is already running'}
-    # The installer writes the player's disc (a folder or a decrypted .iso) to disc.txt.
+    # The installer writes the player's disc to disc.txt: a folder, its PS3_DISC.SFB,
+    # its PS3_GAME, or a decrypted .iso.
     $want=$null; $disc=Join-Path $root 'game\disc'
     $dtxt=Join-Path $root 'disc.txt'
-    if(Test-Path -LiteralPath $dtxt) {$want=(Get-Content -LiteralPath $dtxt -TotalCount 1).Trim(); if(Test-Path -LiteralPath $want -PathType Container) {$disc=$want}}
+    if(Test-Path -LiteralPath $dtxt) {
+        $want=(Get-Content -LiteralPath $dtxt -TotalCount 1).Trim()
+        # A file in the disc folder (PS3_DISC.SFB) stands for the folder, as in build_game.ps1.
+        if((Test-Path -LiteralPath $want -PathType Leaf) -and $want -notmatch '\.iso$') {$want=Split-Path -Parent $want}
+        if((Split-Path -Leaf $want) -eq 'PS3_GAME') {$want=Split-Path -Parent $want}
+        if(Test-Path -LiteralPath $want -PathType Container) {$disc=$want}
+    }
     if(-not(Test-Path -LiteralPath (Join-Path $disc 'PS3_GAME\USRDIR'))) {
         if($want -and (Test-Path -LiteralPath $want -PathType Leaf)) {$iso=$want} else {$iso=(Get-ChildItem -LiteralPath $root -Filter 'MotorStorm - Pacific Rift*.dec.iso' -File | Select-Object -First 1).FullName}
         if(-not $iso) {throw 'Extracted disc tree and disc ISO are missing'}
@@ -101,4 +108,7 @@ try {
 } finally {
     if($game) { $game.Refresh(); if(-not $game.HasExited) {Stop-Process -Id $game.Id -Force; $game.WaitForExit()} }
     if($mounted -and $iso) {Dismount-DiskImage -ImagePath $iso | Out-Null}
+    # The last run's output, at a fixed place: RecompLauncher sends the newest .log in analysis\play60 with a crash report.
+    try { Get-Content -LiteralPath (Join-Path $logs 'play.out.log'),(Join-Path $logs 'play.err.log'),(Join-Path $logs 'startup-error.txt') -ErrorAction SilentlyContinue |
+        Set-Content -LiteralPath (Join-Path $root 'analysis\play60\latest.log') -Encoding utf8 } catch {}
 }

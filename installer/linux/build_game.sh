@@ -9,23 +9,42 @@
 # Prints "STEP text" and "PROGRESS n".
 #
 #   build_game.sh [--disc <folder|.iso|PS3_DISC.SFB>] [--eboot <EBOOT.elf>] [--background] [--clean-tools]
+#
+# RecompLauncher's setup step (MotorStormPR.sh --prepare) adds:
+#   --machine      print "progress <0..1> <text>" lines, "wrong-input game <why>" for a bad disc, and
+#                  the reason for a failure last
+#   --if-needed    "progress 1 Already built" and stop when build/MotorStormPR.exe is this version's
+#   --copy-disc    copy a disc folder's PS3_GAME into game/disc too, so the game plays without it
+#   --accept-xwin  the player accepted Microsoft's license for the Windows SDK and C runtime
+#                  (with --machine, xwin is not downloaded without it)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EBOOT_SHA=bbb7fe2545e54847483439f59cda54e907db23a111d7afe9a1b655624886b287
 RPCS3_API=https://api.github.com/repos/RPCS3/rpcs3-binaries-linux/releases/latest
 XWIN_API=https://api.github.com/repos/Jake-Shadle/xwin/releases/latest
-DISC="" EBOOT="" BG=0; CLEAN_TOOLS=0
+DISC="" EBOOT="" BG=0; CLEAN_TOOLS=0 MACHINE=0 IF_NEEDED=0 COPY_DISC=0 XWIN_OK=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --disc) DISC="$2"; shift 2 ;;
+        --disc=*) DISC="${1#--disc=}"; shift ;;
         --eboot) EBOOT="$2"; shift 2 ;;
+        --eboot=*) EBOOT="${1#--eboot=}"; shift ;;
+        --machine) MACHINE=1; shift ;;
+        --if-needed) IF_NEEDED=1; shift ;;
+        --copy-disc) COPY_DISC=1; shift ;;
+        --accept-xwin) XWIN_OK=1; shift ;;
         --background) BG=1; shift ;;
         --clean-tools) CLEAN_TOOLS=1; shift ;;
         *) echo "Unknown option $1" >&2; exit 2 ;;
     esac
 done
-step() { echo "STEP $1"; echo "PROGRESS $2"; }
-die() { echo "ERROR: $*" >&2; exit 1; }
+STEP_TEXT=""
+prog() { if [ "$MACHINE" = 1 ]; then printf 'progress %d.%02d %s\n' $(( $1 / 100 )) $(( $1 % 100 )) "$STEP_TEXT"; else echo "PROGRESS $1"; fi; }
+step() { STEP_TEXT="$1"; [ "$MACHINE" = 1 ] || echo "STEP $1"; prog "$2"; }
+# --machine: the reason goes last, on stdout (RecompLauncher shows a failed step's last lines).
+die() { if [ "$MACHINE" = 1 ]; then echo "Building the game failed: $*"; else echo "ERROR: $*" >&2; fi; exit 1; }
+# A disc the player picked that is wrong: RecompLauncher marks the pick and asks again.
+bad_input() { [ "$MACHINE" = 1 ] && echo "wrong-input game $*"; die "$*"; }
 WORK="$ROOT/installer/work"; mkdir -p "$WORK" "$ROOT/game"
 if [ "$BG" = 1 ]; then renice -n 10 $$ >/dev/null 2>&1 || true; fi
 
@@ -109,10 +128,14 @@ for a in json.load(sys.stdin)['assets']:
 
 # ---- Disc
 if [ -n "$DISC" ]; then
-    [ -e "$DISC" ] || die "Disc not found: $DISC"
+    [ -e "$DISC" ] || bad_input "Not found: $DISC"
     DISC="$(realpath "$DISC")"
-    # A file in the disc folder (PS3_DISC.SFB at its root) stands for the folder.
+    # A file in the disc folder (PS3_DISC.SFB at its root) stands for the folder, and so does its PS3_GAME.
     if [ -f "$DISC" ] && [[ "${DISC,,}" != *.iso ]]; then DISC="$(dirname "$DISC")"; fi
+    [ "$(basename "$DISC")" = PS3_GAME ] && DISC="$(dirname "$DISC")"
+    if [ -d "$DISC" ] && [ ! -f "$DISC/PS3_GAME/USRDIR/EBOOT.BIN" ]; then
+        bad_input "That folder holds no PS3_GAME/USRDIR/EBOOT.BIN. Pick the disc folder (the one with PS3_GAME in it) or a decrypted .iso."
+    fi
     echo "$DISC" > "$ROOT/disc.txt"
 elif [ -f "$ROOT/disc.txt" ]; then DISC="$(head -n1 "$ROOT/disc.txt")"; fi
 TREE="$DISC"
@@ -127,7 +150,14 @@ elif [ -f "$DISC" ]; then
     if need bsdtar >/dev/null; then bsdtar -xf "$DISC" -C "$COPY.tmp" PS3_GAME
     elif need 7z >/dev/null; then 7z x -y "-o$COPY.tmp" "$DISC" "PS3_GAME" -r >/dev/null
     else "$PY" -I "$PYT" iso "$DISC" "$COPY.tmp" PS3_GAME; fi
-    [ -d "$COPY.tmp/PS3_GAME/USRDIR" ] || die "The .iso holds no PS3_GAME folder (it must be a decrypted image)."
+    [ -d "$COPY.tmp/PS3_GAME/USRDIR" ] || bad_input "The .iso holds no PS3_GAME folder. It must be a decrypted image."
+    rm -rf "$COPY"; mv "$COPY.tmp" "$COPY"
+    echo "The game data is now in $COPY. You can delete $DISC to get the space back."
+    TREE="$COPY"
+elif [ "$COPY_DISC" = 1 ] && [ -d "$DISC/PS3_GAME/USRDIR" ]; then
+    step "Copying the game data from your disc folder" 1
+    rm -rf "$COPY.tmp"; mkdir -p "$COPY.tmp"
+    cp -R "$DISC/PS3_GAME" "$COPY.tmp/" || die "Copying the game data failed. Is the drive full?"
     rm -rf "$COPY"; mv "$COPY.tmp" "$COPY"
     echo "The game data is now in $COPY. You can delete $DISC to get the space back."
     TREE="$COPY"
@@ -137,6 +167,15 @@ fi
 [ -d "$TREE/PS3_GAME/USRDIR" ] || die "$TREE holds no PS3_GAME/USRDIR. Pick the disc folder or a decrypted .iso."
 # launch.sh reads the disc tree from here.
 echo "$TREE" > "$ROOT/game/disc_tree.txt"
+
+# ---- Already built? RecompLauncher runs its setup step again after every release.
+# build/build-version.txt is written only once a build has finished, and removed before one starts.
+B="$ROOT/build"; STAMP="$B/build-version.txt"
+VERSION=$(head -n1 "$ROOT/version.txt" 2>/dev/null | tr -d '\r' || true); VERSION=${VERSION:-dev}
+if [ "$IF_NEEDED" = 1 ] && [ -f "$B/MotorStormPR.exe" ] && [ -f "$STAMP" ] && [ "$(head -n1 "$STAMP")" = "$VERSION" ]; then
+    if [ "$MACHINE" = 1 ]; then echo "progress 1 Already built"; else step "Already built" 100; fi
+    exit 0
+fi
 
 # ---- EBOOT.elf
 ELF="$ROOT/game/EBOOT.elf"
@@ -149,7 +188,7 @@ elif [ -n "$EBOOT" ]; then
     cp "$EBOOT" "$ELF"
 else
     BIN="$TREE/PS3_GAME/USRDIR/EBOOT.BIN"
-    [ -f "$BIN" ] || die "$BIN not found."
+    [ -f "$BIN" ] || bad_input "$BIN not found. Pick the disc folder that holds PS3_GAME, or a decrypted .iso."
     DEC="$WORK/decrypt"; rm -rf "$DEC"; mkdir -p "$DEC/home"; cp "$BIN" "$DEC/EBOOT.BIN"
     step "Downloading RPCS3 to decrypt EBOOT.BIN" 2
     URL=$(latest "$RPCS3_API" '\.AppImage$') || URL=""
@@ -162,7 +201,7 @@ else
         ./squashfs-root/AppRun --decrypt "$DEC/EBOOT.BIN" >"$WORK/decrypt.log" 2>&1) || true
     OUT=$(find "$DEC" -name EBOOT.elf -print -quit)
     [ -n "$OUT" ] || die "RPCS3 did not write EBOOT.elf (installer/work/decrypt.log)."
-    ok_eboot "$OUT" || die "The decrypted EBOOT is not the BCES00129 (Europe) executable this port is built from."
+    ok_eboot "$OUT" || bad_input "This is not the European disc (BCES00129) this port is built from."
     cp "$OUT" "$ELF"; rm -rf "$DEC"
 fi
 
@@ -173,13 +212,16 @@ mkdir -p "$ROOT/fw_hle/dev_flash/sys/external"
 COMMON="$ROOT/installer/common"; SDK="$ROOT/ps3recomp-v0.18.0-win-x64/tools"
 step "Lifting the SPU code" 5
 "$PY" -I "$COMMON/regen_spu.py" "$ROOT" "$ELF" "$SDK"
-echo "PROGRESS 10"
+prog 10
 "$PY" -I "$COMMON/regen_ppu.py" "$ROOT" "$ELF" "$SDK" "$ROOT/ps3recomp/tools"
-echo "PROGRESS 25"
+prog 25
 
 # ---- Microsoft's CRT and Windows SDK (xwin; the player accepted Microsoft's license in install.sh)
 export XWIN="$ROOT/tools/xwin"
 if [ ! -d "$XWIN/sdk/include" ]; then
+    if [ "$MACHINE" = 1 ] && [ "$XWIN_OK" != 1 ]; then
+        die "Building needs Microsoft's Windows SDK and C runtime: accept Microsoft's license for them on the setup screen and set up again."
+    fi
     step "Downloading the Windows SDK and C runtime (xwin)" 25
     URL=$(latest "$XWIN_API" 'x86_64-unknown-linux-musl\.tar\.gz$') || URL=""
     [ -n "$URL" ] || die "No xwin build found."
@@ -213,7 +255,7 @@ fi
 # Linux builds are the Steam Deck's, where it is worth a few percent; it is what Deck tests measure.
 FPN=(-DPORT_SPU_FP_NATIVE=ON -DPORT_SPU_FP_NATIVE_TASKS=ON -DPORT_SPU_FP_NATIVE_SOUND=OFF)
 step "Configuring the build ($JOBS jobs, AVX2 $AVX)" 26
-B="$ROOT/build"
+rm -f "$STAMP"
 "$CMAKE" -S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port \
     "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY" \
     -DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$AVX -DPORT_PPU_FMA=$AVX -DPORT_PPU_VMX_FMA4=$AVX -DPORT_THINLTO_SPU=ON \
@@ -223,6 +265,8 @@ B="$ROOT/build"
 # ---- Build: ninja's [n/total] becomes PROGRESS 27..99
 step "Compiling (this is the long part)" 27
 : > "$WORK/build.log"
+# Lines worth echoing: real errors only, not warnings that mention the FAILED() macro.
+ERR_RE='error( C[0-9]+)?:|^FAILED:|LLVM ERROR'
 set +e
 "$CMAKE" --build "$B" -j "$JOBS" --target MotorStormPR 2>&1 | {
     LAST=-1
@@ -230,15 +274,24 @@ set +e
         echo "$l" >> "$WORK/build.log"
         if [[ "$l" =~ ^\[([0-9]+)/([0-9]+)\] ]]; then
             P=$(( 27 + 72 * BASH_REMATCH[1] / BASH_REMATCH[2] ))
-            if [ "$P" != "$LAST" ]; then echo "PROGRESS $P"; LAST=$P; fi
-        elif [[ "$l" =~ error|FAILED ]]; then echo "$l"; fi
+            if [ "$P" != "$LAST" ]; then prog "$P"; LAST=$P; fi
+        elif [[ "$l" =~ $ERR_RE ]]; then echo "$l"; fi
     done
 }
 RC=${PIPESTATUS[0]}
 set -e
-[ "$RC" = 0 ] && [ -f "$B/MotorStormPR.exe" ] || die "The build failed (installer/work/build.log)"
+if [ "$RC" != 0 ] || [ ! -f "$B/MotorStormPR.exe" ]; then
+    # Repeat the first real errors at the end, where a player copies from.
+    ERRS=$(grep -E 'error( C[0-9]+)?:|LLVM ERROR|out of memory|bad_alloc|^FAILED:|Killed signal' "$WORK/build.log" | head -n 12 || true)
+    if [ -n "$ERRS" ]; then echo "First errors in installer/work/build.log:"; echo "$ERRS" | sed 's/^/  /'; fi
+    if echo "$ERRS" | grep -qE 'out of memory|bad_alloc|Killed signal'; then
+        echo "The compiler ran out of memory. Close other programs and build again."
+    fi
+    die "The build failed (installer/work/build.log)${ERRS:+: $(echo "$ERRS" | head -n1)}"
+fi
 # Online: the EOS credentials go next to the exe (the SDK DLL is copied there by the build).
 [ -f "$ROOT/eos.ini" ] && cp -f "$ROOT/eos.ini" "$B/"
+echo "$VERSION" > "$STAMP"
 if [ "$CLEAN_TOOLS" = 1 ]; then
     step "Removing the downloaded build tools" 99
     rm -rf "$ROOT/tools/llvm" "$ROOT/tools/xwin" "$ROOT/tools/cmake" "$ROOT/tools/ninja"

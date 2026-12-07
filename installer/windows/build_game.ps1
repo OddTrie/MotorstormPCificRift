@@ -8,13 +8,27 @@
 # Prints "STEP text" and "PROGRESS n" lines for the installer's progress page.
 #
 #   powershell -ExecutionPolicy Bypass -File build_game.ps1 -Disc <folder or .iso> [-Eboot <EBOOT.elf>] [-Background]
+#
+# RecompLauncher's setup step (MotorStormLauncher.exe --prepare) adds:
+#   -Machine     print "progress <0..1> <text>" lines, "wrong-input game <why>" for a bad disc, and
+#                the reason for a failure last
+#   -IfNeeded    "progress 1 Already built" and stop when build\MotorStormPR.exe is this version's
+#   -CopyDisc    copy a disc folder's PS3_GAME into game\disc too, so the game plays without it
+#   -InstallVs   install Visual Studio Build Tools with the C++ tools when they are missing
 param(
     [string]$Disc = "",
     [string]$Eboot = "",
     [switch]$Background,
+    [switch]$Machine,
+    [switch]$IfNeeded,
+    [switch]$CopyDisc,
+    [switch]$InstallVs,
     [string]$Root = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 )
 $ErrorActionPreference = "Stop"
+if ($Machine) { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false }
+# -Machine: the reason goes last, in one line (RecompLauncher shows a failed step's last lines).
+trap { if ($Machine) { Write-Host "Building the game failed: $($_.Exception.Message)"; exit 1 } else { break } }
 $ProgressPreference = "SilentlyContinue"
 $EbootSha = "bbb7fe2545e54847483439f59cda54e907db23a111d7afe9a1b655624886b287"
 $PythonUrl = "https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip"
@@ -22,31 +36,66 @@ $SevenZipUrl = "https://www.7-zip.org/a/7zr.exe"
 $Rpcs3Api = "https://api.github.com/repos/RPCS3/rpcs3-binaries-win/releases/latest"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-function Step([string]$t, [int]$p) { Write-Host "STEP $t"; Write-Host "PROGRESS $p" }
+$script:stepText = ""
+function Prog([int]$p) {
+    if ($Machine) { Write-Host ("progress {0} {1}" -f ($p / 100).ToString("0.00", [Globalization.CultureInfo]::InvariantCulture), $script:stepText) }
+    else { Write-Host "PROGRESS $p" }
+}
+function Step([string]$t, [int]$p) { $script:stepText = $t; if (-not $Machine) { Write-Host "STEP $t" }; Prog $p }
+# A disc the player picked that is wrong: RecompLauncher marks the pick and asks again.
+function Stop-Input([string]$why) { if ($Machine) { Write-Host "wrong-input game $why" }; throw $why }
+# Remove-Item -Recurse on a big tree fails now and then ("directory is not empty") while
+# antivirus, the search indexer or an Explorer window still holds a file in it: retry, then rd.
+function Remove-Tree([string]$Path, [switch]$Soft) {
+    for ($i = 0; ($i -lt 5) -and (Test-Path -LiteralPath $Path); $i++) {
+        if ($i) { Start-Sleep -Seconds 2 }
+        try { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } catch {}
+        if (Test-Path -LiteralPath $Path -PathType Container) { cmd /c "rd /s /q `"$Path`" 2>nul" }
+    }
+    if (Test-Path -LiteralPath $Path) {
+        $msg = "Could not delete $Path : a file in it is in use (an Explorer window, antivirus or the search indexer). Close it, or restart the PC, and run Rebuild game again."
+        if ($Soft) { Write-Host $msg } else { throw $msg }
+    }
+}
 $work = Join-Path $Root "installer\work"
 New-Item -ItemType Directory -Force $work, "$Root\game" | Out-Null
 if ($Background) { (Get-Process -Id $PID).PriorityClass = "BelowNormal" }
 
 # ---- Disc
 if ($Disc) {
-    if (-not (Test-Path -LiteralPath $Disc)) { throw "Disc not found: $Disc" }
-    # A .iso: copy only PS3_GAME (the game's data) into game\disc, so the image can be deleted.
-    # PS3_UPDATE (Sony's console firmware) and the rest of the image are not needed.
+    if (-not (Test-Path -LiteralPath $Disc)) { Stop-Input "Not found: $Disc" }
+    $Disc = (Resolve-Path -LiteralPath $Disc).Path
+    $iso = (Test-Path -LiteralPath $Disc -PathType Leaf) -and $Disc -match '\.iso$'
+    if (-not $iso) {
+        # A file in the disc folder (PS3_DISC.SFB at its root) stands for the folder, and so does its PS3_GAME.
+        if (Test-Path -LiteralPath $Disc -PathType Leaf) { $Disc = Split-Path -Parent $Disc }
+        if ((Split-Path -Leaf $Disc) -eq "PS3_GAME") { $Disc = Split-Path -Parent $Disc }
+        if (-not (Test-Path -LiteralPath (Join-Path $Disc "PS3_GAME\USRDIR\EBOOT.BIN"))) {
+            Stop-Input "That folder holds no PS3_GAME\USRDIR\EBOOT.BIN. Pick the disc folder (the one with PS3_GAME in it) or a decrypted .iso."
+        }
+    }
+    # A .iso (or, with -CopyDisc, a folder): copy only PS3_GAME (the game's data) into game\disc, so
+    # the game plays without the player's copy. PS3_UPDATE (Sony's console firmware) is not needed.
     $copy = Join-Path $Root "game\disc"
-    if ((Test-Path -LiteralPath $Disc -PathType Leaf) -and $Disc -match '\.iso$') {
+    if ($iso -or $CopyDisc) {
         if (-not (Test-Path (Join-Path $copy "PS3_GAME\USRDIR"))) {
-            Step "Copying the game data out of the disc image" 1
-            $img = Get-DiskImage -ImagePath (Resolve-Path -LiteralPath $Disc).Path
-            $mine = $false
-            if (-not $img.Attached) { $img = Mount-DiskImage -ImagePath $img.ImagePath -PassThru; $mine = $true }
+            $mine = $false; $img = $null
             try {
-                $src = ($img | Get-Volume).DriveLetter + ":\PS3_GAME"
-                if (-not (Test-Path "$src\USRDIR")) { throw "The .iso holds no PS3_GAME folder (it must be a decrypted image)." }
+                if ($iso) {
+                    Step "Copying the game data out of the disc image" 1
+                    $img = Get-DiskImage -ImagePath $Disc
+                    if (-not $img.Attached) { $img = Mount-DiskImage -ImagePath $img.ImagePath -PassThru; $mine = $true }
+                    $src = ($img | Get-Volume).DriveLetter + ":\PS3_GAME"
+                    if (-not (Test-Path "$src\USRDIR")) { Stop-Input "The .iso holds no PS3_GAME folder. It must be a decrypted image." }
+                } else {
+                    Step "Copying the game data from your disc folder" 1
+                    $src = Join-Path $Disc "PS3_GAME"
+                }
                 $tmp = "$copy.tmp"
-                if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+                Remove-Tree $tmp
                 robocopy $src "$tmp\PS3_GAME" /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 | Out-Null
-                if ($LASTEXITCODE -ge 8) { throw "Copying the game data failed (robocopy $LASTEXITCODE)" }
-                if (Test-Path $copy) { Remove-Item -Recurse -Force $copy }
+                if ($LASTEXITCODE -ge 8) { throw "Copying the game data failed (robocopy $LASTEXITCODE). Is the drive full?" }
+                Remove-Tree $copy
                 Move-Item $tmp $copy
             } finally { if ($mine) { Dismount-DiskImage -ImagePath $img.ImagePath | Out-Null } }
         }
@@ -58,6 +107,52 @@ if ($Disc) {
     $Disc = (Get-Content (Join-Path $Root "disc.txt") -TotalCount 1).Trim()
 }
 
+# ---- Already built? RecompLauncher runs its setup step again after every release.
+# build\build-version.txt is written only once a build has finished, and removed before one starts.
+$b = Join-Path $Root "build"
+$stamp = Join-Path $b "build-version.txt"
+$version = if (Test-Path "$Root\version.txt") { (Get-Content "$Root\version.txt" -TotalCount 1).Trim() } else { "dev" }
+if ($IfNeeded -and (Test-Path "$b\MotorStormPR.exe") -and (Test-Path $stamp) -and
+    ((Get-Content $stamp -TotalCount 1).Trim() -eq $version)) {
+    if ($Machine) { Write-Host "progress 1 Already built" } else { Step "Already built" 100 }
+    exit 0
+}
+
+# ---- Microsoft's C++ tools (clang-cl, CMake, Ninja), from any Visual Studio 2022 or newer
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vsParts = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "Microsoft.VisualStudio.Component.VC.CMake.Project", "Microsoft.VisualStudio.Component.VC.Llvm.Clang"
+function Find-Vs([switch]$WithCpp) {
+    if (-not (Test-Path $vswhere)) { return $null }
+    $a = @("-nologo", "-latest", "-products", "*", "-version", "[17.0,", "-format", "json")
+    if ($WithCpp) { $a += "-requires"; $a += $vsParts }
+    $j = & $vswhere @a | Out-String
+    if (-not $j.Trim()) { return $null }
+    @(ConvertFrom-Json $j) | Select-Object -First 1
+}
+if (-not (Find-Vs -WithCpp)) {
+    $have = Find-Vs
+    if (-not $InstallVs) {
+        throw "Building needs Microsoft's C++ tools (Visual Studio Build Tools 2022 with the C++ build tools and the Clang compiler), and they are not installed."
+    }
+    # Windows asks for administrator permission: the Visual Studio Installer needs it.
+    $add = @("--add", "Microsoft.VisualStudio.Component.VC.Llvm.Clang", "--add", "Microsoft.VisualStudio.Component.VC.CMake.Project", "--includeRecommended", "--passive", "--norestart")
+    if ($have) {
+        Step "Adding the C++ tools to $($have.displayName) (Windows asks for permission)" 1
+        $wl = if ($have.productId -eq "Microsoft.VisualStudio.Product.BuildTools") { "Microsoft.VisualStudio.Workload.VCTools" } else { "Microsoft.VisualStudio.Workload.NativeDesktop" }
+        $exe = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+        $a = @("modify", "--installPath", "`"$($have.installationPath)`"", "--add", $wl) + $add
+    } else {
+        Step "Downloading Visual Studio Build Tools" 1
+        $exe = Join-Path $work "vs_BuildTools.exe"
+        Invoke-WebRequest "https://aka.ms/vs/17/release/vs_BuildTools.exe" -OutFile $exe -UseBasicParsing
+        Step "Installing Visual Studio Build Tools, about 3 to 6 GB (Windows asks for permission)" 1
+        $a = @("--add", "Microsoft.VisualStudio.Workload.VCTools") + $add + @("--wait")
+    }
+    $p = Start-Process $exe -ArgumentList $a -Verb RunAs -Wait -PassThru
+    Remove-Item (Join-Path $work "vs_BuildTools.exe") -ErrorAction SilentlyContinue
+    if (-not (Find-Vs -WithCpp)) { throw "The Visual Studio Installer did not finish installing the C++ tools (exit $($p.ExitCode))." }
+}
+
 # ---- Python (the lifting tools need only its standard library)
 $py = Join-Path $Root "tools\python\python.exe"
 if (-not (Test-Path $py)) {
@@ -65,7 +160,7 @@ if (-not (Test-Path $py)) {
     $zip = Join-Path $work "python.zip"
     Invoke-WebRequest $PythonUrl -OutFile $zip -UseBasicParsing
     Expand-Archive $zip (Join-Path $Root "tools\python") -Force
-    Remove-Item $zip
+    Remove-Item $zip -ErrorAction SilentlyContinue
 }
 
 # ---- EBOOT.elf
@@ -91,9 +186,11 @@ if ((Test-Path $elf) -and (Test-Eboot $elf)) {
         }
         if ((Split-Path -Leaf $tree) -eq "PS3_GAME") { $tree = Split-Path -Parent $tree }
         $bin = Join-Path $tree "PS3_GAME\USRDIR\EBOOT.BIN"
-        if (-not (Test-Path -LiteralPath $bin)) { throw "$bin not found. Pick the disc folder that holds PS3_GAME, or a decrypted .iso." }
+        if (-not (Test-Path -LiteralPath $bin)) { Stop-Input "$bin not found. Pick the disc folder that holds PS3_GAME, or a decrypted .iso." }
         $dec = Join-Path $work "decrypt"
-        if (Test-Path $dec) { Remove-Item -Recurse -Force $dec }
+        # A locked leftover from an earlier run is left alone: decrypt in a fresh folder instead.
+        Remove-Tree $dec -Soft
+        if (Test-Path -LiteralPath $dec) { $dec = Join-Path $work ("decrypt-" + (Get-Date -Format "yyyyMMddHHmmss")) }
         New-Item -ItemType Directory -Force "$dec\rpcs3" | Out-Null
         Copy-Item -LiteralPath $bin "$dec\EBOOT.BIN"
     } finally { if ($mounted) { Dismount-DiskImage -ImagePath $mounted.ImagePath | Out-Null } }
@@ -110,9 +207,9 @@ if ((Test-Path $elf) -and (Test-Eboot $elf)) {
     $p = Start-Process "$dec\rpcs3\rpcs3.exe" -ArgumentList "--decrypt", "`"$dec\EBOOT.BIN`"" -WorkingDirectory "$dec\rpcs3" -Wait -PassThru -WindowStyle Hidden
     $out = Get-ChildItem $dec -Filter "EBOOT.elf" -Recurse | Select-Object -First 1
     if (-not $out) { throw "RPCS3 did not write EBOOT.elf (exit $($p.ExitCode))." }
-    if (-not (Test-Eboot $out.FullName)) { throw "The decrypted EBOOT is not the BCES00129 (Europe) executable this port is built from." }
+    if (-not (Test-Eboot $out.FullName)) { Stop-Input "This is not the European disc (BCES00129) this port is built from." }
     Copy-Item $out.FullName $elf -Force
-    Remove-Item -Recurse -Force $dec
+    Remove-Tree $dec -Soft
 }
 
 # ---- Lift
@@ -127,10 +224,10 @@ $srcTools = Join-Path $Root "ps3recomp\tools"
 Step "Lifting the SPU code" 5
 & $py -I "$common\regen_spu.py" $Root $elf $sdkTools
 if ($LASTEXITCODE) { throw "Lifting the SPU code failed" }
-Write-Host "PROGRESS 10"
+Prog 10
 & $py -I "$common\regen_ppu.py" $Root $elf $sdkTools $srcTools
 if ($LASTEXITCODE) { throw "Lifting the PPU code failed" }
-Write-Host "PROGRESS 25"
+Prog 25
 
 # ---- Configure
 Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);'
@@ -142,7 +239,7 @@ $ramGb = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 $jobs = [Math]::Max(1, [Math]::Min($cores, [int]($ramGb / 3)))
 if ($Background) { $jobs = [Math]::Max(1, [int]($jobs / 2)) }
 Step "Configuring the build ($jobs jobs, AVX2 $opt)" 26
-$b = Join-Path $Root "build"
+Remove-Item $stamp -ErrorAction SilentlyContinue
 # Files dated in the future (installed by 0.1.1 west of UTC+1, or copied from a PC with a clock
 # ahead) make ninja regenerate build.ninja forever: "still dirty after 100 tries". Date them now.
 $now = Get-Date
@@ -169,14 +266,26 @@ if ($LASTEXITCODE) { Get-Content "$work\configure.log" -Tail 30; throw "Configur
 # ---- Build: ninja's [n/total] becomes PROGRESS 27..99
 Step "Compiling (this is the long part)" 27
 $last = -1
+# One log per run (the previous one is kept), so the first error in it is this run's.
+$log = Join-Path $work "build.log"
+if (Test-Path $log) { Move-Item $log (Join-Path $work "build.previous.log") -Force -ErrorAction SilentlyContinue }
 cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake --build `"$b`" -j $jobs --target MotorStormPR 2>&1" | ForEach-Object {
-    Add-Content "$work\build.log" $_
+    Add-Content $log $_
     if ($_ -match '^\[(\d+)/(\d+)\]') {
         $p = 27 + [int](72 * [int]$Matches[1] / [int]$Matches[2])
-        if ($p -ne $last) { Write-Host "PROGRESS $p"; $last = $p }
-    } elseif ($_ -match 'error|FAILED') { Write-Host $_ }
+        if ($p -ne $last) { Prog $p; $last = $p }
+    } elseif ($_ -match 'error( C[0-9]+)?:|^FAILED:|LLVM ERROR') { Write-Host $_ }
 }
-if ($LASTEXITCODE -or -not (Test-Path "$b\MotorStormPR.exe")) { throw "The build failed (installer\work\build.log)" }
+if ($LASTEXITCODE -or -not (Test-Path "$b\MotorStormPR.exe")) {
+    # Repeat the first real errors at the end, where a player copies from.
+    $errs = @(Select-String -LiteralPath $log -Pattern 'error( C\d+)?:|LLVM ERROR|out of memory|bad_alloc|^FAILED:|crash backtrace|PLEASE submit a bug' -ErrorAction SilentlyContinue |
+        Select-Object -First 12 | ForEach-Object { $_.Line })
+    if ($errs) { Write-Host "First errors in installer\work\build.log:"; $errs | ForEach-Object { Write-Host "  $_" } }
+    if (($errs -join "`n") -match 'out of memory|bad_alloc|not enough memory|paging file') {
+        Write-Host "The compiler ran out of memory. Close other programs and run Rebuild game again: it builds fewer files at once."
+    }
+    throw "The build failed (installer\work\build.log)$(if ($errs) { ': ' + $errs[0].Trim() })"
+}
 
 # The game links the MSVC runtime dynamically; put it next to the exe so no redistributable is needed.
 $vs = (cmd /v:on /c "call `"$Root\tools\vsenv.cmd`" && echo !VCToolsRedistDir!" | Select-Object -Last 1).Trim()
@@ -184,4 +293,5 @@ $crt = Get-ChildItem "$vs\x64\Microsoft.VC*.CRT" -Directory -ErrorAction Silentl
 if ($crt) { Copy-Item "$($crt.FullName)\*.dll" $b -Force }
 # Online: the EOS credentials go next to the exe (the SDK DLL is copied there by the build).
 if (Test-Path "$Root\eos.ini") { Copy-Item "$Root\eos.ini" $b -Force }
+Set-Content $stamp $version -Encoding ascii
 Step "Done" 100
