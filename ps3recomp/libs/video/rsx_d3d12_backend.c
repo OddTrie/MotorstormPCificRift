@@ -14061,12 +14061,15 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
  * Returns 1 with *emitted indices, or 0 to take the list path. */
 /* The fused strip loop in its own small functions: inside upload_strip_vp_ix
  * (184 KB once inlined) the loop kept n, nnew, maxix, gen, gi, gib, gip, rv
- * and seg on the stack. Same loop text, same results. FS_SPLIT=0 runs the
- * inline copy instead. */
+ * and seg on the stack. Same loop text, same results. Off by default (FS_SPLIT=1 turns it
+ * on; unmeasured on the Deck). min/max are tracked while writing: gi is a GPU upload
+ * buffer (write-combined), and a pass reading it back after the loop made
+ * this ~5x slower on the Deck (0.1.2). Otherwise the
+ * inline copy runs. */
 typedef struct { u32 seg, n, nnew, minix, maxix, m; } FsSt;
-#define FSX_RES(V, S) do { if ((S) == ~0u) { const u32 _v = (V);                 if (_v >= (1u << 20)) { ixg_abort(3); return 0; }                 IxEnt* const _e = &ent[_v];                 if (_e->stamp != gen) { _e->stamp = gen; _e->slot = (S) = n++;                     gi[nnew++] = _v; }                 else (S) = _e->slot; } } while (0)
+#define FSX_RES(V, S) do { if ((S) == ~0u) { const u32 _v = (V);                 if (_v >= (1u << 20)) { ixg_abort(3); return 0; }                 IxEnt* const _e = &ent[_v];                 if (_e->stamp != gen) { _e->stamp = gen; _e->slot = (S) = n++;                     if (_v < minix) minix = _v; if (_v > maxix) maxix = _v; gi[nnew++] = _v; }                 else (S) = _e->slot; } } while (0)
 #define FSX_STRIP(LD, RST, FAN) do {             u32 pm2 = (first >= seg + 2) ? LD(gip, first - 2) : 0;             u32 pm1 = (first >= seg + 1) ? LD(gip, first - 1) : 0;             u32 fa  = (first > seg) ? LD(gip, seg) : 0;             u32 s2 = ~0u, s1 = ~0u, sf = ~0u;             for (u32 k = first; k < gend; k++) {                 const u32 cur = LD(gip, k); u32 sc = ~0u;                 if (RST && cur == rv) { seg = k + 1; continue; }                 if (FAN && k == seg) { fa = cur; sf = ~0u; }                 if (k >= seg + 2) {                     if (FAN) {                         if (fa != pm1 && pm1 != cur && fa != cur) {                             FSX_RES(fa, sf); FSX_RES(pm1, s1); FSX_RES(cur, sc);                             gib[m] = sf; gib[m + 1] = s1; gib[m + 2] = sc; m += 3; }                     } else if (pm2 != pm1 && pm1 != cur && pm2 != cur) {                         if ((k - seg) & 1) { FSX_RES(pm2, s2); FSX_RES(cur, sc); FSX_RES(pm1, s1);                             gib[m] = s2; gib[m + 1] = sc; gib[m + 2] = s1; }                         else { FSX_RES(pm2, s2); FSX_RES(pm1, s1); FSX_RES(cur, sc);                             gib[m] = s2; gib[m + 1] = s1; gib[m + 2] = sc; }                         m += 3;                     }                 }                 pm2 = pm1; pm1 = cur; s2 = s1; s1 = sc;             } } while (0)
-#define FSX_FN(NAME, LD, RST, FAN) static __attribute__((noinline)) int NAME(const u8* gip, u32 first, u32 gend, u32 rv, IxEnt* const ent, const u32 gen, u32* const gi, u32* const gib, FsSt* st) {     u32 seg = st->seg, n = st->n, nnew = 0, m = 0; (void)rv;     FSX_STRIP(LD, RST, FAN);     u32 minix = 0xFFFFFFFFu, maxix = 0; for (u32 _i = 0; _i < nnew; _i++) { const u32 _v = gi[_i]; minix = _v < minix ? _v : minix; maxix = _v > maxix ? _v : maxix; }     st->seg = seg; st->n = n; st->nnew = nnew; st->minix = minix; st->maxix = maxix; st->m = m; return 1; }
+#define FSX_FN(NAME, LD, RST, FAN) static __attribute__((noinline)) int NAME(const u8* gip, u32 first, u32 gend, u32 rv, IxEnt* const ent, const u32 gen, u32* const gi, u32* const gib, FsSt* st) {     u32 seg = st->seg, n = st->n, nnew = 0, m = 0, minix = 0xFFFFFFFFu, maxix = 0; (void)rv;     FSX_STRIP(LD, RST, FAN);     st->seg = seg; st->n = n; st->nnew = nnew; st->minix = minix; st->maxix = maxix; st->m = m; return 1; }
 FSX_FN(fsx_16_r_f, ix_ld16, 1, 1)
 FSX_FN(fsx_16_r_s, ix_ld16, 1, 0)
 FSX_FN(fsx_16_n_f, ix_ld16, 0, 1)
@@ -14123,7 +14126,7 @@ static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int 
 #define FS_STRIP_W(LD) do {             if (restart) { if (fan) FS_STRIP(LD, 1, 1); else FS_STRIP(LD, 1, 0); }             else         { if (fan) FS_STRIP(LD, 0, 1); else FS_STRIP(LD, 0, 0); } } while (0)
         const unsigned long long _vt0 = s_vs_on > 0 ? __rdtsc() : 0;
         static int s_fs_split = -1;
-        if (s_fs_split < 0) { const char* e = getenv("FS_SPLIT"); s_fs_split = !(e && e[0] == '0'); }
+        if (s_fs_split < 0) { const char* e = getenv("FS_SPLIT"); s_fs_split = (e && e[0] == '1'); }
         if (s_fs_split) {
             FsSt fst = { seg, n, 0, 0, 0, 0 };
             if (!s_fsx[(g16 ? 0 : 4) + (restart ? 0 : 2) + (fan ? 0 : 1)](gip, first, gend, rv, ent, gen, gi, gib, &fst)) return 0;
