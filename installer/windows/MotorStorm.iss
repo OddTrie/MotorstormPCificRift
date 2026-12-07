@@ -12,7 +12,7 @@
 ; /BUILD=fast|background|none (default fast; none for /SILENT installs, which never install Visual Studio).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #ifndef Stage
   #define Stage "..\out\stage\windows"
@@ -67,7 +67,13 @@ Name: "{autodesktop}\MotorStorm PCific Rift"; Filename: "{app}\MotorStormLaunche
 [Run]
 Filename: "{app}\MotorStormLauncher.exe"; Description: "{cm:LaunchProgram,MotorStorm PCific Rift}"; Flags: nowait postinstall skipifsilent; Check: GameBuilt
 
+[InstallDelete]
+; 0.1.0 shipped this profile in LLVM 22's format, which VS 2022's clang cannot read. The build
+; now makes it on the player's PC from game.proftext, in their own clang's format.
+Type: files; Name: "{app}\installer\common\game.profdata"
+
 [UninstallDelete]
+Type: files; Name: "{app}\installer\common\game.profdata"
 ; Made on the player's PC from their disc.
 Type: filesandordirs; Name: "{app}\build"
 Type: filesandordirs; Name: "{app}\recompiled"

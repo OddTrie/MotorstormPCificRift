@@ -199,10 +199,15 @@ CORES=$(nproc); RAM=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 ))
 # The lifted files are ~150k lines each; clang needs ~3 GB per job on them.
 JOBS=$(( RAM / 3 )); [ "$JOBS" -gt "$CORES" ] && JOBS=$CORES; [ "$JOBS" -lt 1 ] && JOBS=1
 if [ "$BG" = 1 ] && [ "$JOBS" -gt 1 ]; then JOBS=$(( JOBS / 2 )); fi
-# The profile comes from a newer LLVM than some distros ship; use it only if this LLVM reads it.
+# The speed profile ships as text: an indexed .profdata from a newer LLVM cannot be read by an
+# older one, so this LLVM writes its own. Without it the game still builds, only slower.
 PGO=(-DPORT_PROFILE_MODE=OFF)
-if [ -n "$PROFDATA" ] && "$PROFDATA" show "$COMMON/game.profdata" >/dev/null 2>&1; then
+# It goes where 0.1.0 shipped its .profdata, the path older build folders were configured with.
+if [ -n "$PROFDATA" ] && "$PROFDATA" merge "$COMMON/game.proftext" -o "$COMMON/game.profdata" >"$WORK/profdata.log" 2>&1; then
     PGO=(-DPORT_PROFILE_MODE=USE "-DPORT_PROFILE_DATA=$COMMON/game.profdata")
+else
+    echo "The speed profile could not be read (installer/work/profdata.log): building without it."
+    rm -f "$COMMON/game.profdata"
 fi
 step "Configuring the build ($JOBS jobs, AVX2 $AVX)" 26
 B="$ROOT/build"

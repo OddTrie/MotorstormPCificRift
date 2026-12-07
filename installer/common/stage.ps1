@@ -2,7 +2,7 @@
 # The install folder mirrors the repo root (the launcher finds it by tools\play60.ps1).
 # The player's PC rebuilds recompiled\ and spu\ from their own EBOOT (installer\common\regen_*.py).
 #
-#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.0
+#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.1
 $ErrorActionPreference = "Stop"
 
 function Copy-Tree([string]$from, [string]$to, [string[]]$xd = @(), [string[]]$xf = @()) {
@@ -60,7 +60,8 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
     # SPU workload fingerprints and names; the lifted code is regenerated.
     # edgezlib_hle.h is the port's own inflate, hooked in by regen_spu.py.
     Copy-Item "$repo\spu\spu_workloads.c", "$repo\spu\edgezlib_hle.h" "$Stage\spu"
-    Copy-Tree "$repo\installer\common" "$Stage\installer\common" $junk ("make_spu_recipe.py")
+    # game.profdata is made on the player's PC from game.proftext (by their own llvm-profdata), never shipped.
+    Copy-Tree "$repo\installer\common" "$Stage\installer\common" $junk ("make_spu_recipe.py", "game.profdata")
     # Online (src/online/ms_lobby.cpp): the EOS SDK headers the build needs, the runtime DLL, Epic's
     # third-party notices, and the product's client credentials (eos.ini, copied next to the exe).
     $eos = Resolve-Path "$repo\..\EOS"

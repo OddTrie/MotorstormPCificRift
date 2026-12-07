@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MotorStormPR
-    VERSION 0.1.0
+    VERSION 0.1.1
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )
@@ -304,10 +304,16 @@ if(SPU_SOURCES)
             if(PORT_SPU_FP_NATIVE_TASKS)
                 string(APPEND _fpn_re "|spu_task_")
             endif()
-            if(PORT_SPU_FP_NATIVE_SOUND)
-                string(APPEND _fpn_re "|fmod_dsp_|spu_000")
-            endif()
             list(FILTER _fpn INCLUDE REGEX "/(${_fpn_re})[^/]+/")
+            # The sound code always gets the clamped mode (SPU_FP_NATIVE=3), so the
+            # mixer never sees an inf/NaN, whatever the other files use. Keep OFF:
+            # on the Deck (2026-12-07) the mixer (spu_0001) then hit its own
+            # HALT-ASSERT (heqi pc 0x3810C) a minute into a race and the game aborted.
+            if(PORT_SPU_FP_NATIVE_SOUND)
+                set(_fpn_snd ${SPU_SOURCES})
+                list(FILTER _fpn_snd INCLUDE REGEX "/(fmod_dsp_|spu_000)[^/]+/")
+                set_property(SOURCE ${_fpn_snd} APPEND PROPERTY COMPILE_DEFINITIONS SPU_FP_NATIVE=3)
+            endif()
             # PORT_SPU_FP_NATIVE_CLAMP=ON: out-of-range results become +-FLT_MAX, NaN +0
             # (SPU_FP_NATIVE=3) instead of x86 inf/NaN.
             option(PORT_SPU_FP_NATIVE_CLAMP "Clamp native float results to the finite range" OFF)

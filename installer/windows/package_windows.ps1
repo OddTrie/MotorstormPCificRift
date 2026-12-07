@@ -2,8 +2,8 @@
 # Stages the port's source (common\stage.ps1, which checks no game code, data or keys go in),
 # adds build_game.ps1 and runs Inno Setup 6 (winget install JRSoftware.InnoSetup).
 #
-#   powershell -ExecutionPolicy Bypass -File package_windows.ps1 [-Version 0.1.0]
-param([string]$Version = "0.1.0")
+#   powershell -ExecutionPolicy Bypass -File package_windows.ps1 [-Version 0.1.1]
+param([string]$Version = "0.1.1")
 $ErrorActionPreference = "Stop"
 
 $installer = Resolve-Path "$PSScriptRoot\.."

@@ -5,7 +5,22 @@ rem every build recompiles all ~425 steps. Refuse to start while another ninja i
 tasklist /fi "imagename eq ninja.exe" 2>nul | find /i "ninja.exe" >nul && (echo build.cmd: another ninja.exe is running; wait for it to finish& exit /b 1)
 call "%~dp0vsenv.cmd" || exit /b 1
 rem Cut off a corrupt .ninja_deps tail that ninja itself fails to recover from (see ninja_deps_check.py).
-where python >nul 2>nul && python -I "%~dp0ninja_deps_check.py" "%~dp0..\build"
+rem Not the Store's python.exe alias in WindowsApps: it only prints how to install Python.
+set "PY="
+for /f "delims=" %%p in ('where python 2^>nul ^| findstr /v /i /c:"WindowsApps"') do if not defined PY set "PY=%%p"
+if not defined PY if exist "%~dp0python\python.exe" set "PY=%~dp0python\python.exe"
+if defined PY "%PY%" -I "%~dp0ninja_deps_check.py" "%~dp0..\build"
+rem The speed profile ships as text (installer\common\game.proftext); an indexed .profdata from a
+rem newer LLVM cannot be read by an older clang. Write it with the llvm-profdata next to the
+rem compiler this build folder was configured with (which may not be the newest VS), whenever it
+rem is missing (Setup deletes it on every update).
+set "PROFTXT=%~dp0..\installer\common\game.proftext"
+set "PROFDAT=%~dp0..\installer\common\game.profdata"
+set "CC="
+if exist "%~dp0..\build\CMakeCache.txt" for /f "tokens=2 delims==" %%c in ('findstr /b /c:"CMAKE_C_COMPILER:" "%~dp0..\build\CMakeCache.txt"') do set "CC=%%c"
+if exist "%PROFTXT%" if not exist "%PROFDAT%" if defined CC for %%c in ("%CC%") do (
+  "%%~dpcllvm-profdata.exe" merge "%PROFTXT%" -o "%PROFDAT%" || echo build.cmd: could not convert the speed profile
+)
 rem Optional 2nd arg: one target, e.g. "build.cmd 4 MotorStormPR" (the launcher uses this).
 set "TGT="
 if not "%~2"=="" set "TGT=--target %~2"

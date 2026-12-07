@@ -143,10 +143,20 @@ $jobs = [Math]::Max(1, [Math]::Min($cores, [int]($ramGb / 3)))
 if ($Background) { $jobs = [Math]::Max(1, [int]($jobs / 2)) }
 Step "Configuring the build ($jobs jobs, AVX2 $opt)" 26
 $b = Join-Path $Root "build"
+# The speed profile ships as text: an indexed .profdata from a newer LLVM (VS 2026) cannot be read
+# by an older clang (VS 2022), so the player's own llvm-profdata writes it. Without it the game
+# still builds, only slower. It goes where 0.1.0 shipped its .profdata, the path older build
+# folders were configured with, so tools\build.cmd keeps working on them.
 $prof = Join-Path $common "game.profdata"
-$cfg = "-S `"$Root`" -B `"$b`" -G Ninja -DCMAKE_BUILD_TYPE=Port -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl " +
+cmd /c "call `"$Root\tools\vsenv.cmd`" && llvm-profdata merge `"$common\game.proftext`" -o `"$prof`" > `"$work\profdata.log`" 2>&1"
+if ($LASTEXITCODE) {
+    Write-Host "The speed profile could not be read (installer\work\profdata.log): building without it."
+    Remove-Item $prof -ErrorAction SilentlyContinue
+    $pgo = "-DPORT_PROFILE_MODE=OFF"
+} else { $pgo = "-DPORT_PROFILE_MODE=USE `"-DPORT_PROFILE_DATA=$prof`"" }
+$cfg ="-S `"$Root`" -B `"$b`" -G Ninja -DCMAKE_BUILD_TYPE=Port -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl " +
        "-DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$opt -DPORT_PPU_FMA=$opt -DPORT_PPU_VMX_FMA4=$opt -DPORT_THINLTO_SPU=ON -DPORT_SPU_NATIVE_RZ=$opt " +
-       "-DPORT_SPU_ASSUME_RZ=$opt -DPORT_SPU_HASWELL_TUNE=$opt -DPORT_PROFILE_MODE=USE `"-DPORT_PROFILE_DATA=$prof`""
+       "-DPORT_SPU_ASSUME_RZ=$opt -DPORT_SPU_HASWELL_TUNE=$opt $pgo"
 cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake $cfg > `"$work\configure.log`" 2>&1"
 if ($LASTEXITCODE) { Get-Content "$work\configure.log" -Tail 30; throw "Configuring the build failed (installer\work\configure.log)" }
 
