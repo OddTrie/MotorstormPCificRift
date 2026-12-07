@@ -12,7 +12,7 @@
 ; /BUILD=fast|background|none (default fast; none for /SILENT installs, which never install Visual Studio).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 #ifndef Stage
   #define Stage "..\out\stage\windows"
@@ -38,6 +38,10 @@ WizardStyle=modern
 SetupIconFile={#Stage}\assets\branding\app.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
+; Store and set file times in UTC. The default (local time of the packaging PC) dated the files
+; hours in the future for players west of it, and ninja then regenerated build.ninja forever
+; ("manifest 'build.ninja' still dirty after 100 tries", issue #4).
+TimeStampsInUTC=yes
 OutputDir={#OutputDir}
 OutputBaseFilename=MotorStormPR-{#AppVersion}-windows-x64-setup
 UninstallDisplayIcon={app}\MotorStormLauncher.exe

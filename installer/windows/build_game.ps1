@@ -143,6 +143,12 @@ $jobs = [Math]::Max(1, [Math]::Min($cores, [int]($ramGb / 3)))
 if ($Background) { $jobs = [Math]::Max(1, [int]($jobs / 2)) }
 Step "Configuring the build ($jobs jobs, AVX2 $opt)" 26
 $b = Join-Path $Root "build"
+# Files dated in the future (installed by 0.1.1 west of UTC+1, or copied from a PC with a clock
+# ahead) make ninja regenerate build.ninja forever: "still dirty after 100 tries". Date them now.
+$now = Get-Date
+Get-ChildItem $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -gt $now } |
+    ForEach-Object { try { $_.LastWriteTime = $now } catch {} }
 # The speed profile ships as text: an indexed .profdata from a newer LLVM (VS 2026) cannot be read
 # by an older clang (VS 2022), so the player's own llvm-profdata writes it. Without it the game
 # still builds, only slower. It goes where 0.1.0 shipped its .profdata, the path older build
