@@ -1,0 +1,635 @@
+/* The port's own settings page, opened from the game's Options menu and from
+ * Options in the pause menu.
+ *
+ * The game's Options page (gui/options.gui) has a fourth entry, LANGUAGE, that
+ * it hides unless the script function DisplayLanguageSelection says yes. At
+ * boot, function descriptors in guest memory are pointed at host code:
+ *   DisplayLanguageSelection  -> yes, once the entry has been turned into
+ *                                PCIFIC (ms_menu_layout, one hook in lifted code)
+ *   GameTypeSetDemo           -> open this page (no .gui file uses the name)
+ * The pause menu's Options (gui/pausemenu-options.gui) has no spare entry, so
+ * it gets a fourth row (add_pause_row). That page also hides itself on every
+ * Cross, before the row's own action runs. So the rows report which one is
+ * highlighted (GameTypeSetDemoSplitScreen: ours, GameTypeSetGui: another),
+ * and the page asks WidgetHasFocus whether to hide. No .gui file uses those
+ * names; they point at host code too.
+ * Nothing on the disc changes. MS_SETTINGS_MENU=0 turns it off.
+ *
+ * The page is drawn with GDI into an image that the renderer copies over the
+ * finished frame (rsx_host_overlay), so it also works in fullscreen and under
+ * Proton. While it is open, cellPad hands its buttons here and the game sees
+ * none. Settings are kept in launcher.ini, shared with the launcher. */
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "ppu_recomp.h"
+#include "win32_compat.h"
+#ifdef _WIN32
+#include <windows.h>
+#undef min
+#undef max
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern "C" void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+extern "C" uint8_t* vm_base;
+extern "C" {
+/* cellPad.c: gets port 0's digital buttons (DIGITAL1 | DIGITAL2 << 8); nonzero = hide them from the game. */
+extern int (*volatile cellPad_host_menu_input)(unsigned buttons);
+/* cellAudio.c: output gain, < 0 = not set yet. */
+extern volatile float cellAudio_host_volume;
+/* rsx_d3d12_backend.c: RGBA8 image to copy over the frame, or 0. */
+extern int (*volatile rsx_host_overlay)(unsigned bw, unsigned bh, unsigned* w, unsigned* h,
+                                        unsigned char* dst, unsigned pitch, unsigned cap);
+void rsx_host_set_fullscreen(int on);
+}
+
+#define SLOG(...) do { fprintf(stderr, "[settings] " __VA_ARGS__); fputc('\n', stderr); } while (0)
+
+/* ---- settings ---- */
+struct Setting {
+    const char* key;                 /* launcher.ini */
+    const char* label;
+    const char* help;
+    int lo, hi, step, def;
+    bool live;
+    int value, booted;
+};
+enum { S_FPS, S_RES, S_FULL, S_VOL, S_O3, S_LOGO, S_COUNT };
+static Setting g_set[S_COUNT] = {
+    { "fps", "Frame rate", "30 is the original speed. 60 is optional and not steady yet.", 30, 60, 30, 30, false, 0, 0 },
+    { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 1, 4, 1, 1, false, 0, 0 },
+    { "fullscreen", "Fullscreen", "Fills the screen the game is on.", 0, 1, 1, 0, true, 0, 0 },
+    { "volume", "Volume", "Volume of the whole game. Music and effects are under Audio.", 0, 100, 5, 100, true, 0, 0 },
+    { "fxc_o3", "Faster shaders", "Takes longer to prepare shaders the first time they are used.", 0, 1, 1, 1, false, 0, 0 },
+    { "recomp_logo", "PCific logo", "Shows the PCific logo when the game starts.", 0, 1, 1, 1, false, 0, 0 },
+};
+enum { R_NAME = S_COUNT, R_COUNT };          /* the last row: the online name */
+static std::mutex g_lock;
+static char g_ini[MAX_PATH];
+static std::atomic<bool> g_open{false};
+static bool g_deaf, g_dirty;
+static int g_sel;
+static unsigned g_prev, g_version = 1;
+
+/* ---- online name (launcher.ini name=, read by main at boot) ---- */
+static std::string g_name, g_name_booted, g_os_name, g_edit;
+static bool g_editing, g_name_bad, g_kb_prime;
+static int g_cur;
+static const char kChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/* An online ID: 3-16 letters, digits, - or _, starting with a letter. */
+static bool name_ok(const std::string& s)
+{
+    if (s.size() < 3 || s.size() > 16 || !isalpha((unsigned char)s[0])) return false;
+    for (char c : s) if (!isalnum((unsigned char)c) && c != '-' && c != '_') return false;
+    return true;
+}
+
+static void edit_start()
+{
+    g_edit = g_name.empty() ? (name_ok(g_os_name) ? g_os_name : "Player") : g_name;
+    g_cur = (int)g_edit.size() < 16 ? (int)g_edit.size() : 15;
+    g_editing = true; g_name_bad = false; g_kb_prime = true; g_version++;
+}
+
+static void edit_end(bool keep)
+{
+    if (keep && !name_ok(g_edit)) { g_name_bad = true; g_version++; return; }
+    if (keep && g_edit != g_name) { g_name = g_edit; g_dirty = true; }
+    g_editing = false; g_name_bad = false; g_version++;
+}
+
+static void edit_insert(char c)
+{
+    if (g_edit.size() >= 16) return;
+    g_edit.insert(g_edit.begin() + g_cur, c);    g_cur = std::min(g_cur + 1, 15);
+    g_name_bad = false; g_version++;
+}
+
+/* Up/Down: the next or previous character at the cursor (past the end: a new one). */
+static void edit_cycle(int dir)
+{
+    const int n = (int)sizeof kChars - 1;
+    if (g_cur >= (int)g_edit.size()) {
+        if (g_edit.size() < 16) { g_edit += dir > 0 ? 'A' : '_'; g_name_bad = false; g_version++; }
+        return;
+    }
+    const char* p = strchr(kChars, g_edit[g_cur]);
+    int i = p ? (int)(p - kChars) : 0;
+    g_edit[g_cur] = kChars[((i + dir) % n + n) % n];
+    g_name_bad = false; g_version++;
+}
+
+static void edit_delete(bool before)
+{
+    int at = before ? g_cur - 1 : g_cur;
+    if (!before && at >= (int)g_edit.size()) at = (int)g_edit.size() - 1;
+    if (at < 0 || at >= (int)g_edit.size()) return;
+    g_edit.erase(g_edit.begin() + at);
+    if (before || g_cur > (int)g_edit.size()) g_cur = std::max(0, g_cur - 1);
+    g_name_bad = false; g_version++;
+}
+
+/* Typing on a keyboard while the name is edited. Letters are also pad
+ * buttons (Z = Cross, X = Circle, ...), so while any of these keys is down
+ * the pad's buttons are ignored. Only when the game's window has focus. */
+static bool key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static bool edit_keyboard()
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!fg || !GetWindowThreadProcessId(fg, &pid) || pid != GetCurrentProcessId()) return false;
+    static bool was[256];
+    if (g_kb_prime) {                          /* keys already down when editing began */
+        g_kb_prime = false;
+        for (int vk = 1; vk < 256; vk++) was[vk] = key_down(vk);
+    }
+    bool any = false;
+    auto pressed = [&](int vk) {
+        const bool d = key_down(vk), e = d && !was[vk];
+        was[vk] = d; any |= d;
+        return e;
+    };
+    const bool shift = key_down(VK_SHIFT);
+    any |= shift;
+    for (int vk = 'A'; vk <= 'Z'; vk++) if (pressed(vk)) edit_insert((char)(shift ? vk : vk - 'A' + 'a'));
+    for (int vk = '0'; vk <= '9'; vk++) if (pressed(vk)) edit_insert((char)vk);
+    for (int vk = VK_NUMPAD0; vk <= VK_NUMPAD9; vk++) if (pressed(vk)) edit_insert((char)('0' + vk - VK_NUMPAD0));
+    if (pressed(VK_OEM_MINUS) || pressed(VK_SUBTRACT)) edit_insert(shift ? '_' : '-');
+    if (pressed(VK_SPACE)) edit_insert('_');
+    if (pressed(VK_BACK)) edit_delete(true);
+    if (pressed(VK_DELETE)) edit_delete(false);
+    if (pressed(VK_HOME)) { g_cur = 0; g_version++; }
+    if (pressed(VK_END)) { g_cur = std::min((int)g_edit.size(), 15); g_version++; }
+    const bool enter = pressed(VK_RETURN), esc = pressed(VK_ESCAPE);
+    if (enter) edit_end(true);
+    else if (esc) edit_end(false);
+    return any;
+}
+
+static std::string name_text()
+{
+    if (!g_editing) return g_name.empty() ? (g_os_name.empty() ? "Player" : g_os_name) : g_name;
+    std::string s;
+    for (int i = 0; i <= (int)g_edit.size() && i < 16; i++) {
+        const char c = i < (int)g_edit.size() ? g_edit[i] : ' ';
+        if (i == g_cur) { s += '['; s += c; s += ']'; } else if (i < (int)g_edit.size()) s += c;
+    }
+    return s;
+}
+
+static std::string value_text(const Setting& s)
+{
+    char b[32];
+    if (&s == &g_set[S_FPS]) snprintf(b, sizeof b, "%d fps", s.value);
+    else if (&s == &g_set[S_RES]) snprintf(b, sizeof b, "%dx (%dp)", s.value, 720 * s.value);
+    else if (&s == &g_set[S_VOL]) snprintf(b, sizeof b, "%d%%", s.value);
+    else return s.value ? "On" : "Off";
+    return b;
+}
+
+/* What this run started with: the launcher passes the settings as environment
+ * variables, which win over launcher.ini. */
+static int boot_value(const Setting& s, const char* env)
+{
+    const char* e = env ? getenv(env) : nullptr;
+    int v = e && *e ? atoi(e) : (int)GetPrivateProfileIntA("launcher", s.key, s.def, g_ini);
+    return std::clamp(v, s.lo, s.hi);
+}
+
+static void save_changed()
+{
+    if (!g_dirty) return;
+    g_dirty = false;
+    for (Setting& s : g_set) {
+        char v[16]; snprintf(v, sizeof v, "%d", s.value);
+        if ((int)GetPrivateProfileIntA("launcher", s.key, -1, g_ini) != s.value &&
+            !WritePrivateProfileStringA("launcher", s.key, v, g_ini))
+            SLOG("could not write %s to %s (%lu)", s.key, g_ini, GetLastError());
+    }
+    char cur[64] = "";
+    GetPrivateProfileStringA("launcher", "name", "", cur, sizeof cur, g_ini);
+    if (g_name != g_name_booted && g_name != cur && !WritePrivateProfileStringA("launcher", "name", g_name.c_str(), g_ini))
+        SLOG("could not write name to %s (%lu)", g_ini, GetLastError());
+    SLOG("saved to %s", g_ini);
+}
+
+static void change(int dir)
+{
+    Setting& s = g_set[g_sel];
+    int v = s.value + dir * s.step;
+    if (s.step == s.hi - s.lo) v = s.value == s.lo ? s.hi : s.lo;   /* two values: toggle */
+    v = std::clamp(v, s.lo, s.hi);
+    if (v == s.value) return;
+    s.value = v; g_dirty = true; g_version++;
+    if (g_sel == S_VOL) cellAudio_host_volume = v / 100.0f;
+    if (g_sel == S_FULL) rsx_host_set_fullscreen(v);
+}
+
+/* ---- input (guest pad thread) ---- */
+enum { B_UP = 0x10, B_RIGHT = 0x20, B_DOWN = 0x40, B_LEFT = 0x80, B_START = 0x08, B_CIRCLE = 0x2000, B_CROSS = 0x4000, B_SQUARE = 0x8000 };
+static int menu_input(unsigned btn)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (!g_open) {
+        if (g_deaf && !btn) g_deaf = false;    /* until the closing button is up */
+        g_prev = btn;
+        return g_deaf;
+    }
+    const unsigned now = GetTickCount();
+    static unsigned rep_at;
+    unsigned edge = btn & ~g_prev;
+    const unsigned dirs = btn & (B_UP | B_DOWN | B_LEFT | B_RIGHT);
+    if (edge & dirs) rep_at = now + 400;
+    else if (dirs && (int)(now - rep_at) >= 0) { edge |= dirs; rep_at = now + 110; }
+    g_prev = btn;
+    if (g_deaf) {                              /* the press that opened the page */
+        if (!btn) g_deaf = false;
+        return 1;
+    }
+    if (g_editing) {
+        static bool kb_was;
+        const bool kb = edit_keyboard();
+        if (kb || kb_was || !g_editing) {      /* keyboard in use: its keys are pad buttons too */
+            kb_was = kb;
+            if (!g_editing) g_deaf = true;     /* until Enter (Start) is up */
+            return 1;
+        }
+        if (edge & B_UP) edit_cycle(+1);
+        if (edge & B_DOWN) edit_cycle(-1);
+        if (edge & B_LEFT && g_cur > 0) { g_cur--; g_version++; }
+        if (edge & B_RIGHT && g_cur < std::min((int)g_edit.size(), 15)) { g_cur++; g_version++; }
+        if (edge & B_SQUARE) edit_delete(false);
+        if (edge & (B_CROSS | B_START)) edit_end(true);
+        else if (edge & B_CIRCLE) edit_end(false);
+        return 1;
+    }
+    if (edge & B_UP)   { g_sel = (g_sel + R_COUNT - 1) % R_COUNT; g_version++; }
+    if (edge & B_DOWN) { g_sel = (g_sel + 1) % R_COUNT; g_version++; }
+    if (g_sel == R_NAME) {
+        if (edge & (B_CROSS | B_RIGHT | B_LEFT)) { edit_start(); return 1; }
+    } else {
+        if (edge & B_LEFT) change(-1);
+        if (edge & (B_RIGHT | B_CROSS)) change(+1);
+    }
+    if (edge & (B_CIRCLE | B_START)) {
+        g_open = false; g_deaf = true; g_version++;
+        save_changed();
+        SLOG("closed");
+    }
+    return 1;
+}
+
+/* ---- drawing (render thread) ---- */
+static HDC g_dc; static HBITMAP g_bmp; static uint32_t* g_px; static int g_w, g_h; static unsigned g_drawn;
+static void paint(int w, int h)
+{
+    const int u = std::max(1, h / 100);        /* sizes follow the page height */
+    auto font = [&](int size, int weight) {
+        return CreateFontA(-size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); };
+    HFONT big = font(7 * u, FW_BOLD), row = font(5 * u, FW_SEMIBOLD), small_ = font(4 * u, FW_NORMAL);
+    HGDIOBJ old = SelectObject(g_dc, big);
+    auto fill = [&](int l, int t, int r, int b, COLORREF c) {
+        RECT x = { l, t, r, b }; HBRUSH br = CreateSolidBrush(c); FillRect(g_dc, &x, br); DeleteObject(br); };
+    auto text = [&](int l, int t, int r, int b, COLORREF c, const char* s, UINT f) {
+        RECT x = { l, t, r, b }; SetTextColor(g_dc, c);
+        DrawTextA(g_dc, s, -1, &x, f | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX); };
+    const COLORREF lava = RGB(255, 190, 0), white = RGB(240, 240, 240), dim = RGB(165, 165, 165);
+    SetBkMode(g_dc, TRANSPARENT);
+    fill(0, 0, w, h, RGB(14, 14, 14));
+    fill(0, 0, w, u, lava);
+    text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "PCIFIC SETTINGS", DT_LEFT);
+    const int top = 15 * u, rh = 9 * u;
+    bool restart = false;
+    for (int i = 0; i < R_COUNT; i++) {
+        const bool is_name = i == R_NAME;
+        const Setting* s = is_name ? nullptr : &g_set[i];
+        const int y = top + i * rh;
+        const bool sel = i == g_sel, changed = is_name ? g_name != g_name_booted : !s->live && s->value != s->booted;
+        restart |= changed;
+        fill(4 * u, y, w - 4 * u, y + rh - u, sel ? (is_name && g_editing ? RGB(255, 225, 120) : lava) : RGB(44, 44, 44));
+        SelectObject(g_dc, row);
+        text(7 * u, y, w / 2, y + rh - u, sel ? RGB(0, 0, 0) : white, is_name ? "Online name" : s->label, DT_LEFT);
+        std::string v = is_name ? name_text() : value_text(*s);
+        if (changed && !(is_name && g_editing)) v += " *";
+        if (sel && !(is_name && g_editing)) v = "<  " + v + "  >";
+        text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, v.c_str(), DT_RIGHT);
+    }
+    SelectObject(g_dc, small_);
+    const char* help = g_sel == R_NAME
+        ? (g_name_bad ? "A name needs 3 to 16 letters, digits, - or _, and must start with a letter."
+                      : "Your name in online games. Others see it in lobbies and races.")
+        : g_set[g_sel].help;
+    text(5 * u, 82 * u, w - 5 * u, 88 * u, g_name_bad && g_sel == R_NAME ? RGB(255, 110, 80) : white, help, DT_LEFT);
+    text(5 * u, 88 * u, w - 5 * u, 93 * u, restart ? lava : dim,
+         restart ? "* Restart the game to use this setting." : "Volume and Fullscreen change right away. The others need a restart.", DT_LEFT);
+    text(5 * u, 93 * u, w - 5 * u, 99 * u, dim,
+         g_editing ? "Up/Down: letter  Left/Right: move  Square: delete  Cross: done  Circle: cancel"
+         : g_sel == R_NAME ? "Cross: edit     Circle / Esc: save and go back"
+                           : "Left / Right: change     Circle / Esc: save and go back", DT_LEFT);
+    SelectObject(g_dc, old);
+    DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+    GdiFlush();
+}
+
+static int overlay(unsigned bw, unsigned bh, unsigned* pw, unsigned* ph,
+                   unsigned char* dst, unsigned pitch, unsigned cap)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (!g_open) return 0;
+    const int h = (int)(bh * 3 / 4), w = std::min((int)bw, h * 4 / 3);
+    *pw = (unsigned)w; *ph = (unsigned)h;
+    if (!dst) return 1;                        /* size query */
+    if ((uint64_t)pitch * (unsigned)h > cap) return 0;
+    if (w != g_w || h != g_h) {
+        if (g_bmp) { DeleteDC(g_dc); DeleteObject(g_bmp); g_dc = nullptr; g_bmp = nullptr; }
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        g_dc = CreateCompatibleDC(nullptr);
+        g_bmp = g_dc ? CreateDIBSection(g_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (!g_bmp) { if (g_dc) DeleteDC(g_dc); g_dc = nullptr; g_w = g_h = 0; return 0; }
+        SelectObject(g_dc, g_bmp);
+        g_px = (uint32_t*)bits; g_w = w; g_h = h; g_drawn = 0;
+    }
+    if (g_drawn != g_version) { paint(w, h); g_drawn = g_version; }
+    for (int y = 0; y < h; y++) {              /* B,G,R,x -> R,G,B,A */
+        const uint32_t* s = g_px + (size_t)y * w;
+        uint32_t* d = (uint32_t*)(dst + (size_t)y * pitch);
+        for (int x = 0; x < w; x++) {
+            const uint32_t c = s[x];
+            d[x] = 0xFF000000u | (c & 0xFF00u) | (c >> 16 & 0xFFu) | (c & 0xFFu) << 16;
+        }
+    }
+    return 1;
+}
+
+/* ---- the game's side ---- */
+/* Unused guest code addresses (the segment ends at 0x1028AC8) for the host functions. */
+enum : uint32_t { EA_SHOW = 0x0102F000u, EA_OPEN = 0x0102F010u, EA_HIDE = 0x0102F020u,
+                  EA_OURS = 0x0102F030u, EA_OTHER = 0x0102F040u };
+/* Same gap: the data of the pause menu's extra row. */
+enum : uint32_t { EA_ROWS = 0x0102E000u };
+enum : uint32_t { OPD_SHOW = 0x0107C390u, FN_SHOW = 0x0076E4C8u,    /* DisplayLanguageSelection */
+                  OPD_OPEN = 0x0107C3D8u, FN_OPEN = 0x0076E870u,    /* GameTypeSetDemo */
+                  OPD_HIDE = 0x0107C778u, FN_HIDE = 0x00771790u,    /* WidgetHasFocus */
+                  OPD_OURS = 0x0107C3E0u, FN_OURS = 0x0076E8D8u,    /* GameTypeSetDemoSplitScreen */
+                  OPD_OTHER = 0x0107C3F0u, FN_OTHER = 0x0076E9A8u };/* GameTypeSetGui */
+
+static uint32_t rd32(uint32_t a)
+{
+    const uint8_t* p = vm_base + a;
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static void wr32(uint32_t a, uint32_t v)
+{
+    uint8_t* p = vm_base + a;
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static bool g_ready, g_patched;
+static std::atomic<bool> g_row_lit{false};     /* our row in the pause menu is highlighted */
+
+/* Turn the LANGUAGE widget (options.lyt) into ours. Everything is checked
+ * before the first write, and each new text fits where the old one was. */
+static bool patch_widget(uint8_t* label, uint8_t* lim)
+{
+    static const char kAct[] = "TransitionPage", kPage[] = "options-language", kHelp[] = "Info Box 1 text\0" "3701";
+    uint8_t* const end = std::min(label + 420, lim);
+    uint8_t* act = std::search(label, end, kAct, kAct + sizeof kAct);
+    uint8_t* page = std::search(label, end, kPage, kPage + sizeof kPage);
+    uint8_t* help = std::search(label, end, kHelp, kHelp + sizeof kHelp);
+    /* The name has one byte of padding, which ExecuteFunction needs. */
+    if (act == end || page == end || help == end || act[15] != 0xFF) return false;
+    /* The text on screen: { id 3540 (LANGUAGE), font name, -1, ... }. */
+    static const uint8_t kId[] = { 0, 0, 0x0D, 0xD4 };
+    uint8_t* id = nullptr;
+    for (uint8_t* q = label; q + 12 <= std::min(label + 0x500, lim); q++)
+        if (!memcmp(q, kId, 4) && (q[8] & q[9] & q[10] & q[11]) == 0xFF) { id = q; break; }
+    if (!id) return false;
+    /* 1725 = "Settings", which the game has in every language. (An id that
+     * does not exist shows "TEXT NOT FOUND.", not the widget's name.) */
+    id[2] = 1725 >> 8; id[3] = 1725 & 0xFF;
+    memcpy(act, "ExecuteFunction", 16);
+    memcpy(page, "GameTypeSetDemo", 16);
+    memcpy(help + 16, "2414", 4);              /* the main menu's text for OPTIONS */
+    memcpy(label, "PCIFIC\0", 8);             /* its name; not shown */
+    return true;
+}
+
+/* Give pausemenu-options.lyt (AUDIO, DISPLAY, WIRELESS CONTROLLER) a fourth
+ * row. A layout starts with { widget count, widgets }, its pointers are guest
+ * addresses by now, and the game makes one widget per record:
+ *   widget (0x8C): +00 position, +2C child count, +30 children,
+ *                  +3C confirm event, +40 highlight event, +84 text, +88 name
+ *   event:  { first action, action count, 0, actions }
+ *   action: { name, argument count, arguments, next count, { next action } }
+ *           (-1 = end; TestBoolean has two: { if false, if true })
+ *   text:   { text id, font name, ... }
+ * The four rows go to EA_ROWS: the three as they are and a copy of DISPLAY
+ * with its own position, text, name and action. Only then is the list's
+ * count and pointer changed. [base, end) is committed memory.
+ *
+ * The page's own Cross event (layout +4C) is: sound, then SetInVisible. The
+ * game shows the page again when the page opened from it closes, but ours is
+ * not one of its pages. It runs before the row's confirm event. The new event
+ * is: sound, WidgetHasFocus (guest_hide), TestBoolean, and SetInVisible only
+ * if that is true. The rows' highlight events (a sound) also say whether the
+ * highlighted row is ours. */
+static bool add_pause_row(uint32_t base, uint32_t end)
+{
+    enum : uint32_t { REC = 0x8C, XF = EA_ROWS + 4 * REC, TEXT = XF + 0x30, EVENT = TEXT + 0x40,
+                      ACTION = EVENT + 0x10, ARGS = ACTION + 0x14, NEXT = ARGS + 4,
+                      PEVENT = NEXT + 4, PACT = PEVENT + 0x10, PARGS = PACT + 4 * 0x14,
+                      PNEXT = PARGS + 4, FOCUS = PNEXT + 4 * 4,   /* 2 x 0x48: ours, the others' */
+                      STR = FOCUS + 2 * 0x48 };
+    auto in = [&](uint32_t a, uint32_t n) { return a >= base && a < end && n <= end - a; };
+    auto is = [&](uint32_t a, const char* s) {
+        const uint32_t n = (uint32_t)strlen(s) + 1;
+        return in(a, n) && !memcmp(vm_base + a, s, n); };
+    if (!in(base, 8)) return false;
+    const uint32_t n = rd32(base), top = rd32(base + 4);
+    if (!n || n > 64 || !in(top, n * REC) || !in(base, 0x50)) return false;
+    for (uint32_t w = top; w < top + n * REC; w += REC) {
+        const uint32_t rows = rd32(w + 0x30);
+        if (rd32(w + 0x2C) != 3 || !in(rows, 3 * REC)) continue;
+        const uint32_t d = rows + REC;         /* DISPLAY */
+        const uint32_t ev = rd32(d + 0x3C), xf = rd32(d), text = rd32(d + 0x84);
+        if (!is(rd32(d + 0x88), "DISPLAY") || !in(ev, 0x10) || rd32(ev + 4) != 1) continue;
+        const uint32_t act = rd32(ev + 12);
+        if (!in(act, 0x14) || !is(rd32(act), "PushPage") || rd32(act + 4) != 3) continue;
+        const uint32_t args = rd32(act + 8);
+        if (!in(args, 4) || !is(rd32(args), "pausemenu-options-display")) continue;
+        if (!in(xf, 0x30) || !in(text, 0x40) || rd32(text) != 1958) return false;   /* DISPLAY */
+        const uint32_t pev = rd32(base + 0x4C);
+        if (!in(pev, 0x10) || rd32(pev) != 1 || rd32(pev + 4) != 2) return false;
+        const uint32_t pa = rd32(pev + 12);
+        if (!in(pa, 0x28) || !is(rd32(pa), "SetInVisible") || !is(rd32(pa + 0x14), "PlaySoundEvent")) return false;
+        const uint32_t n0 = rd32(pa + 0x10), n1 = rd32(pa + 0x24);
+        if (rd32(pa + 0x0C) != 1 || rd32(pa + 0x20) != 1 || !in(n0, 4) || !in(n1, 4) ||
+            rd32(n0) != 0xFFFFFFFFu || rd32(n1) != 0) return false;
+        const uint32_t hev = rd32(d + 0x40);
+        if (!in(hev, 0x10) || rd32(hev) != 0 || rd32(hev + 4) != 1) return false;
+        const uint32_t ha = rd32(hev + 12);
+        if (!in(ha, 0x14) || !is(rd32(ha), "PlaySoundEvent") || rd32(ha + 0x0C) != 1) return false;
+
+        uint8_t* const m = vm_base;
+        memcpy(m + EA_ROWS, m + rows, 3 * REC);
+        const uint32_t r = EA_ROWS + 3 * REC;
+        memcpy(m + r, m + d, REC);
+        memcpy(m + XF, m + xf, 0x30);
+        memcpy(m + TEXT, m + text, 0x40);
+        const float pos[2] = { -0.2734f, -0.2321f };   /* the other rows' spacing */
+        for (int k = 0; k < 2; k++) { uint32_t v; memcpy(&v, &pos[k], 4); wr32(XF + 4 * k, v); }
+        wr32(TEXT, 1725);                      /* "Settings" */
+        static const char kAct[] = "ExecuteFunction", kFn[] = "GameTypeSetDemo", kName[] = "PCIFIC",
+                          kHide[] = "WidgetHasFocus", kTest[] = "TestBoolean",
+                          kOurs[] = "GameTypeSetDemoSplitScreen", kOther[] = "GameTypeSetGui";
+        memcpy(m + STR, kAct, sizeof kAct);
+        memcpy(m + STR + 0x10, kFn, sizeof kFn);
+        memcpy(m + STR + 0x20, kName, sizeof kName);
+        memcpy(m + STR + 0x30, kHide, sizeof kHide);
+        memcpy(m + STR + 0x40, kTest, sizeof kTest);
+        memcpy(m + STR + 0x50, kOurs, sizeof kOurs);
+        memcpy(m + STR + 0x70, kOther, sizeof kOther);
+        wr32(EVENT, 0); wr32(EVENT + 4, 1); wr32(EVENT + 8, 0); wr32(EVENT + 12, ACTION);
+        wr32(ACTION, STR); wr32(ACTION + 4, 1); wr32(ACTION + 8, ARGS); wr32(ACTION + 12, 1); wr32(ACTION + 16, NEXT);
+        wr32(ARGS, STR + 0x10); wr32(NEXT, 0xFFFFFFFFu);
+        wr32(r, XF); wr32(r + 0x3C, EVENT); wr32(r + 0x84, TEXT); wr32(r + 0x88, STR + 0x20);
+
+        memcpy(m + PACT, m + pa, 0x28);        /* 0 SetInVisible, 1 the sound */
+        wr32(PACT + 0x24, PNEXT);              /* 1 -> 2 */
+        const uint32_t a2 = PACT + 0x28, a3 = PACT + 0x3C;
+        wr32(a2, STR); wr32(a2 + 4, 1); wr32(a2 + 8, PARGS); wr32(a2 + 12, 1); wr32(a2 + 16, PNEXT + 4);
+        wr32(a3, STR + 0x40); wr32(a3 + 4, 0); wr32(a3 + 8, PNEXT + 8); wr32(a3 + 12, 2); wr32(a3 + 16, PNEXT + 8);
+        wr32(PARGS, STR + 0x30);
+        wr32(PNEXT, 2); wr32(PNEXT + 4, 3); wr32(PNEXT + 8, 0xFFFFFFFFu); wr32(PNEXT + 12, 0);
+        wr32(PEVENT, 1); wr32(PEVENT + 4, 4); wr32(PEVENT + 8, 0); wr32(PEVENT + 12, PACT);
+
+        for (uint32_t k = 0; k < 2; k++) {     /* event (0x10), 2 actions (0x28), argument, 2 nexts */
+            const uint32_t f = FOCUS + k * 0x48, b = f + 0x10, arg = f + 0x38, nx = f + 0x3C;
+            wr32(f, 0); wr32(f + 4, 2); wr32(f + 8, 0); wr32(f + 12, b);
+            memcpy(m + b, m + ha, 0x14);       /* 0: the sound */
+            wr32(b + 0x10, nx);
+            wr32(b + 0x14, STR); wr32(b + 0x18, 1); wr32(b + 0x1C, arg); wr32(b + 0x20, 1); wr32(b + 0x24, nx + 4);
+            wr32(arg, STR + (k ? 0x70 : 0x50));
+            wr32(nx, 1); wr32(nx + 4, 0xFFFFFFFFu);
+        }
+        for (uint32_t k = 0; k < 4; k++) wr32(EA_ROWS + k * REC + 0x40, k == 3 ? FOCUS : FOCUS + 0x48);
+        g_row_lit = false;
+        wr32(base + 0x4C, PEVENT);
+        wr32(w + 0x30, EA_ROWS); wr32(w + 0x2C, 4);
+        return true;
+    }
+    return false;
+}
+
+/* Called at the start of func_005BF6D0 (hand edit in the lifted code, see
+ * installer/common/regen_ppu.py), which builds a page's widgets from its
+ * layout (r4). It copies the texts and looks the actions up by name, so this
+ * is the last moment to change them. The page is read from the disc again
+ * each time it opens. */
+extern "C" void ms_menu_layout(ppu_context* ctx)
+{
+    if (!g_ready) return;
+    static const uint8_t pat[] = "kab_plain41\0LANGUAGE";          /* includes the final NUL */
+    const uint32_t at = (uint32_t)ctx->gpr[4];
+    if (at < 0x10000000u || at >= 0x40000000u) return;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery(vm_base + at, &mi, sizeof mi) || mi.State != MEM_COMMIT || mi.Protect != PAGE_READWRITE) return;
+    uint8_t* const b = vm_base + at;
+    uint8_t* const e = std::min(b + 0x4000, (uint8_t*)mi.BaseAddress + mi.RegionSize);
+    if (add_pause_row(at, (uint32_t)(e - vm_base))) {
+        static int said_row;
+        if (said_row++ < 3) SLOG("pause menu entry added (layout 0x%08X)", (unsigned)at);
+        return;
+    }
+    uint8_t* p = std::search(b, e, pat, pat + sizeof pat);
+    if (p == e) return;
+    g_patched = patch_widget(p + 12, e);
+    static int said;
+    if (said++ < 3) SLOG("Options entry at 0x%08X: %s", (unsigned)(p + 12 - vm_base), g_patched ? "added" : "not as expected");
+}
+
+/* DisplayLanguageSelection: shown only when the entry is ours. */
+static void guest_show(ppu_context* ctx)
+{
+    ctx->gpr[3] = g_patched ? 1 : 0;
+}
+
+/* Highlight events of the rows in the pause menu's Options. */
+static void guest_ours(ppu_context*)  { g_row_lit = true; }
+static void guest_other(ppu_context*) { g_row_lit = false; }
+
+/* WidgetHasFocus, asked by the pause menu's Options on Cross: hide that page?
+ * Not when Cross is on our row. */
+static void guest_hide(ppu_context* ctx)
+{
+    ctx->gpr[3] = g_row_lit ? 0 : 1;
+    static int said;
+    if (said++ < 8) SLOG("hide the pause menu's Options: %s", ctx->gpr[3] ? "yes" : "no");
+}
+
+static void guest_open(ppu_context*)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    g_open = true; g_deaf = true; g_sel = 0; g_version++;
+    SLOG("opened");
+}
+
+extern "C" int settings_menu_is_open() { return g_open; }
+
+extern "C" void settings_menu_init()
+{
+    const char* off = getenv("MS_SETTINGS_MENU");
+    if (off && *off == '0') return;
+    if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
+    static const char* const env[S_COUNT] = { "MOTORSTORM_FPS", "RSX_RES_SCALE", "PS3_FULLSCREEN",
+                                              "PS3_VOLUME", "FXC_O3", "MS_RECOMP_LOGO" };
+    for (int i = 0; i < S_COUNT; i++) {
+        Setting& s = g_set[i];
+        s.value = s.booted = i == S_FULL ? (getenv(env[i]) && *getenv(env[i]) == '1') : boot_value(s, env[i]);
+    }
+    g_set[S_FPS].value = g_set[S_FPS].booted = g_set[S_FPS].value >= 60 ? 60 : 30;
+    {   /* main has put launcher.ini's name in PS3_NP_ONLINE_ID, unless it was set */
+        const char* id = getenv("PS3_NP_ONLINE_ID");
+        char nm[64] = "";
+        if (id && *id) snprintf(nm, sizeof nm, "%s", id);
+        else GetPrivateProfileStringA("launcher", "name", "", nm, sizeof nm, g_ini);
+        g_name = g_name_booted = nm;
+        const char* os = getenv("USERNAME");
+        g_os_name = os ? os : "";
+    }
+    if (rd32(OPD_SHOW) != FN_SHOW || rd32(OPD_OPEN) != FN_OPEN || rd32(OPD_HIDE) != FN_HIDE ||
+        rd32(OPD_OURS) != FN_OURS || rd32(OPD_OTHER) != FN_OTHER) {
+        SLOG("unexpected game executable: no Options entry");
+        return;
+    }
+    ppu_register_function(EA_SHOW, guest_show);
+    ppu_register_function(EA_OPEN, guest_open);
+    ppu_register_function(EA_HIDE, guest_hide);
+    ppu_register_function(EA_OURS, guest_ours);
+    ppu_register_function(EA_OTHER, guest_other);
+    wr32(OPD_SHOW, EA_SHOW);
+    wr32(OPD_OPEN, EA_OPEN);
+    wr32(OPD_HIDE, EA_HIDE);
+    wr32(OPD_OURS, EA_OURS);
+    wr32(OPD_OTHER, EA_OTHER);
+    cellPad_host_menu_input = menu_input;
+    rsx_host_overlay = overlay;
+    g_ready = true;
+    SLOG("ready (%s)", g_ini);
+}
+#else
+extern "C" void ms_menu_layout(ppu_context*) {}
+extern "C" void settings_menu_init() {}
+#endif
