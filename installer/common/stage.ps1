@@ -2,7 +2,7 @@
 # The install folder mirrors the repo root (the launcher finds it by tools\play60.ps1).
 # The player's PC rebuilds recompiled\ and spu\ from their own EBOOT (installer\common\regen_*.py).
 #
-#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.2
+#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.3
 $ErrorActionPreference = "Stop"
 
 function Copy-Tree([string]$from, [string]$to, [string[]]$xd = @(), [string[]]$xf = @()) {

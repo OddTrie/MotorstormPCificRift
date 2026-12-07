@@ -1159,8 +1159,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     g_scale = GetDpiForSystem() / 96.0;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    /* Fit the screen: at high scaling (a 4K screen at 300% is 1280x720 logical) the layout was
+     * taller than the work area and the Play button fell off the bottom (issue #5). Shrink the
+     * layout and the fonts together until the window fits. */
+    double fit = 1;
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    {
+        RECT f = {0, 0, 100, 100}; AdjustWindowRectEx(&f, style, FALSE, 0);
+        const double fw = (f.right - f.left) - 100, fh = (f.bottom - f.top) - 100;
+        const double sw = ((wa.right - wa.left) - fw) / 780.0, sh = ((wa.bottom - wa.top) - fh) / (double)(H + BAN);
+        const double s = sw < sh ? sw : sh;
+        if (s > 0.3 && s < g_scale) { fit = s / g_scale; g_scale = s; }
+    }
     NONCLIENTMETRICSW ncm = {sizeof ncm};
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
+    ncm.lfMessageFont.lfHeight = (LONG)(ncm.lfMessageFont.lfHeight * fit);
     g_font = CreateFontIndirectW(&ncm.lfMessageFont);
     LOGFONTW b = ncm.lfMessageFont; b.lfWeight = FW_SEMIBOLD;
     g_bold = CreateFontIndirectW(&b);
@@ -1181,10 +1195,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     g_banner = (HBITMAP)LoadImageW(inst, MAKEINTRESOURCEW(2), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
     RegisterClassExW(&wc);
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT r = {0, 0, S(780), S(H + BAN)};
     AdjustWindowRectEx(&r, style, FALSE, 0);
-    HWND h = CreateWindowExW(0, wc.lpszClassName, L"PCific Rift Recomp", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;   /* shrunk to fit: centre it, or the default spot can still clip it */
+    if (fit < 1) { wx = wa.left + ((wa.right - wa.left) - (r.right - r.left)) / 2; wy = wa.top + ((wa.bottom - wa.top) - (r.bottom - r.top)) / 2; }
+    HWND h = CreateWindowExW(0, wc.lpszClassName, L"PCific Rift Recomp", style, wx, wy,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, show);
     MSG m;
