@@ -27,6 +27,8 @@ import argparse, os, re, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 TOOLS = os.path.join(ROOT, "tools")
+sys.path.insert(0, TOOLS)
+import find_disc  # noqa: E402
 
 # short name: (World, AI_Folder, Track_Name, sky prefix, number of GagAbort volumes)
 TRACKS = {
@@ -70,7 +72,7 @@ def main():
     ap.add_argument("--vehicles", default="bike,atv", help="comma list of " + ",".join(c.lower() for c in CLASSES)
                     + ", or 'keep'")
     ap.add_argument("--title", help="event name in menus (default: '<event> (<track>)')")
-    ap.add_argument("--disc", default=os.path.join(ROOT, "analysis", "disc-extracted", "PS3_GAME", "USRDIR"))
+    ap.add_argument("--disc", default=find_disc.usrdir(ROOT))
     a = ap.parse_args()
 
     psarc = os.path.join(a.disc, "ms2.psarc")

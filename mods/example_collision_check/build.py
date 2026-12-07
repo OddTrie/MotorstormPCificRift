@@ -17,6 +17,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 TOOLS = os.path.join(ROOT, "tools")
 RPK = "worlds/track_happy_jungle.rpk"
 sys.path.insert(0, TOOLS)
+import find_disc  # noqa: E402
 import rpk_inspect, rpk_havok  # noqa: E402
 
 CHILD = {"hkpMoppBvTreeShape": [52], "hkpConvexTransformShape": [24], "hkpConvexTranslateShape": [24]}
@@ -53,7 +54,7 @@ def main():
     ap.add_argument("--rpk", default=os.path.join(ROOT, "mods", "example_tall_palms", "files", RPK),
                     help="the modded pack to check")
     ap.add_argument("--match", default="palm", help="text in the rigid body names to check")
-    ap.add_argument("--disc", default=os.path.join(ROOT, "analysis", "disc-extracted", "PS3_GAME", "USRDIR"))
+    ap.add_argument("--disc", default=find_disc.usrdir(ROOT))
     a = ap.parse_args()
 
     if not os.path.isfile(a.rpk):

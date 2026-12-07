@@ -18,7 +18,7 @@ These ship switched off. Turn them on with F10 or in `mods/mods.toml`. Each fold
 
 | Mod | Shows | To try it |
 |---|---|---|
-| `example_evening_race` | Replacing a game file: the Light Fantastic event ticket, changed to evening and 1 lap | Festival → Kanaloa Bay → Light Fantastic |
+| `example_evening_race` | Replacing a game file: the Light Fantastic event ticket, changed to evening and 1 lap | Run `python mods/example_evening_race/build.py` first, then Festival → Kanaloa Bay → Light Fantastic |
 | `example_track_remix` | A custom event: Light Fantastic moved to The Rift at evening, bikes and ATVs only (ticket fields, driver/class rules) | Run `python mods/example_track_remix/remix.py` first, then Festival → Kanaloa Bay → Light Fantastic. Don't combine with `example_evening_race` |
 | `example_autumn_jungle` | Replacing textures in an `.rpk`: Kanaloa Bay's foliage turns orange | Run `python mods/example_autumn_jungle/build.py` first, then race at Kanaloa Bay |
 | `example_tall_palms` | Editing meshes in an `.rpk`: Kanaloa Bay's palm trees 2.5× taller | Run `python mods/example_tall_palms/build.py` first, then race at Kanaloa Bay. Don't combine with `example_autumn_jungle` (same `.rpk`) |

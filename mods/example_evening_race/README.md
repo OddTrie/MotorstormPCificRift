@@ -2,7 +2,7 @@
 
 Replaces one game file: the ticket for the first festival event, **Light Fantastic** at Kanaloa Bay.
 
-`files/data/events/tickets/light_fantastic.ticket` is the original with three lines changed:
+`build.py` pulls the original out of your own `ms2.psarc` and writes `files/data/events/tickets/light_fantastic.ticket` with three lines changed (the launcher runs it when you enable the mod, or run `python mods/example_evening_race/build.py`):
 
 | field | original | here |
 |---|---|---|

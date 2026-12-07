@@ -15,6 +15,8 @@ import argparse, os, re, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 TOOLS = os.path.join(ROOT, "tools")
+sys.path.insert(0, TOOLS)
+import find_disc  # noqa: E402
 RPK = "worlds/track_happy_jungle.rpk"
 
 
@@ -41,7 +43,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--scale", type=float, default=2.5, help="height multiplier")
     ap.add_argument("--match", default="palm", help="text in the mesh names to stretch")
-    ap.add_argument("--disc", default=os.path.join(ROOT, "analysis", "disc-extracted", "PS3_GAME", "USRDIR"))
+    ap.add_argument("--disc", default=find_disc.usrdir(ROOT))
     a = ap.parse_args()
 
     psarc = os.path.join(a.disc, "ms2.psarc")
