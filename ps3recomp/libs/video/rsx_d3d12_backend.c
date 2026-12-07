@@ -3704,6 +3704,7 @@ static int hlsl_apply_texscale(char* buf, size_t cap, u32 cube_mask)
     return patched;
 }
 
+static u32 s_fpm_epoch;   /* defined with the PSO memo below */
 /* Which of a draw's texture units are cube textures, as a 4-bit mask. */
 static u32 dr_cube_mask(const D3D12DrawRecord* dr)
 {
@@ -3736,8 +3737,20 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
             extern u32 cellGcmResolveLocated(int local, u32 offset);
             const u32 off = cellGcmResolveLocated((dr->fp_addr & 3u) == 1u, dr->fp_addr & ~3u);
             if (off != 0xFFFFFFFFu) {
-                const u32 size = rsx_fp_program_size(vm_base + off, 65536);
-                if (size) used = rsx_fp_texture_units(vm_base + off, size);
+                /* Per-frame memo, the same rule as the PSO memo (s_fpm_epoch, bumped at
+                 * render_frame entry): this ran for every draw while a high unit stays
+                 * bound (the water's cube at t14), several times per draw. CUBE_MEMO=0
+                 * recomputes every call. */
+                static int memo = -1;
+                if (memo < 0) { const char* e = getenv("CUBE_MEMO"); memo = !(e && e[0] == '0'); }
+                static struct { u32 off, epoch, used; } cm[256];
+                const u32 k = ((off >> 4) * 2654435761u) >> 24;
+                if (memo && cm[k].epoch == s_fpm_epoch && cm[k].off == off) used = cm[k].used;
+                else {
+                    const u32 size = rsx_fp_program_size(vm_base + off, 65536);
+                    if (size) used = rsx_fp_texture_units(vm_base + off, size);
+                    cm[k].off = off; cm[k].epoch = s_fpm_epoch; cm[k].used = used;
+                }
             }
         }
         m &= 0xFu | used;
@@ -14046,6 +14059,27 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
  * vertex buffer ~10 times a frame, and every overflow drained the GPU, so the
  * screen ran at ~6 fps. Zero-area triangles (strip stitching) are dropped.
  * Returns 1 with *emitted indices, or 0 to take the list path. */
+/* The fused strip loop in its own small functions: inside upload_strip_vp_ix
+ * (184 KB once inlined) the loop kept n, nnew, maxix, gen, gi, gib, gip, rv
+ * and seg on the stack. Same loop text, same results. FS_SPLIT=0 runs the
+ * inline copy instead. */
+typedef struct { u32 seg, n, nnew, minix, maxix, m; } FsSt;
+#define FSX_RES(V, S) do { if ((S) == ~0u) { const u32 _v = (V);                 if (_v >= (1u << 20)) { ixg_abort(3); return 0; }                 IxEnt* const _e = &ent[_v];                 if (_e->stamp != gen) { _e->stamp = gen; _e->slot = (S) = n++;                     gi[nnew++] = _v; }                 else (S) = _e->slot; } } while (0)
+#define FSX_STRIP(LD, RST, FAN) do {             u32 pm2 = (first >= seg + 2) ? LD(gip, first - 2) : 0;             u32 pm1 = (first >= seg + 1) ? LD(gip, first - 1) : 0;             u32 fa  = (first > seg) ? LD(gip, seg) : 0;             u32 s2 = ~0u, s1 = ~0u, sf = ~0u;             for (u32 k = first; k < gend; k++) {                 const u32 cur = LD(gip, k); u32 sc = ~0u;                 if (RST && cur == rv) { seg = k + 1; continue; }                 if (FAN && k == seg) { fa = cur; sf = ~0u; }                 if (k >= seg + 2) {                     if (FAN) {                         if (fa != pm1 && pm1 != cur && fa != cur) {                             FSX_RES(fa, sf); FSX_RES(pm1, s1); FSX_RES(cur, sc);                             gib[m] = sf; gib[m + 1] = s1; gib[m + 2] = sc; m += 3; }                     } else if (pm2 != pm1 && pm1 != cur && pm2 != cur) {                         if ((k - seg) & 1) { FSX_RES(pm2, s2); FSX_RES(cur, sc); FSX_RES(pm1, s1);                             gib[m] = s2; gib[m + 1] = sc; gib[m + 2] = s1; }                         else { FSX_RES(pm2, s2); FSX_RES(pm1, s1); FSX_RES(cur, sc);                             gib[m] = s2; gib[m + 1] = s1; gib[m + 2] = sc; }                         m += 3;                     }                 }                 pm2 = pm1; pm1 = cur; s2 = s1; s1 = sc;             } } while (0)
+#define FSX_FN(NAME, LD, RST, FAN) static __attribute__((noinline)) int NAME(const u8* gip, u32 first, u32 gend, u32 rv, IxEnt* const ent, const u32 gen, u32* const gi, u32* const gib, FsSt* st) {     u32 seg = st->seg, n = st->n, nnew = 0, m = 0; (void)rv;     FSX_STRIP(LD, RST, FAN);     u32 minix = 0xFFFFFFFFu, maxix = 0; for (u32 _i = 0; _i < nnew; _i++) { const u32 _v = gi[_i]; minix = _v < minix ? _v : minix; maxix = _v > maxix ? _v : maxix; }     st->seg = seg; st->n = n; st->nnew = nnew; st->minix = minix; st->maxix = maxix; st->m = m; return 1; }
+FSX_FN(fsx_16_r_f, ix_ld16, 1, 1)
+FSX_FN(fsx_16_r_s, ix_ld16, 1, 0)
+FSX_FN(fsx_16_n_f, ix_ld16, 0, 1)
+FSX_FN(fsx_16_n_s, ix_ld16, 0, 0)
+FSX_FN(fsx_32_r_f, ix_ld32, 1, 1)
+FSX_FN(fsx_32_r_s, ix_ld32, 1, 0)
+FSX_FN(fsx_32_n_f, ix_ld32, 0, 1)
+FSX_FN(fsx_32_n_s, ix_ld32, 0, 0)
+#undef FSX_FN
+#undef FSX_STRIP
+#undef FSX_RES
+typedef int (*FsxFn)(const u8*, u32, u32, u32, IxEnt*, u32, u32*, u32*, FsSt*);
+static const FsxFn s_fsx[8] = { fsx_16_r_f, fsx_16_r_s, fsx_16_n_f, fsx_16_n_s, fsx_32_r_f, fsx_32_r_s, fsx_32_n_f, fsx_32_n_s };
 static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int fan, int cont, u32* emitted)
 {
     extern uint8_t* vm_base;
@@ -14088,7 +14122,13 @@ static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int 
 #define FS_STRIP(LD, RST, FAN) do {             u32 pm2 = (first >= seg + 2) ? LD(gip, first - 2) : 0;             u32 pm1 = (first >= seg + 1) ? LD(gip, first - 1) : 0;             u32 fa  = (first > seg) ? LD(gip, seg) : 0;             u32 s2 = ~0u, s1 = ~0u, sf = ~0u;             for (u32 k = first; k < gend; k++) {                 const u32 cur = LD(gip, k); u32 sc = ~0u;                 if (RST && cur == rv) { seg = k + 1; continue; }                 if (FAN && k == seg) { fa = cur; sf = ~0u; }                 if (k >= seg + 2) {                     if (FAN) {                         if (fa != pm1 && pm1 != cur && fa != cur) {                             FS_RES(fa, sf); FS_RES(pm1, s1); FS_RES(cur, sc);                             gib[m] = sf; gib[m + 1] = s1; gib[m + 2] = sc; m += 3; }                     } else if (pm2 != pm1 && pm1 != cur && pm2 != cur) {                         if ((k - seg) & 1) { FS_RES(pm2, s2); FS_RES(cur, sc); FS_RES(pm1, s1);                             gib[m] = s2; gib[m + 1] = sc; gib[m + 2] = s1; }                         else { FS_RES(pm2, s2); FS_RES(pm1, s1); FS_RES(cur, sc);                             gib[m] = s2; gib[m + 1] = s1; gib[m + 2] = sc; }                         m += 3;                     }                 }                 pm2 = pm1; pm1 = cur; s2 = s1; s1 = sc;             } } while (0)
 #define FS_STRIP_W(LD) do {             if (restart) { if (fan) FS_STRIP(LD, 1, 1); else FS_STRIP(LD, 1, 0); }             else         { if (fan) FS_STRIP(LD, 0, 1); else FS_STRIP(LD, 0, 0); } } while (0)
         const unsigned long long _vt0 = s_vs_on > 0 ? __rdtsc() : 0;
-        if (g16) FS_STRIP_W(ix_ld16); else FS_STRIP_W(ix_ld32);
+        static int s_fs_split = -1;
+        if (s_fs_split < 0) { const char* e = getenv("FS_SPLIT"); s_fs_split = !(e && e[0] == '0'); }
+        if (s_fs_split) {
+            FsSt fst = { seg, n, 0, 0, 0, 0 };
+            if (!s_fsx[(g16 ? 0 : 4) + (restart ? 0 : 2) + (fan ? 0 : 1)](gip, first, gend, rv, ent, gen, gi, gib, &fst)) return 0;
+            seg = fst.seg; n = fst.n; nnew = fst.nnew; minix = fst.minix; maxix = fst.maxix; m = fst.m;
+        } else if (g16) FS_STRIP_W(ix_ld16); else FS_STRIP_W(ix_ld32);
         if (_vt0) s_vsp[0] += __rdtsc() - _vt0;
 #undef FS_STRIP_W
 #undef FS_STRIP

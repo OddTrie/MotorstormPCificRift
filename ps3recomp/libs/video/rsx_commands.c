@@ -530,12 +530,26 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
         if (bulk_const && n && load < RSX_MAX_VERTEX_CONSTANTS) {
             const u32 lo = load + first_lane / 4;
             const u32 hi = load + (first_lane + n - 1) / 4;
-            if (hi < RSX_MAX_VERTEX_CONSTANTS && !(lo <= 59 && hi >= 59)) {
+            if (hi < RSX_MAX_VERTEX_CONSTANTS) {
                 for (u32 j = 0; j < n; j++) {
                     u32 v; memcpy(&v, src + (i + j) * 4, 4);
                     v = __builtin_bswap32(v);
                     const u32 lane = first_lane + j;
                     memcpy(&state->vertex_constants[load + lane / 4][lane % 4], &v, 4);
+                }
+                /* The c59.w screen-fade clamp of rsx_vp_const_word, applied once after
+                 * the run: lanes go up in order, so c59.xyz are already final when .w
+                 * is checked, as in the word-at-a-time path. Runs over c59 used to take
+                 * that path entirely (~10% of the frame-clock thread on the Deck). */
+                const u32 w59 = 59u * 4u + 3u, a0 = load * 4u + first_lane;
+                if (w59 >= a0 && w59 < a0 + n) {
+                    static int fc = -1;
+                    if (fc < 0) { const char* e = getenv("FADE_CLAMP"); fc = (e && e[0] == '0') ? 0 : 1; }
+                    float* c = state->vertex_constants[59];
+                    if (fc && c[3] < 0.0f && c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f) {
+                        static int _fl = 0; if (PS3_LOG_FIRST(_fl, 8)) fprintf(stderr, "[FADE_CLAMP] c59.w=%.3f clamped at 0 (bulk)%c", c[3], 10);
+                        c[3] = 0.0f;
+                    }
                 }
                 if (!state->vertex_constants_dirty) {
                     state->vertex_constants_lo = lo;

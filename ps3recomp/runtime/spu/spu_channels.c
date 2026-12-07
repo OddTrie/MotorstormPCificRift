@@ -605,7 +605,7 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
 #define SPU_JOB_RETURN_LS   0x3FF00u
 
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
-static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
     /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
      * the bottom used to filter -- so the uncommitted-EA guard below reported
@@ -1111,12 +1111,21 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     spu_wrch_slow(ctx, channel, v);
 }
 
+static __attribute__((noinline)) void spu_wrch_other(spu_context* ctx, uint32_t channel, uint32_t v);
+
+/* MFC writes (every DMA command) stay in this small function. The non-MFC
+ * cases and the atomic line ops live in their own functions: inlined here
+ * they gave every DMA command an 8-push, 0x538-byte frame with a stack
+ * cookie, about half of spu_wrch_slow's time on the Deck. */
 static __attribute__((noinline)) void spu_wrch_slow(spu_context* ctx, uint32_t channel, uint32_t v)
 {
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
-         * not the plain GET/PUT the DMA engine would do. */
-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
+         * not the plain GET/PUT the DMA engine would do. spu_mfc_atomic
+         * returns 0 for any other command, so the pre-check changes nothing. */
+        if (channel == MFC_Cmd && (v == MFC_GETLLAR_CMD || v == MFC_PUTLLC_CMD ||
+                                   v == MFC_PUTLLUC_CMD || v == MFC_PUTQLLUC_CMD) &&
+            spu_mfc_atomic(ctx, v))
             return;
         mfc_channel_write(mfc_for(ctx), ctx, channel, v);
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
@@ -1133,7 +1142,11 @@ static __attribute__((noinline)) void spu_wrch_slow(spu_context* ctx, uint32_t c
         }
         return;
     }
+    spu_wrch_other(ctx, channel, v);
+}
 
+static __attribute__((noinline)) void spu_wrch_other(spu_context* ctx, uint32_t channel, uint32_t v)
+{
     switch (channel) {
     case SPU_WrOutMbox:
         /* A raw SPU's outbound mailbox is one entry deep and wrch stalls while

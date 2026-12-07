@@ -1163,8 +1163,67 @@ SPU__X8_INLINE __m128i spu__xr_range(__m128 v) {
 SPU__X8_INLINE __m128 spu__xr_add(__m128 a,__m128 b) { __m128 r;__asm__ volatile("vaddps %2, %1, %0":"=x"(r):"x"(a),"x"(b));return r; }
 SPU__X8_INLINE __m128 spu__xr_mul(__m128 a,__m128 b) { __m128 r;__asm__ volatile("vmulps %2, %1, %0":"=x"(r):"x"(a),"x"(b));return r; }
 SPU__X8_INLINE __m128 spu__xr_madd(__m128 a,__m128 b,__m128 c) {__asm__ volatile("vfmadd231ps %2, %1, %0":"+x"(c):"x"(a),"x"(b));return c;}
+#if defined(__AVX2__) && !defined(SPU_XR_FIX_SCALAR)
+/* Vector fix for the lanes the single-precision op could not do (an extended-range operand, or a
+ * result at or beyond FLT_MAX): all four lanes in double precision, which holds every SPU single
+ * exactly, biased exponent 255 included (x * 2^128). Products of two 24-bit significands are
+ * exact. Under the SPU's own MXCSR (round toward zero) the double add truncates at 53 bits, and
+ * truncating that again at 24 bits is the truncation of the exact value, so every lane is exact.
+ * Under round to nearest a lane is kept only when TwoSum says the add did not round onto a 24-bit
+ * boundary (the other lanes go to the integer path). Packing follows spu__sf_pack: above Smax
+ * saturates to +-0x7FFFFFFF, below 2^-126 and any zero give +0. Sound code (exact floats) used
+ * the integer path for ~14% of the audio thread on the Deck (2026-12-07). SPU_XR_FIX_SCALAR
+ * compiles it out. */
+SPU__X8_INLINE __m256d spu__xe_wide(__m128i x) {
+ const __m256i u=_mm256_cvtepu32_epi64(x);
+ const __m256i be=_mm256_and_si256(_mm256_srli_epi64(u,23),_mm256_set1_epi64x(0xFF));
+ const __m256i d=_mm256_or_si256(_mm256_or_si256(_mm256_slli_epi64(_mm256_srli_epi64(u,31),63),
+                 _mm256_slli_epi64(_mm256_add_epi64(be,_mm256_set1_epi64x(896)),52)),
+                 _mm256_slli_epi64(_mm256_and_si256(u,_mm256_set1_epi64x(0x7FFFFF)),29));
+ return _mm256_castsi256_pd(_mm256_andnot_si256(_mm256_cmpeq_epi64(be,_mm256_setzero_si256()),d));
+}
+SPU__X8_INLINE __m128i spu__xe_pack(__m256d v) {
+ const __m256i u=_mm256_castpd_si256(v);
+ const __m256i b=_mm256_sub_epi64(_mm256_and_si256(_mm256_srli_epi64(u,52),_mm256_set1_epi64x(0x7FF)),_mm256_set1_epi64x(896));
+ const __m256i s=_mm256_slli_epi64(_mm256_srli_epi64(u,63),31);
+ __m256i r=_mm256_or_si256(_mm256_or_si256(s,_mm256_slli_epi64(b,23)),_mm256_and_si256(_mm256_srli_epi64(u,29),_mm256_set1_epi64x(0x7FFFFF)));
+ r=_mm256_blendv_epi8(r,_mm256_or_si256(s,_mm256_set1_epi64x(0x7FFFFFFF)),_mm256_cmpgt_epi64(b,_mm256_set1_epi64x(255)));
+ const __m256i zero=_mm256_or_si256(_mm256_cmpgt_epi64(_mm256_set1_epi64x(1),b),
+                    _mm256_cmpeq_epi64(_mm256_slli_epi64(u,1),_mm256_setzero_si256()));
+ return spu__x8_narrow(_mm256_andnot_si256(zero,r));
+}
+/* returns the lanes it could do (all of them under RZ); *out gets their results */
+SPU__X8_INLINE int spu__xe_fix(__m128i xa,__m128i xb,__m128i xc,unsigned op,uint32_t negp,uint32_t negc,__m128i* out) {
+ const __m256d da=spu__xe_wide(op==2?_mm_xor_si128(xa,_mm_set1_epi32((int)negp)):xa);
+ const __m256d db=spu__xe_wide(op==0?_mm_xor_si128(xb,_mm_set1_epi32((int)negc)):xb);
+ __m256d s,p=da,q=db;
+ if(op==1){ *out=spu__xe_pack(_mm256_mul_pd(da,db)); return 0xF; }
+ if(op==2){ p=_mm256_mul_pd(da,db); q=spu__xe_wide(_mm_xor_si128(xc,_mm_set1_epi32((int)negc))); }
+ s=_mm256_add_pd(p,q);
+ *out=spu__xe_pack(s);
+ /* RZ: exact. spu__xr_fix is only reached from the spu__xr_* ops, which run only while
+  * g_spu_native_rz_active says MXCSR is RZ+FTZ+DAZ; the TLS flag saves an STMXCSR round trip,
+  * which was the hottest spot in spu__xr_fix on the Deck. */
+#if defined(SPU_X86_NATIVE_RZ_ASSUME)
+ return 0xF;
+#else
+ if(g_spu_native_rz_active) return 0xF;
+#endif
+ const __m256d bb=_mm256_sub_pd(s,p);
+ const __m256d err=_mm256_add_pd(_mm256_sub_pd(p,_mm256_sub_pd(s,bb)),_mm256_sub_pd(q,bb));
+ const __m256i bnd=_mm256_cmpeq_epi64(_mm256_and_si256(_mm256_castpd_si256(s),_mm256_set1_epi64x(0x1FFFFFFF)),_mm256_setzero_si256());
+ const __m256i rnd=_mm256_castpd_si256(_mm256_cmp_pd(err,_mm256_setzero_pd(),_CMP_NEQ_UQ));
+ return ~_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_and_si256(bnd,rnd)))&0xF;
+}
+#endif
 SPU__X8_SLOW u128 spu__xr_fix(u128 r,__m128i ok,u128 a,u128 b,u128 c,unsigned op,uint32_t negp,uint32_t negc) {
  int m=_mm_movemask_ps(_mm_castsi128_ps(ok));
+#if defined(__AVX2__) && !defined(SPU_XR_FIX_SCALAR)
+ { __m128i v; const int good=spu__xe_fix(spu__x8_ld(a),spu__x8_ld(b),spu__x8_ld(c),op,negp,negc,&v);
+   if(good==0xF) return spu__x8_st(_mm_blendv_epi8(v,spu__x8_ld(r),ok));   /* keep the lanes ok says are done */
+   u128 vr=spu__x8_st(v);
+   for(int i=0;i<4;i++)if(!(m>>i&1)&&(good>>i&1)){ r._u32[i]=vr._u32[i]; m|=1<<i; } }
+#endif
  for(int i=0;i<4;i++)if(!(m>>i&1))
   r._u32[i]=op==0?spu__fa_lane(a._u32[i],b._u32[i]^negc):op==1?spu__fm_lane(a._u32[i],b._u32[i]):spu__fma_lane(a._u32[i],b._u32[i],c._u32[i],negp,negc);
  return r;
