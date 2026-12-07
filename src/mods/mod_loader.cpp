@@ -537,6 +537,141 @@ static bool read_at(HANDLE fh, uint64_t off, void* dst, size_t n)
     return true;
 }
 
+/* ------------------------------------------------------------------------
+ * Graphics settings (PCific settings page / launcher, launcher.ini gfx_*).
+ * The game reads its quality settings from scripts/viewportquality.xml in
+ * ms2.psarc: per viewport count, motion blur, particles, shadows, screen
+ * rush, debris and each object group's LOD bias and cull distances. A
+ * setting other than its default edits that file's attributes (the player's
+ * own copy, or a mod's replacement) as the virtual archive is built. With
+ * every setting at its default nothing is changed.
+ * ----------------------------------------------------------------------*/
+struct Gfx { int shadows = 2, effects = 2, detail = 2, blur = 1, debris = 1; };
+static Gfx g_gfx;
+static bool g_gfx_on = false;
+static const char kGfxFile[] = "scripts/viewportquality.xml";
+
+static void gfx_load()
+{
+    char ini[MAX_PATH];
+    if (!GetFullPathNameA("launcher.ini", sizeof ini, ini, nullptr)) ini[0] = 0;
+    auto get = [&](const char* key, const char* env, int def, int lo, int hi) {
+        const char* e = getenv(env);
+        const int v = e && *e ? atoi(e) : ini[0] ? (int)GetPrivateProfileIntA("launcher", key, def, ini) : def;
+        return std::clamp(v, lo, hi);
+    };
+    g_gfx.shadows = get("gfx_shadows", "MS_GFX_SHADOWS", 2, 0, 2);
+    g_gfx.effects = get("gfx_effects", "MS_GFX_EFFECTS", 2, 0, 2);
+    g_gfx.detail  = get("gfx_detail", "MS_GFX_DETAIL", 2, 0, 3);
+    g_gfx.blur    = get("gfx_motion_blur", "MS_GFX_MOTION_BLUR", 1, 0, 1);
+    g_gfx.debris  = get("gfx_debris", "MS_GFX_DEBRIS", 1, 0, 1);
+    const Gfx d;
+    g_gfx_on = g_gfx.shadows != d.shadows || g_gfx.effects != d.effects || g_gfx.detail != d.detail ||
+               g_gfx.blur != d.blur || g_gfx.debris != d.debris;
+    MLOG("graphics: shadows %d, effects %d, detail %d, motion blur %d, debris %d%s", g_gfx.shadows, g_gfx.effects,
+         g_gfx.detail, g_gfx.blur, g_gfx.debris, g_gfx_on ? "" : " (defaults, game file unchanged)");
+}
+
+/* Edits the attributes of each tag in place; everything else is copied as it is. */
+static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
+{
+    std::string s(in.begin(), in.end()), out, group;
+    out.reserve(s.size() + 256);
+    int edits = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t lt = s.find('<', i);
+        if (lt == std::string::npos) { out.append(s, i, std::string::npos); break; }
+        const size_t gt = s.find('>', lt);
+        if (gt == std::string::npos) { out.append(s, i, std::string::npos); break; }
+        out.append(s, i, lt - i);
+        std::string tag = s.substr(lt, gt + 1 - lt);
+        i = gt + 1;
+        size_t ne = 1; while (ne < tag.size() && !isspace((unsigned char)tag[ne]) && tag[ne] != '>' && tag[ne] != '/') ne++;
+        const std::string name = tag.substr(1, ne - 1);
+        auto find_attr = [&](const char* a, size_t& vb, size_t& ve) {
+            const std::string k = std::string(" ") + a + "=\"";
+            size_t p = tag.find(k);
+            if (p == std::string::npos) { std::string k2 = k; k2[0] = '\t'; p = tag.find(k2); }
+            if (p == std::string::npos) return false;
+            vb = p + k.size(); ve = tag.find('"', vb);
+            return ve != std::string::npos;
+        };
+        auto num = [&](const char* a, double& v) {
+            size_t b, e; if (!find_attr(a, b, e)) return false;
+            v = atof(tag.substr(b, e - b).c_str()); return true;
+        };
+        auto set = [&](const char* a, const std::string& v) {
+            size_t b, e; if (!find_attr(a, b, e)) return;
+            tag.replace(b, e - b, v); edits++;
+        };
+        auto setf = [&](const char* a, double v) { char t[32]; snprintf(t, sizeof t, "%.6f", v); set(a, t); };
+        auto scale = [&](const char* a, double f) { double v; if (num(a, v)) setf(a, v * f); };
+        if (name == "Group") {
+            size_t b, e; group = find_attr("name", b, e) ? tag.substr(b, e - b) : "";
+        } else if (name == "General") {
+            if (!g_gfx.blur) set("enableMotionBlur", "false");
+        } else if (name == "Shadows" && g_gfx.shadows < 2) {
+            const bool low = g_gfx.shadows == 0;
+            double n;
+            if (num("numShadowSplits", n)) set("numShadowSplits", std::to_string(std::min((int)n, low ? 1 : 2)));
+            scale("shadowMapScale", low ? 0.5 : 0.75);
+            scale("shadowFadeDistModifier", low ? 0.5 : 0.8);
+        } else if (name == "Particles" && g_gfx.effects < 2) {
+            const bool low = g_gfx.effects == 0;
+            scale("LodScaleMin", 0.75);
+            scale("LodScaleMax", low ? 0.4 : 0.6);
+            scale("EmissionRateMin", low ? 0.5 : 0.75);
+            scale("EmissionRateMax", low ? 0.5 : 0.75);
+        } else if (name == "ScreenRush" && g_gfx.effects < 2) {
+            scale("ParticleLimitScalar", g_gfx.effects == 0 ? 0.3 : 0.6);
+            if (g_gfx.effects == 0) set("Rain2Enabled", "false");
+        } else if (name == "Debris") {
+            if (!g_gfx.debris) set("Enabled", "false");
+        } else if (name == "GroupSettings" && g_gfx.detail != 2 && group != "player") {
+            /* lodBias: higher picks simpler models sooner. cullThreshold: objects
+             * smaller on screen than this are not drawn. */
+            static const double kBias[4] = { 1.5, 0.75, 0, -0.5 }, kCull[4] = { 2.0, 1.5, 1, 0.75 };
+            double b;
+            if (num("lodBias", b)) setf("lodBias", b + kBias[g_gfx.detail]);
+            scale("cullThreshold", kCull[g_gfx.detail]);
+            scale("shadowCullThreshold", kCull[g_gfx.detail]);
+        }
+        out += tag;
+    }
+    MLOG("%s: %d graphics setting(s) changed", kGfxFile, edits);
+    return std::vector<uint8_t>(out.begin(), out.end());
+}
+
+/* Entry e of an open archive, uncompressed. */
+static bool read_entry(HANDLE fh, const std::vector<uint8_t>& toc, uint32_t esz, uint32_t tab, uint32_t bw,
+                       uint32_t bs, uint32_t nblocks, uint32_t e, std::vector<uint8_t>& out)
+{
+    const uint8_t* p = &toc[32 + (size_t)e * esz];
+    uint32_t blk = be32(p + 16);
+    const uint64_t size = be40(p + 20);
+    uint64_t off = be40(p + 25);
+    if (size >= (64u << 20)) return false;
+    out.assign((size_t)size, 0);
+    std::vector<uint8_t> raw;
+    for (uint64_t got = 0; got < size; blk++) {
+        if (blk >= nblocks) return false;
+        uint32_t z = 0; for (uint32_t k = 0; k < bw; k++) z = z << 8 | toc[tab + blk * bw + k];
+        const size_t want = (size_t)std::min<uint64_t>(bs, size - got);
+        raw.resize(z ? z : bs);
+        if (!read_at(fh, off, raw.data(), raw.size())) return false;
+        off += raw.size();
+        int r = -1;
+        if (z && z != want)
+            r = stbi_zlib_decode_buffer((char*)&out[(size_t)got], (int)want, (const char*)raw.data(), (int)raw.size());
+        if (r == (int)want) {}
+        else if (raw.size() >= want) memcpy(&out[(size_t)got], raw.data(), want);
+        else return false;
+        got += want;
+    }
+    return true;
+}
+
 static VPsarc* vp_build(const char* host)
 {
     HANDLE fh = CreateFileA(host, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -560,7 +695,7 @@ static VPsarc* vp_build(const char* host)
     std::map<std::string, std::vector<uint32_t>> byhash;
     for (uint32_t i = 1; i < n; i++) byhash[std::string((const char*)&toc[32 + i * esz], 16)].push_back(i);
 
-    struct Hit { std::vector<uint32_t> entries; std::string host, rel; };
+    struct Hit { std::vector<uint32_t> entries; std::string host, rel; std::vector<uint8_t> data; bool have = false; };
     std::vector<Hit> hits; std::set<uint32_t> seen;
     std::vector<std::pair<std::string, std::string>> misses;   /* rel, host: not in this archive */
     for (auto& kv : g_files) {
@@ -574,6 +709,22 @@ static VPsarc* vp_build(const char* host)
         Hit ht{ {}, kv.second, kv.first };
         for (uint32_t e : it->second) if (seen.insert(e).second) ht.entries.push_back(e);
         if (!ht.entries.empty()) hits.push_back(std::move(ht));
+    }
+    if (g_gfx_on && !g_files.count(kGfxFile)) {    /* graphics settings: the archive's own copy, edited */
+        std::string up = std::string("/") + kGfxFile;
+        for (auto& c : up) c = (char)toupper((unsigned char)c);
+        uint8_t dg[16];
+        md5((const uint8_t*)up.data(), up.size(), dg);
+        auto it = byhash.find(std::string((const char*)dg, 16));
+        if (it != byhash.end()) {
+            Hit ht{ {}, "(graphics settings)", kGfxFile };
+            std::vector<uint8_t> d;
+            if (read_entry(fh, toc, esz, tab, bw, bs, nblocks, it->second[0], d)) {
+                ht.data = gfx_patch(d); ht.have = true;
+                for (uint32_t e : it->second) if (seen.insert(e).second) ht.entries.push_back(e);
+                if (!ht.entries.empty()) hits.push_back(std::move(ht));
+            } else MLOG("%s: can't read %s; graphics settings not applied", host, kGfxFile);
+        }
     }
 
     /* New files. A mod file no entry matches is added to the archive when the
@@ -639,7 +790,9 @@ static VPsarc* vp_build(const char* host)
     };
     for (auto& ht : hits) {
         std::vector<uint8_t> d;
-        if (!read_file(ht.host, d)) { MLOG("can't read %s", ht.host.c_str()); continue; }
+        if (ht.have) d = std::move(ht.data);
+        else if (!read_file(ht.host, d)) { MLOG("can't read %s", ht.host.c_str()); continue; }
+        else if (g_gfx_on && ht.rel == kGfxFile) d = gfx_patch(d);   /* a mod's copy */
         put_data(d, ht.entries);
         MLOG("%s <- %s (%zu bytes%s)", ht.rel.c_str(), ht.host.c_str(), d.size(),
              ht.entries.size() > 1 ? ", all copies" : "");
@@ -689,7 +842,7 @@ static VPsarc* vp_build(const char* host)
 
 static VPsarc* vp_get(const char* host)
 {
-    if (!g_active || g_files.empty() || !host) return nullptr;
+    if (!g_active || (g_files.empty() && !g_gfx_on) || !host) return nullptr;
     const size_t L = strlen(host);
     if (L < 6 || _stricmp(host + L - 6, ".psarc")) return nullptr;
     std::string key = norm_path(host);
@@ -1596,6 +1749,7 @@ extern "C" void mods_init(void)
     { const char* e = getenv("MODS"); if (e && e[0] == '0') { MLOG("off (MODS=0)"); return; } }
     g_dir = find_mods_dir();
     g_active = true;
+    gfx_load();
 
     /* mods.toml: order and enabled state, then cheat state */
     std::vector<std::pair<std::string, bool>> order;
@@ -1665,7 +1819,7 @@ extern "C" void mods_init(void)
      * modded archive has a different TOC and moves the original data, so the
      * stock cache would hand the game wrong offsets (it hung at boot). Each set
      * of replaced files gets its own /dev_hdd1, rebuilt when the set changes. */
-    if (!g_files.empty()) {
+    if (!g_files.empty() || g_gfx_on) {
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](const void* p, size_t n) { for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t*)p)[i]; h *= 1099511628211ull; } };
         for (auto& kv : g_files) {
@@ -1674,6 +1828,7 @@ extern "C" void mods_init(void)
             mix(kv.first.data(), kv.first.size() + 1);
             mix(&a.nFileSizeLow, 4); mix(&a.nFileSizeHigh, 4); mix(&a.ftLastWriteTime, 8);
         }
+        if (g_gfx_on) { static const char tag[] = "gfx1"; mix(tag, sizeof tag); mix(&g_gfx, sizeof g_gfx); }
         char stamp[32]; snprintf(stamp, sizeof stamp, "%016llx", (unsigned long long)h);
         const std::string root = g_dir + "\\_cache\\hdd1";
         std::string old;

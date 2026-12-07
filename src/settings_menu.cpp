@@ -63,11 +63,17 @@ struct Setting {
     bool live;
     int value, booted;
 };
-enum { S_FPS, S_RES, S_FULL, S_VOL, S_O3, S_LOGO, S_COUNT };
+enum { S_FPS, S_RES, S_FULL, S_SHADOWS, S_EFFECTS, S_DETAIL, S_BLUR, S_DEBRIS, S_VOL, S_O3, S_LOGO, S_COUNT };
 static Setting g_set[S_COUNT] = {
     { "fps", "Frame rate", "30 is the original speed. 60 is optional and not steady yet.", 30, 60, 30, 30, false, 0, 0 },
     { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 1, 4, 1, 1, false, 0, 0 },
     { "fullscreen", "Fullscreen", "Fills the screen the game is on.", 0, 1, 1, 0, true, 0, 0 },
+    /* Graphics: read by the mod loader at boot (src/mods/mod_loader.cpp, gfx_*). High is the game's own. */
+    { "gfx_shadows", "Shadows", "Shadow sharpness and distance. Lower runs faster on a Steam Deck.", 0, 2, 1, 2, false, 0, 0 },
+    { "gfx_effects", "Effects", "Smoke, dust, mud spray and rain. Lower runs faster on a Steam Deck.", 0, 2, 1, 2, false, 0, 0 },
+    { "gfx_detail", "Detail distance", "How far objects keep their detail. Ultra needs a fast CPU.", 0, 3, 1, 2, false, 0, 0 },
+    { "gfx_motion_blur", "Motion blur", "Blur at high speed.", 0, 1, 1, 1, false, 0, 0 },
+    { "gfx_debris", "Debris", "Flying wreckage from crashes.", 0, 1, 1, 1, false, 0, 0 },
     { "volume", "Volume", "Volume of the whole game. Music and effects are under Audio.", 0, 100, 5, 100, true, 0, 0 },
     { "fxc_o3", "Faster shaders", "Takes longer to prepare shaders the first time they are used.", 0, 1, 1, 1, false, 0, 0 },
     { "recomp_logo", "PCific logo", "Shows the PCific logo when the game starts.", 0, 1, 1, 1, false, 0, 0 },
@@ -77,7 +83,7 @@ static std::mutex g_lock;
 static char g_ini[MAX_PATH];
 static std::atomic<bool> g_open{false};
 static bool g_deaf, g_dirty;
-static int g_sel;
+static int g_sel, g_first;                     /* selected row, first row shown */
 static unsigned g_prev, g_version = 1;
 
 /* ---- online name (launcher.ini name=, read by main at boot) ---- */
@@ -193,6 +199,10 @@ static std::string value_text(const Setting& s)
     if (&s == &g_set[S_FPS]) snprintf(b, sizeof b, "%d fps", s.value);
     else if (&s == &g_set[S_RES]) snprintf(b, sizeof b, "%dx (%dp)", s.value, 720 * s.value);
     else if (&s == &g_set[S_VOL]) snprintf(b, sizeof b, "%d%%", s.value);
+    else if (&s == &g_set[S_SHADOWS] || &s == &g_set[S_EFFECTS] || &s == &g_set[S_DETAIL]) {
+        static const char* const lv[4] = { "Low", "Medium", "High", "Ultra" };
+        return lv[std::clamp(s.value, 0, 3)];
+    }
     else return s.value ? "On" : "Off";
     return b;
 }
@@ -308,13 +318,18 @@ static void paint(int w, int h)
     fill(0, 0, w, h, RGB(14, 14, 14));
     fill(0, 0, w, u, lava);
     text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "PCIFIC SETTINGS", DT_LEFT);
-    const int top = 15 * u, rh = 9 * u;
+    const int top = 15 * u, rh = 9 * u, shown = 7;   /* rows on the page; the list scrolls */
+    if (g_sel < g_first) g_first = g_sel;
+    if (g_sel >= g_first + shown) g_first = g_sel - shown + 1;
+    g_first = std::clamp(g_first, 0, std::max(0, R_COUNT - shown));
     bool restart = false;
     for (int i = 0; i < R_COUNT; i++) {
         const bool is_name = i == R_NAME;
         const Setting* s = is_name ? nullptr : &g_set[i];
-        const int y = top + i * rh;
-        const bool sel = i == g_sel, changed = is_name ? g_name != g_name_booted : !s->live && s->value != s->booted;
+        const bool changed_ = is_name ? g_name != g_name_booted : !s->live && s->value != s->booted;
+        if (i < g_first || i >= g_first + shown) { restart |= changed_; continue; }
+        const int y = top + (i - g_first) * rh;
+        const bool sel = i == g_sel, changed = changed_;
         restart |= changed;
         fill(4 * u, y, w - 4 * u, y + rh - u, sel ? (is_name && g_editing ? RGB(255, 225, 120) : lava) : RGB(44, 44, 44));
         SelectObject(g_dc, row);
@@ -324,6 +339,10 @@ static void paint(int w, int h)
         if (sel && !(is_name && g_editing)) v = "<  " + v + "  >";
         text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, v.c_str(), DT_RIGHT);
     }
+    SelectObject(g_dc, small_);
+    char pos[48];
+    snprintf(pos, sizeof pos, "%d / %d", g_sel + 1, R_COUNT);
+    text(w / 2, 3 * u, w - 5 * u, 13 * u, dim, pos, DT_RIGHT);
     SelectObject(g_dc, small_);
     const char* help = g_sel == R_NAME
         ? (g_name_bad ? "A name needs 3 to 16 letters, digits, - or _, and must start with a letter."
@@ -596,7 +615,7 @@ static void guest_hide(ppu_context* ctx)
 static void guest_open(ppu_context*)
 {
     std::lock_guard<std::mutex> lk(g_lock);
-    g_open = true; g_deaf = true; g_sel = 0; g_version++;
+    g_open = true; g_deaf = true; g_sel = 0; g_first = 0; g_version++;
     SLOG("opened");
 }
 
@@ -608,6 +627,8 @@ extern "C" void settings_menu_init()
     if (off && *off == '0') return;
     if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
     static const char* const env[S_COUNT] = { "MOTORSTORM_FPS", "RSX_RES_SCALE", "PS3_FULLSCREEN",
+                                              "MS_GFX_SHADOWS", "MS_GFX_EFFECTS", "MS_GFX_DETAIL",
+                                              "MS_GFX_MOTION_BLUR", "MS_GFX_DEBRIS",
                                               "PS3_VOLUME", "FXC_O3", "MS_RECOMP_LOGO" };
     for (int i = 0; i < S_COUNT; i++) {
         Setting& s = g_set[i];
