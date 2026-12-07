@@ -37,10 +37,45 @@ build/
 analysis/
 backups/
 
-# --- Upstream checkouts / SDK drops (own repos) ---
-ps3recomp/
-ps3recomp-v0.18.0-win-x64/
+# --- Toolkit: ps3recomp/ and the v0.18.0 SDK drop are vendored (the port's modified copy).
+# Only what the installers ship is committed; never the PKG key tool, docs, tests or scratch. ---
+ps3recomp/.git
+**/pkg_extract.py
+ps3recomp/docs/
+ps3recomp/scratch/
+ps3recomp/**/tests/
+ps3recomp-v0.18.0-win-x64/docs/
+*.pre?*
+*.bak*
+*.orig
+build_log.txt
 tools/pydeps/
+
+# --- Not published: dev notes, local settings, captures, installer output, unfinished mods ---
+/HANDOFF.md
+/1
+/disc.txt
+/Play60.lnk
+/launcher.ini
+/eos.ini
+/rsxcap/
+installer/out/
+installer/dist/
+installer/build/
+installer/x/
+installer/v.img
+installer/common/make_spu_recipe.py
+mods/*/files/
+mods/_cache/
+mods/test/
+mods/mods.toml
+mods/**/expect.lua
+mods/example_trainer/
+mods/example_custom_track/
+mods/low_cpu_ai/
+tools/lobby/
+tools/patches/
+__pycache__/
 
 # --- Private working notes ---
 /PLAN.md

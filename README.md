@@ -19,7 +19,7 @@ It boots, it loads races, and you can drive a full race at a steady 30 fps.
 - ✅ Boots to the front-end menus on D3D12
 - ✅ Races load (~10 s) and are drivable with a pad or keyboard
 - ✅ In-race rendering: sky, water, tyre tracks, shadows, decals, HUD and exposure fixed
-- ✅ Performance: a steady 30 fps (the game's native cap) on the 8 tracks tested so far, with
+- ✅ Performance: a steady 30 fps (the game's native cap) on all 16 tracks, with
   only a brief dip in the first seconds of a race
 - ✅ Mods and cheats, with an in-game menu
 - 🚧 Optional 60 fps mode: ~50-59 fps on average depending on the track, but not steady yet.
@@ -57,8 +57,10 @@ All shots are taken straight from the D3D12 backbuffer at 1280x720.
 
 ### Recent progress
 
-- Tested 8 of the game's 16 tracks: Kanaloa Bay, Sugar Rush, Mudslide, Cascade Falls, Beachcomber,
-  Colossus Canyon, Caldera Ridge and Badlands. 30 fps holds on every one and they all look right
+- Tested all 16 tracks: Kanaloa Bay, Sugar Rush, Mudslide, Cascade Falls, Beachcomber,
+  Colossus Canyon, Caldera Ridge, Badlands, The Edge, Paradise Beach, The Rift, Scorched,
+  Razorback, Rain God Spires, Wildfire and Riptide. 30 fps holds on every one
+- Fixed the bright blue distant trees and hillsides on The Rift
 - 60 fps per track: best on Caldera Ridge and Badlands (~59), hardest on Colossus Canyon (~50)
 - A small 60 fps gain from faster hand-off of the game's background jobs
 - Worked out the system requirements above by limiting the game to fewer or slower cores
@@ -111,7 +113,7 @@ It remembers your choices for next time.
 Mods live in the `mods` folder, one folder per mod. Your game files are never changed, so
 turning a mod off puts everything back the way it was.
 
-Press **F10** during the game to turn mods and cheats on or off. Cheats work straight away;
+Press **F10** during the game (or **L3 + R3**, both sticks, on a controller) to turn mods and cheats on or off. Cheats work straight away;
 other mods take effect the next time you start the game. You can also pick them in the
 launcher before playing.
 
