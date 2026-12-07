@@ -1,0 +1,6 @@
+ps3recomp v0.18.0
+platform: win-x64
+commit:   4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514
+run:      40350421327
+
+status:   renders and runs recompiled titles (D3D12)
