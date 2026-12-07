@@ -48,6 +48,8 @@ extern volatile float cellAudio_host_volume;
 extern int (*volatile rsx_host_overlay)(unsigned bw, unsigned bh, unsigned* w, unsigned* h,
                                         unsigned char* dst, unsigned pitch, unsigned cap);
 void rsx_host_set_fullscreen(int on);
+/* rsx_d3d12_backend.c: squeeze for 2D overlays on a window not shaped like the frame. */
+void rsx_host_hud_scale(float* sx, float* sy);
 }
 
 #define SLOG(...) do { fprintf(stderr, "[settings] " __VA_ARGS__); fputc('\n', stderr); } while (0)
@@ -344,7 +346,12 @@ static int overlay(unsigned bw, unsigned bh, unsigned* pw, unsigned* ph,
 {
     std::lock_guard<std::mutex> lk(g_lock);
     if (!g_open) return 0;
-    const int h = (int)(bh * 3 / 4), w = std::min((int)bw, h * 4 / 3);
+    /* lw x lh is the page's own size; on a window wider (or narrower) than the
+     * frame it is drawn squeezed into w x h, which the stretch to the window
+     * turns back into its own shape (rsx_host_hud_scale). */
+    const int lh = (int)(bh * 3 / 4), lw = std::min((int)bw, lh * 4 / 3);
+    float sx, sy; rsx_host_hud_scale(&sx, &sy);
+    const int w = std::max(1, (int)(lw * sx + 0.5f)), h = std::max(1, (int)(lh * sy + 0.5f));
     *pw = (unsigned)w; *ph = (unsigned)h;
     if (!dst) return 1;                        /* size query */
     if ((uint64_t)pitch * (unsigned)h > cap) return 0;
@@ -360,7 +367,14 @@ static int overlay(unsigned bw, unsigned bh, unsigned* pw, unsigned* ph,
         SelectObject(g_dc, g_bmp);
         g_px = (uint32_t*)bits; g_w = w; g_h = h; g_drawn = 0;
     }
-    if (g_drawn != g_version) { paint(w, h); g_drawn = g_version; }
+    if (g_drawn != g_version) {
+        SetGraphicsMode(g_dc, GM_ADVANCED);
+        const XFORM xf = { (float)w / lw, 0, 0, (float)h / lh, 0, 0 };
+        SetWorldTransform(g_dc, &xf);
+        paint(lw, lh);
+        ModifyWorldTransform(g_dc, nullptr, MWT_IDENTITY);
+        g_drawn = g_version;
+    }
     for (int y = 0; y < h; y++) {              /* B,G,R,x -> R,G,B,A */
         const uint32_t* s = g_px + (size_t)y * w;
         uint32_t* d = (uint32_t*)(dst + (size_t)y * pitch);

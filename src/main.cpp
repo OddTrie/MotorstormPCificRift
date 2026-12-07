@@ -220,6 +220,35 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 }
 
 extern "C" { unsigned rsx_camlog_frame; }
+/* Widescreen (GitHub issue 2): the 3D camera reads its aspect ratio every frame
+ * from a 16:9 float in the EBOOT's data, next to a 4:3 one (0x010A6ED0, found by
+ * poking it in a race: each new projection matrix follows it). The 16:9 picture
+ * is stretched to fill the window, so giving the camera the window's own aspect
+ * keeps the 3D scene in proportion: a 21:9 screen shows more to the sides instead
+ * of stretching it. The HUD and menus keep their 16:9 layout. MS_WIDESCREEN=0
+ * keeps 16:9 always. */
+#ifdef _WIN32
+extern "C" int rsx_host_client_size(unsigned* w, unsigned* h);   /* rsx_d3d12_backend.c */
+static void widescreen_on_frame(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("MS_WIDESCREEN"); on = !(e && *e == '0'); }
+    unsigned w, h;
+    if (!on || !vm_base || !rsx_host_client_size(&w, &h)) return;
+    float a = (float)w / (float)h;
+    if (fabsf(a - 16.0f / 9.0f) < 0.01f) a = 16.0f / 9.0f;   /* a 16:9 window: the original value */
+    a = a < 0.25f ? 0.25f : a > 4.0f ? 4.0f : a;
+    static uint32_t last;
+    uint32_t bits; memcpy(&bits, &a, 4);
+    if (bits == last) return;
+    last = bits;
+    *(volatile uint32_t*)(vm_base + 0x010A6ED0u) = _byteswap_ulong(bits);
+    fprintf(stderr, "[widescreen] window %ux%u: camera aspect %.4f\n", w, h, a);
+}
+#else
+static void widescreen_on_frame(void) {}
+#endif
+
 static void present_guest_frame(void)
 {
     rsx_camlog_frame++;
@@ -249,6 +278,7 @@ static void present_guest_frame(void)
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
     mods_on_frame();         /* per-frame cheats and plugin hooks */
+    widescreen_on_frame();
 }
 
 /* Race freeze (2026-11-04): log any render-thread call that blocks > 300 ms. */

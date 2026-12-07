@@ -320,13 +320,13 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL,
     TIMER_WATCH = 1,
     WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
 };
 static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name;
 static HWND g_btn[5];
-static void load_settings();
+static void load_settings(); static void wheel_env();
 static bool name_ok(const wstring& s);
 static HFONT g_font, g_bold, g_big;
 /* Pacific Rift look: volcanic night background, ash text, lava orange accents. */
@@ -486,6 +486,8 @@ static wstring find_python()
         if (s.find(L"\\WindowsApps\\") == wstring::npos) return L"\"" + s + L"\"";
     }
     if (SearchPathW(nullptr, L"py.exe", nullptr, MAX_PATH, p, nullptr)) return L"\"" + wstring(p) + L"\" -3";
+    /* The Python that build_game.ps1 downloads, for players without one of their own. */
+    if (is_file(g_root + L"\\tools\\python\\python.exe")) return L"\"" + g_root + L"\\tools\\python\\python.exe\"";
     return L"";
 }
 
@@ -576,8 +578,18 @@ static wstring file_text(const wstring& path)
 
 static DWORD WINAPI game_build_thread(LPVOID)
 {
-    post_log(L"\r\n== Building the game (build\\MotorStormPR.exe). This can take a long time.\r\n");
-    DWORD code = run_logged(L"cmd.exe /c \"\"" + g_root + L"\\tools\\build.cmd\" 4 MotorStormPR\"", g_root);
+    DWORD code;
+    if (!is_file(g_root + L"\\build\\build.ninja")) {
+        /* Never configured (Setup's build was skipped or failed): build.cmd only updates an existing
+           build, so run the full first build, the same script as Rebuild game in the Start menu. */
+        post_log(L"\r\n== The game was never built here: running the full first build (installer\\windows\\build_game.ps1).\r\n"
+                 L"   It needs your disc, which Setup asked for, and takes 30 to 90 minutes.\r\n");
+        code = run_logged(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
+        if (code != 0) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
+    } else {
+        post_log(L"\r\n== Building the game (build\\MotorStormPR.exe). This can take a long time.\r\n");
+        code = run_logged(L"cmd.exe /c \"\"" + g_root + L"\\tools\\build.cmd\" 4 MotorStormPR\"", g_root);
+    }
     post_log(code == 0 ? wstring(L"== Game build done\r\n") : L"== Game build failed (exit code " + std::to_wstring((int)code) + L")\r\n");
     PostMessageW(g_wnd, WM_APP_GAME_BUILT, code == 0, 0);
     return 0;
@@ -642,6 +654,7 @@ static void play()
     int fs = SendMessageW(g_fullscreen, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
     ini_set(L"fullscreen", std::to_wstring(fs));
     ini_set(L"display", display); ini_set(L"fps", std::to_wstring(fps)); ini_set(L"volume", std::to_wstring(vol));
+    wheel_env();
     wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) +
                   L" -ResScale " + std::to_wstring(res) + L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
@@ -747,7 +760,8 @@ static void create_controls()
     g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 572, 609, 82, 28, ID_BUILD_GAME);
     g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 660, 609, 100, 28, ID_LAST_LOG);
 
-    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 672, 372, 22, ID_STATUS);
+    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 672, 286, 22, ID_STATUS);
+    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 304, 667, 80, 28, ID_WHEEL);
     ctl(L"STATIC", L"Online name", SS_LEFT, 392, 673, 76, 20, 0);
     g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 470, 669, 160, 26, ID_NAME);
     SendMessageW(g_name, EM_SETLIMITTEXT, 16, 0);
@@ -807,6 +821,148 @@ static void move_mod(int d)
     fill_mods(j);
     update_desc(); update_buttons();
     SetFocus(g_mods_lv);
+}
+
+/* ---------------------------------------------------------------- wheel (experimental) */
+/* Settings in launcher.ini, handed to the game as MS_WHEEL* environment variables
+   (ps3recomp/libs/input/pad_wheel_win.inc reads them). */
+enum { ID_W_ON = 400, ID_W_DEG, ID_W_RANGE, ID_W_DZ, ID_W_CURVE, ID_W_FF, ID_W_LOG, ID_W_OK, ID_W_CANCEL, ID_W_SHOWLOG };
+static HWND g_wheel_wnd, g_w_on, g_w_deg, g_w_range, g_w_dz, g_w_curve, g_w_ff, g_w_log;
+static wstring wheel_log_path() { return g_root + L"\\wheel_log.txt"; }
+
+static void wheel_env()
+{
+    const bool on = ini_get(L"wheel", L"0") == L"1";
+    auto set = [on](const wchar_t* n, const wstring& v) { SetEnvironmentVariableW(n, on && !v.empty() ? v.c_str() : nullptr); };
+    set(L"MS_WHEEL", L"1");
+    set(L"MS_WHEEL_DEGREES", ini_get(L"wheel_degrees", L"360"));
+    set(L"MS_WHEEL_RANGE", ini_get(L"wheel_range", L"900"));
+    set(L"MS_WHEEL_DEADZONE", ini_get(L"wheel_deadzone", L"2"));
+    set(L"MS_WHEEL_PEDAL_CURVE", ini_get(L"wheel_pedal_curve", L"1.0"));
+    set(L"MS_WHEEL_FF", ini_get(L"wheel_ff", L"60"));
+    set(L"MS_WHEEL_LOG", ini_get(L"wheel_log", L"1") == L"1" ? wheel_log_path() : L"");
+    /* Advanced, launcher.ini only (see the tester note). */
+    set(L"MS_WHEEL_AXES", ini_get(L"wheel_axes", L""));
+    set(L"MS_WHEEL_BUTTONS", ini_get(L"wheel_buttons", L""));
+    set(L"MS_WHEEL_DEVICE", ini_get(L"wheel_device", L""));
+    set(L"MS_WHEEL_STEER_SIGN", ini_get(L"wheel_steer_sign", L""));
+    set(L"MS_WHEEL_CLUTCH", ini_get(L"wheel_clutch", L""));
+    set(L"MS_WHEEL_PADAXES", ini_get(L"wheel_padaxes", L""));
+    if (on) post_log(L"   Steering wheel on (experimental)" +
+                     (ini_get(L"wheel_log", L"1") == L"1" ? L", log: " + wheel_log_path() : wstring()) + L"\r\n");
+}
+
+static HWND wctl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), parent,
+                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+    if (!wcscmp(cls, L"BUTTON") && (style & 0xF) == BS_AUTOCHECKBOX) SetWindowTheme(c, L"", L"");
+    return c;
+}
+
+static double wheel_num(HWND e, double lo, double hi, double def)
+{
+    wchar_t b[32]; GetWindowTextW(e, b, 32);
+    wchar_t* end = nullptr; double v = wcstod(b, &end);
+    if (end == b) v = def;
+    return std::clamp(v, lo, hi);
+}
+
+static void wheel_close(bool save)
+{
+    if (save) {
+        auto num = [](double v, int dec) { wchar_t b[32]; swprintf(b, 32, dec ? L"%.2f" : L"%.0f", v); return wstring(b); };
+        ini_set(L"wheel", SendMessageW(g_w_on, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+        ini_set(L"wheel_degrees", num(wheel_num(g_w_deg, 90, 1080, 360), 0));
+        ini_set(L"wheel_range", num(wheel_num(g_w_range, 90, 2520, 900), 0));
+        ini_set(L"wheel_deadzone", num(wheel_num(g_w_dz, 0, 30, 2), 0));
+        ini_set(L"wheel_pedal_curve", num(wheel_num(g_w_curve, 0.5, 3.0, 1.0), 1));
+        ini_set(L"wheel_ff", num(wheel_num(g_w_ff, 0, 100, 60), 0));
+        ini_set(L"wheel_log", SendMessageW(g_w_log, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+        set_status(ini_get(L"wheel", L"0") == L"1" ? L"Steering wheel on: it applies from the next Play." : L"Steering wheel off.");
+    }
+    EnableWindow(g_wnd, TRUE);
+    SetForegroundWindow(g_wnd);
+    DestroyWindow(g_wheel_wnd);
+    g_wheel_wnd = nullptr;
+}
+
+static LRESULT CALLBACK wheel_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_W_OK: wheel_close(true); return 0;
+        case ID_W_CANCEL: wheel_close(false); return 0;
+        case ID_W_SHOWLOG:
+            if (GetFileAttributesW(wheel_log_path().c_str()) == INVALID_FILE_ATTRIBUTES)
+                MessageBoxW(h, L"No wheel log yet. It is written while the game runs with the wheel on.", L"Steering wheel", MB_OK);
+            else ShellExecuteW(h, L"open", L"explorer.exe", (L"/select,\"" + wheel_log_path() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        break;
+    case WM_CLOSE: wheel_close(false); return 0;
+    case WM_CTLCOLOREDIT: SetTextColor((HDC)wp, C_TEXT); SetBkColor((HDC)wp, C_FIELD); return (LRESULT)g_field_brush;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, GetDlgCtrlID((HWND)lp) == 0 && (GetWindowLongW((HWND)lp, GWL_STYLE) & SS_NOPREFIX) ? C_DIM : C_TEXT);
+        SetBkColor(dc, C_BG); SetBkMode(dc, TRANSPARENT);
+        return (LRESULT)g_bg_brush;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void wheel_settings()
+{
+    if (g_wheel_wnd) { SetForegroundWindow(g_wheel_wnd); return; }
+    static bool reg;
+    if (!reg) {
+        WNDCLASSEXW wc = {sizeof wc};
+        wc.lpfnWndProc = wheel_proc; wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = g_bg_brush;
+        wc.lpszClassName = L"PCificWheelSettings";
+        RegisterClassExW(&wc); reg = true;
+    }
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = {0, 0, S(440), S(372)};
+    AdjustWindowRectEx(&r, style, FALSE, 0);
+    RECT o; GetWindowRect(g_wnd, &o);
+    const int w = r.right - r.left, hh = r.bottom - r.top;
+    g_wheel_wnd = CreateWindowExW(0, L"PCificWheelSettings", L"Steering wheel (experimental)", style,
+                                  o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - hh) / 2, w, hh,
+                                  g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND p = g_wheel_wnd;
+    wctl(p, L"STATIC", L"For DirectInput wheels (Logitech, Thrustmaster, Fanatec, Moza, ...). Steering and pedals "
+                       L"go straight to the car; wheel buttons work as pad buttons. Experimental: please send the log.",
+         SS_LEFT | SS_NOPREFIX, 16, 12, 408, 50, 0);
+    g_w_on = wctl(p, L"BUTTON", L"Use a steering wheel", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 70, 300, 22, ID_W_ON);
+    struct { const wchar_t* label; const wchar_t* key; const wchar_t* def; HWND* e; int id; const wchar_t* hint; } rows[] = {
+        {L"Rotation (degrees)", L"wheel_degrees", L"360", &g_w_deg, ID_W_DEG, L"lock to lock for full steering"},
+        {L"Wheel driver range", L"wheel_range", L"900", &g_w_range, ID_W_RANGE, L"degrees set in G HUB / the driver"},
+        {L"Centre deadzone (%)", L"wheel_deadzone", L"2", &g_w_dz, ID_W_DZ, L"0 to 30"},
+        {L"Pedal curve", L"wheel_pedal_curve", L"1.0", &g_w_curve, ID_W_CURVE, L"1 linear, 2 softer start"},
+        {L"Force feedback (%)", L"wheel_ff", L"60", &g_w_ff, ID_W_FF, L"0 turns it off"},
+    };
+    int y = 104;
+    for (auto& row : rows) {
+        wctl(p, L"STATIC", row.label, SS_LEFT, 16, y + 3, 140, 20, 0);
+        *row.e = wctl(p, L"EDIT", ini_get(row.key, row.def).c_str(), ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 160, y, 70, 24, row.id);
+        wctl(p, L"STATIC", row.hint, SS_LEFT | SS_NOPREFIX, 240, y + 3, 190, 20, 0);
+        y += 34;
+    }
+    g_w_log = wctl(p, L"BUTTON", L"Write a wheel log (wheel_log.txt in the game folder)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, y + 2, 330, 22, ID_W_LOG);
+    wctl(p, L"BUTTON", L"Show log", BS_PUSHBUTTON | WS_TABSTOP, 350, y, 74, 26, ID_W_SHOWLOG);
+    y += 34;
+    wctl(p, L"STATIC", L"Axis and button mapping: wheel_axes and wheel_buttons in launcher.ini.", SS_LEFT | SS_NOPREFIX, 16, y, 408, 20, 0);
+    wctl(p, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 260, 330, 78, 28, ID_W_OK);
+    wctl(p, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, 346, 330, 78, 28, ID_W_CANCEL);
+    SendMessageW(g_w_on, BM_SETCHECK, ini_get(L"wheel", L"0") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_w_log, BM_SETCHECK, ini_get(L"wheel_log", L"1") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(p, SW_SHOW);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -884,6 +1040,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_FOLDER: ShellExecuteW(h, L"open", g_mods_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case ID_PLAY: play(); break;
         case ID_BUILD_GAME: build_game(); break;
+        case ID_WHEEL: wheel_settings(); break;
         case ID_LAST_LOG: {
             wstring d = last_run_dir();
             if (d.empty()) set_status(L"No game logs yet: they appear in analysis\\play60\\ after Play.");

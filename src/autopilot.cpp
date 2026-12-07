@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <windows.h>
 
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
@@ -33,6 +34,34 @@ static int ap_on()
     return on;
 }
 
+/* Experimental steering wheel (ps3recomp/libs/input/pad_wheel_win.inc, MS_WHEEL=1):
+ * the same getters return the wheel's steering and pedals at full resolution. */
+extern "C" int cellPad_wheel_axis(int slot, float* out);
+extern "C" void cellPad_wheel_speed(float mps);
+extern "C" int cellPad_wheel_active(void);
+
+/* The player's speed for the wheel's centring spring: Competitor +0x3D0 is its
+ * position (x y z), differentiated over >= 0.1 s; jumps over 150 m/s (respawn)
+ * are dropped. */
+static void wheel_track_speed(uint32_t comp)
+{
+    static uint32_t last_comp;
+    static LARGE_INTEGER last_t, freq;
+    static float lp[3];
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    float p[3];
+    for (int i = 0; i < 3; i++) { uint32_t r = vm_read32(comp + 0x3D0 + 4 * i); memcpy(&p[i], &r, 4); }
+    if (!(p[0] == p[0] && p[1] == p[1] && p[2] == p[2])) return;
+    if (comp != last_comp || !last_t.QuadPart) { last_comp = comp; last_t = now; memcpy(lp, p, sizeof lp); return; }
+    const double dt = (double)(now.QuadPart - last_t.QuadPart) / (double)freq.QuadPart;
+    if (dt < 0.1) return;
+    const double dx = p[0] - lp[0], dy = p[1] - lp[1], dz = p[2] - lp[2];
+    const double v = sqrt(dx * dx + dy * dy + dz * dz) / dt;
+    last_t = now; memcpy(lp, p, sizeof lp);
+    if (v < 150.0) cellPad_wheel_speed((float)v);
+}
+
 /* slot: 0 Steer, 1 Yaw, 2 WeightShift, 3 Brake, 4 Accelerate, 5 Handbrake */
 extern "C" int ms_autopilot_axis(ppu_context* ctx, int slot)
 {
@@ -47,7 +76,14 @@ extern "C" int ms_autopilot_axis(ppu_context* ctx, int slot)
     const uint32_t ai = vm_read32(comp + 0x1FAC);
     if (ai != comp + 0x1FC0u) return 0;
     g_player_comp = comp;   /* kept with the autopilot off too: ms_player_competitor */
-    if (!ap_on()) return 0;
+    if (!ap_on()) {
+        if (!cellPad_wheel_active()) return 0;
+        if (slot == 0) wheel_track_speed(comp);
+        float f;
+        if (!cellPad_wheel_axis(slot, &f)) return 0;
+        ctx->fpr[1] = f;
+        return 1;
+    }
     static const uint16_t off[6] = { 0x224, 0x224, 0x228, 0x22C, 0x230, 0x234 };
     const uint32_t raw = vm_read32(ai + off[slot]);
     float f; memcpy(&f, &raw, 4);
