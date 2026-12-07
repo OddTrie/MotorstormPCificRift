@@ -2,7 +2,7 @@
 # The install folder mirrors the repo root (the launcher finds it by tools\play60.ps1).
 # The player's PC rebuilds recompiled\ and spu\ from their own EBOOT (installer\common\regen_*.py).
 #
-#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.3
+#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.4
 $ErrorActionPreference = "Stop"
 
 function Copy-Tree([string]$from, [string]$to, [string[]]$xd = @(), [string[]]$xf = @()) {
@@ -18,7 +18,7 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
     if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
     New-Item -ItemType Directory -Force $Stage | Out-Null
 
-    foreach ($f in "CMakeLists.txt", "README.md", "app.rc", "play.bat", "MotorStormLauncher.exe") {
+    foreach ($f in "CMakeLists.txt", "README.md", "app.rc", "play.bat", "MotorStormLauncher.exe", "recomplauncher.json") {
         Copy-Item "$repo\$f" $Stage
     }
     Copy-Item "$repo\ps3recomp\LICENSE" "$Stage\LICENSE.txt"
@@ -75,6 +75,17 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
     Copy-Item $ini "$Stage\eos.ini"
     Set-Content "$Stage\version.txt" $Version -Encoding ascii
     Test-Stage $Stage
+}
+
+# RecompLauncher's portable archive of a staged folder (DEVELOPERS.md in elripalda/RecompLauncher):
+# recomplauncher.json at the top, and nothing the player changes, since an update unpacks over the
+# game's folder: launcher.ini is written by the launcher (config "new") and mods.toml by the game.
+function New-PortableCopy([string]$Stage, [string]$To) {
+    if (Test-Path $To) { Remove-Item -Recurse -Force $To }
+    Copy-Tree $Stage $To
+    Remove-Item -Force "$To\launcher.ini", "$To\mods\mods.toml" -ErrorAction SilentlyContinue
+    if (-not (Test-Path "$To\recomplauncher.json")) { throw "recomplauncher.json is missing from the stage" }
+    Test-Stage $To | Out-Null
 }
 
 # No game code, no game data, no keys.
