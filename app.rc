@@ -1,0 +1,31 @@
+// PCific Rift Recomp: game exe resources. Icon id 1 is what the window class loads.
+/* No <winver.h>: llvm-rc here has no SDK include path. */
+#define VOS_NT_WINDOWS32 0x00040004L
+#define VFT_APP 0x00000001L
+
+// Game window/taskbar: helmet taken from the disc's PS3_GAME/ICON0.PNG (launcher keeps the original app.ico).
+1 ICON "assets/branding/game.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "PCific Rift Recomp\0"
+            VALUE "ProductName", "PCific Rift Recomp\0"
+            VALUE "InternalName", "MotorStormPR\0"
+            VALUE "OriginalFilename", "MotorStormPR.exe\0"
+            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "ProductVersion", "1.0.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
