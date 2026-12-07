@@ -95,3 +95,4 @@ captures/
 *.mp4
 *.log
 *.dmp
+ps3recomp/tools/test_pkg_extract.py

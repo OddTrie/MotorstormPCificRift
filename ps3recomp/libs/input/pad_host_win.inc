@@ -1,0 +1,690 @@
+/*
+ * ps3recomp - Windows host input beyond plain XInput (included by cellPad.c)
+ *
+ *  - Steam Input filter: XInput slots whose device is Steam's virtual pad
+ *    (VID 0x28DE) are ignored, so a controller wrapped by Steam is read once,
+ *    from the real device, not again through Steam's remapped copy.
+ *  - Direct HID pads: DualShock 4, DualSense (+Edge), Switch Pro and generic
+ *    HID gamepads/joysticks fill the ports XInput left empty. XInput-class HID
+ *    devices ("IG_" in the path) and Valve devices are skipped.
+ *  - Keyboard through a low-level hook that drops injected key events
+ *    (Steam's desktop/keyboard bindings, macro tools). PAD_ALLOW_INJECTED=1
+ *    accepts them again.
+ *  - The last device the player touched decides the button glyphs:
+ *    cellPad_host_glyph_kind() = 0 keyboard, 1 Xbox, 2 PlayStation,
+ *    3 Nintendo, 4 generic. PAD_GLYPHS=kbm|xbox|ps|switch|generic pins it.
+ */
+
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+#pragma comment(lib, "hid.lib")
+#pragma comment(lib, "setupapi.lib")
+
+enum { GK_KBM = 0, GK_XBOX = 1, GK_PS = 2, GK_SWITCH = 3, GK_GENERIC = 4 };
+static volatile LONG s_glyph_kind = -1;    /* -1 = nothing seen yet */
+static int s_glyph_forced = -2;
+
+static void pad_glyph_touch(int kind) { InterlockedExchange(&s_glyph_kind, kind); }
+
+/* --------------------------------------------------------------- Steam filter */
+
+typedef struct {
+    XINPUT_CAPABILITIES caps;
+    WORD vid, pid, ver, unk1;
+    DWORD unk2;
+} PadXiCapsEx;
+typedef DWORD (WINAPI *pad_xi_caps_ex_fn)(DWORD, DWORD, DWORD, PadXiCapsEx*);
+static pad_xi_caps_ex_fn p_xi_caps_ex;
+static int s_xi_steam[PAD_MAX_HOST_PORTS];      /* -1 unknown, 0 real, 1 Steam virtual */
+
+static void pad_steamfilter_load(void)
+{
+    HMODULE m = LoadLibraryExW(L"XInput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (m) p_xi_caps_ex = (pad_xi_caps_ex_fn)(void (*)(void))GetProcAddress(m, (LPCSTR)108);
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) s_xi_steam[i] = -1;
+    if (!p_xi_caps_ex)
+        printf("[cellPad] XInputGetCapabilitiesEx missing: Steam's virtual pads cannot be told apart\n");
+}
+
+/* Steam's virtual pad is 28DE:11FF. Under Proton, a Steam Deck's own
+ * controls (28DE:1205) are an XInput pad too, next to the virtual pad that
+ * Steam Input feeds from them: one press would arrive twice, the raw copy on
+ * another port and in Proton's button order (A pressed Start on the Deck). */
+#define PAD_STEAM_VIRTUAL_PID 0x11FF
+static int pad_xi_steam_virtual_present(void)
+{
+    for (int j = 0; j < PAD_MAX_HOST_PORTS; j++) {
+        PadXiCapsEx c; memset(&c, 0, sizeof c);
+        if (p_xi_caps_ex(1, (DWORD)j, 0, &c) == ERROR_SUCCESS &&
+            c.vid == 0x28DE && c.pid == PAD_STEAM_VIRTUAL_PID) return 1;
+    }
+    return 0;
+}
+
+/* 1 if XInput slot i is to be ignored: Steam's virtual controller (unless
+ * PAD_ALLOW_STEAM), or with PAD_ALLOW_STEAM, another Valve device while the
+ * virtual pad is there. Asked once per connection. */
+static int pad_xi_is_steam(int i)
+{
+    if (s_xi_steam[i] >= 0) return s_xi_steam[i];
+    s_xi_steam[i] = 0;
+    const int allow = getenv("PAD_ALLOW_STEAM") != NULL;
+    PadXiCapsEx c; memset(&c, 0, sizeof c);
+    if (p_xi_caps_ex && p_xi_caps_ex(1, (DWORD)i, 0, &c) == ERROR_SUCCESS) {
+        const char* why = "";
+        if (c.vid == 0x28DE && !allow) {
+            s_xi_steam[i] = 1; why = " (Steam virtual pad: ignored)";
+        } else if (c.vid == 0x28DE && allow && c.pid != PAD_STEAM_VIRTUAL_PID &&
+                   pad_xi_steam_virtual_present()) {
+            s_xi_steam[i] = 1; why = " (raw Valve controller, Steam's virtual pad has it: ignored)";
+        }
+        printf("[cellPad] XInput %d: VID %04X PID %04X%s\n", i, c.vid, c.pid, why);
+        fflush(stdout);
+    } else if (allow) {
+        printf("[cellPad] XInput %d connected\n", i);
+        fflush(stdout);
+    }
+    return s_xi_steam[i];
+}
+
+/* ------------------------------------------------------------------ HID pads */
+
+enum { HK_DS4 = 1, HK_DS5, HK_SWITCH, HK_GENERIC };
+#define PAD_HID_MAX 8
+
+typedef struct {
+    volatile LONG live;           /* reader thread running */
+    int   kind;
+    WCHAR path[260];
+    HANDLE h;
+    USHORT in_len, out_len;
+    PHIDP_PREPARSED_DATA pp;      /* generic only */
+    CRITICAL_SECTION cs;
+    PadHostState st;              /* last parsed report */
+    u16   prev_btn;
+    u8    prev_lx, prev_ly;
+    int   sw_bt;
+    u8    sw_cnt;
+    int   xlayout;                /* generic: Xbox/Android button numbering (A1 B2 X4 Y5 ...) */
+} PadHidDev;
+
+static PadHidDev s_hid[PAD_HID_MAX];
+static CRITICAL_SECTION s_hid_list_cs;
+static int s_hid_off;
+
+static u8 pad_hat_to_dpad(int hat)
+{
+    static const u8 m[8] = { 1, 1|2, 2, 2|4, 4, 4|8, 8, 8|1 };  /* up,right,down,left bits */
+    return (hat >= 0 && hat < 8) ? m[hat] : 0;
+}
+static u16 pad_dpad_btns(u8 d)
+{
+    u16 b = 0;
+    if (d & 1) b |= CELL_PAD_CTRL_UP;
+    if (d & 2) b |= CELL_PAD_CTRL_RIGHT;
+    if (d & 4) b |= CELL_PAD_CTRL_DOWN;
+    if (d & 8) b |= CELL_PAD_CTRL_LEFT;
+    return b;
+}
+static u8 pad_dz8(u8 v)    /* small deadzone around 128 for 8-bit sticks */
+{
+    int d = (int)v - 128;
+    return (d > -10 && d < 10) ? 128 : v;
+}
+
+/* DS4-layout block: p[0..3] sticks, p[4] hat+face, p[5] shoulders/menu, p[6] PS. */
+static void pad_parse_sony(PadHostState* s, const u8* sticks, const u8* b, u8 l2, u8 r2)
+{
+    u16 x = pad_dpad_btns(pad_hat_to_dpad(b[0] & 0x0F));
+    if (b[0] & 0x10) x |= CELL_PAD_CTRL_SQUARE;
+    if (b[0] & 0x20) x |= CELL_PAD_CTRL_CROSS;
+    if (b[0] & 0x40) x |= CELL_PAD_CTRL_CIRCLE;
+    if (b[0] & 0x80) x |= CELL_PAD_CTRL_TRIANGLE;
+    if (b[1] & 0x01) x |= CELL_PAD_CTRL_L1;
+    if (b[1] & 0x02) x |= CELL_PAD_CTRL_R1;
+    if (b[1] & 0x10) x |= CELL_PAD_CTRL_SELECT;   /* Share / Create */
+    if (b[1] & 0x20) x |= CELL_PAD_CTRL_START;    /* Options */
+    if (b[1] & 0x40) x |= CELL_PAD_CTRL_L3;
+    if (b[1] & 0x80) x |= CELL_PAD_CTRL_R3;
+    if (b[2] & 0x02) x |= CELL_PAD_CTRL_SELECT;   /* touchpad click = Select */
+    if (l2 > PAD_TRIGGER_THRESHOLD) x |= CELL_PAD_CTRL_L2;
+    if (r2 > PAD_TRIGGER_THRESHOLD) x |= CELL_PAD_CTRL_R2;
+    s->buttons = x;
+    s->analog_lx = pad_dz8(sticks[0]); s->analog_ly = pad_dz8(sticks[1]);
+    s->analog_rx = pad_dz8(sticks[2]); s->analog_ry = pad_dz8(sticks[3]);
+    s->trigger_l2 = l2; s->trigger_r2 = r2;
+}
+
+static u8 pad_sw_axis(int v, int invert)   /* 12-bit, centre ~2048, reach ~1400 */
+{
+    float f = (float)(v - 2048) / 1400.0f;
+    if (invert) f = -f;
+    if (f > -0.1f && f < 0.1f) f = 0.0f;
+    int r = (int)(f * 127.0f) + 128;
+    return (u8)(r < 0 ? 0 : r > 255 ? 255 : r);
+}
+
+/* Nintendo buttons are mapped by position: B (bottom) = Cross, A = Circle,
+ * Y = Square, X = Triangle. The glyphs then show the Nintendo letters. */
+static void pad_parse_switch30(PadHostState* s, const u8* d)
+{
+    u16 x = 0;
+    if (d[3] & 0x01) x |= CELL_PAD_CTRL_SQUARE;    /* Y */
+    if (d[3] & 0x02) x |= CELL_PAD_CTRL_TRIANGLE;  /* X */
+    if (d[3] & 0x04) x |= CELL_PAD_CTRL_CROSS;     /* B */
+    if (d[3] & 0x08) x |= CELL_PAD_CTRL_CIRCLE;    /* A */
+    if (d[3] & 0x40) x |= CELL_PAD_CTRL_R1;
+    if (d[3] & 0x80) x |= CELL_PAD_CTRL_R2;
+    if (d[4] & 0x01) x |= CELL_PAD_CTRL_SELECT;
+    if (d[4] & 0x02) x |= CELL_PAD_CTRL_START;
+    if (d[4] & 0x04) x |= CELL_PAD_CTRL_R3;
+    if (d[4] & 0x08) x |= CELL_PAD_CTRL_L3;
+    if (d[5] & 0x01) x |= CELL_PAD_CTRL_DOWN;
+    if (d[5] & 0x02) x |= CELL_PAD_CTRL_UP;
+    if (d[5] & 0x04) x |= CELL_PAD_CTRL_RIGHT;
+    if (d[5] & 0x08) x |= CELL_PAD_CTRL_LEFT;
+    if (d[5] & 0x40) x |= CELL_PAD_CTRL_L1;
+    if (d[5] & 0x80) x |= CELL_PAD_CTRL_L2;
+    s->buttons = x;
+    s->analog_lx = pad_sw_axis(d[6] | ((d[7] & 0x0F) << 8), 0);
+    s->analog_ly = pad_sw_axis((d[7] >> 4) | (d[8] << 4), 1);
+    s->analog_rx = pad_sw_axis(d[9] | ((d[10] & 0x0F) << 8), 0);
+    s->analog_ry = pad_sw_axis((d[10] >> 4) | (d[11] << 4), 1);
+    s->trigger_l2 = (x & CELL_PAD_CTRL_L2) ? 255 : 0;
+    s->trigger_r2 = (x & CELL_PAD_CTRL_R2) ? 255 : 0;
+}
+
+/* Bluetooth "simple" 0x3F report, until the 0x30 mode switch takes. */
+static void pad_parse_switch3f(PadHostState* s, const u8* d)
+{
+    u16 x = pad_dpad_btns(pad_hat_to_dpad(d[3] & 0x0F));
+    if (d[1] & 0x01) x |= CELL_PAD_CTRL_CROSS;     /* B */
+    if (d[1] & 0x02) x |= CELL_PAD_CTRL_CIRCLE;    /* A */
+    if (d[1] & 0x04) x |= CELL_PAD_CTRL_SQUARE;    /* Y */
+    if (d[1] & 0x08) x |= CELL_PAD_CTRL_TRIANGLE;  /* X */
+    if (d[1] & 0x10) x |= CELL_PAD_CTRL_L1;
+    if (d[1] & 0x20) x |= CELL_PAD_CTRL_R1;
+    if (d[1] & 0x40) x |= CELL_PAD_CTRL_L2;
+    if (d[1] & 0x80) x |= CELL_PAD_CTRL_R2;
+    if (d[2] & 0x01) x |= CELL_PAD_CTRL_SELECT;
+    if (d[2] & 0x02) x |= CELL_PAD_CTRL_START;
+    if (d[2] & 0x04) x |= CELL_PAD_CTRL_L3;
+    if (d[2] & 0x08) x |= CELL_PAD_CTRL_R3;
+    s->buttons = x;
+    s->analog_lx = pad_dz8(d[5]); s->analog_ly = pad_dz8(d[7]);
+    s->analog_rx = pad_dz8(d[9]); s->analog_ry = pad_dz8(d[11]);
+    s->trigger_l2 = (x & CELL_PAD_CTRL_L2) ? 255 : 0;
+    s->trigger_r2 = (x & CELL_PAD_CTRL_R2) ? 255 : 0;
+}
+
+static u8 pad_generic_axis(PadHidDev* dv, USAGE u, char* rep, ULONG len, int* ok)
+{
+    ULONG v = 0;
+    *ok = 0;
+    if (HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, u, &v, dv->pp, rep, len)
+            != HIDP_STATUS_SUCCESS) return 128;
+    HIDP_VALUE_CAPS vc; USHORT n = 1;
+    if (HidP_GetSpecificValueCaps(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, u, &vc, &n, dv->pp)
+            != HIDP_STATUS_SUCCESS || !n) return 128;
+    LONG lo = vc.LogicalMin, hi = vc.LogicalMax;
+    if (hi <= lo) { lo = 0; hi = (LONG)((1u << vc.BitSize) - 1); }
+    *ok = 1;
+    float f = ((float)(LONG)v - (float)lo) / (float)(hi - lo);
+    int r = (int)(f * 255.0f + 0.5f);
+    return pad_dz8((u8)(r < 0 ? 0 : r > 255 ? 255 : r));
+}
+
+static void pad_parse_generic(PadHidDev* dv, char* rep, ULONG len)
+{
+    PadHostState* s = &dv->st;
+    USAGE us[64]; ULONG n = 64;
+    u16 x = 0;
+    static const u16 bmap[12] = {
+        CELL_PAD_CTRL_CROSS, CELL_PAD_CTRL_CIRCLE, CELL_PAD_CTRL_SQUARE, CELL_PAD_CTRL_TRIANGLE,
+        CELL_PAD_CTRL_L1, CELL_PAD_CTRL_R1, CELL_PAD_CTRL_L2, CELL_PAD_CTRL_R2,
+        CELL_PAD_CTRL_SELECT, CELL_PAD_CTRL_START, CELL_PAD_CTRL_L3, CELL_PAD_CTRL_R3 };
+    /* Xbox (Bluetooth), Stadia and other Android-standard pads: A1 B2 X4 Y5 LB7 RB8
+       L2 9, R2 10 (digital), Back/View 11, Start/Menu 12, Guide 13, LS 14, RS 15.
+       Placed by position, like XInput: A=Cross B=Circle X=Square Y=Triangle. */
+    static const u16 xmap[15] = {
+        CELL_PAD_CTRL_CROSS, CELL_PAD_CTRL_CIRCLE, 0, CELL_PAD_CTRL_SQUARE,
+        CELL_PAD_CTRL_TRIANGLE, 0, CELL_PAD_CTRL_L1, CELL_PAD_CTRL_R1,
+        CELL_PAD_CTRL_L2, CELL_PAD_CTRL_R2, CELL_PAD_CTRL_SELECT, CELL_PAD_CTRL_START,
+        0, CELL_PAD_CTRL_L3, CELL_PAD_CTRL_R3 };
+    if (HidP_GetUsages(HidP_Input, HID_USAGE_PAGE_BUTTON, 0, us, &n, dv->pp, rep, len)
+            == HIDP_STATUS_SUCCESS)
+        for (ULONG i = 0; i < n; i++) {
+            if (dv->xlayout) { if (us[i] >= 1 && us[i] <= 15) x |= xmap[us[i] - 1]; }
+            else if (us[i] >= 1 && us[i] <= 12) x |= bmap[us[i] - 1];
+        }
+    int ok, okz, okrz;
+    s->analog_lx = pad_generic_axis(dv, HID_USAGE_GENERIC_X, rep, len, &ok);
+    s->analog_ly = pad_generic_axis(dv, HID_USAGE_GENERIC_Y, rep, len, &ok);
+    u8 z  = pad_generic_axis(dv, HID_USAGE_GENERIC_Z,  rep, len, &okz);
+    u8 rz = pad_generic_axis(dv, HID_USAGE_GENERIC_RZ, rep, len, &okrz);
+    if (okz && okrz) { s->analog_rx = z; s->analog_ry = rz; }
+    else {
+        s->analog_rx = pad_generic_axis(dv, HID_USAGE_GENERIC_RX, rep, len, &ok);
+        s->analog_ry = pad_generic_axis(dv, HID_USAGE_GENERIC_RY, rep, len, &ok);
+    }
+    ULONG hat = 0;
+    HIDP_VALUE_CAPS vc; USHORT nv = 1;
+    if (HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH,
+                           &hat, dv->pp, rep, len) == HIDP_STATUS_SUCCESS
+        && HidP_GetSpecificValueCaps(HidP_Input, HID_USAGE_PAGE_GENERIC, 0,
+                                     HID_USAGE_GENERIC_HATSWITCH, &vc, &nv, dv->pp)
+               == HIDP_STATUS_SUCCESS && nv)
+        x |= pad_dpad_btns(pad_hat_to_dpad((int)hat - (int)vc.LogicalMin));
+    int tl = (x & CELL_PAD_CTRL_L2) ? 255 : 0, tr = (x & CELL_PAD_CTRL_R2) ? 255 : 0;
+    if (dv->xlayout) {   /* analog triggers: Simulation Brake (L2) / Accelerator (R2) */
+        ULONG v;
+        if (HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_SIMULATION, 0, 0xC5, &v, dv->pp,
+                               rep, len) == HIDP_STATUS_SUCCESS) tl = v > 255 ? 255 : (int)v;
+        if (HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_SIMULATION, 0, 0xC4, &v, dv->pp,
+                               rep, len) == HIDP_STATUS_SUCCESS) tr = v > 255 ? 255 : (int)v;
+        if (tl > PAD_TRIGGER_THRESHOLD) x |= CELL_PAD_CTRL_L2;
+        if (tr > PAD_TRIGGER_THRESHOLD) x |= CELL_PAD_CTRL_R2;
+    }
+    s->buttons = x;
+    s->trigger_l2 = (u8)tl;
+    s->trigger_r2 = (u8)tr;
+}
+
+/* Xbox/Android numbering has gaps at buttons 3 and 6 (C and Z on old Android pads). */
+static int pad_hid_xlayout(PHIDP_PREPARSED_DATA pp)
+{
+    HIDP_BUTTON_CAPS bc[32]; USHORT nb = 32;
+    if (HidP_GetButtonCaps(HidP_Input, bc, &nb, pp) != HIDP_STATUS_SUCCESS) return 0;
+    int have[32] = { 0 };
+    for (int i = 0; i < nb; i++) {
+        if (bc[i].UsagePage != HID_USAGE_PAGE_BUTTON) continue;
+        int lo = bc[i].IsRange ? bc[i].Range.UsageMin : bc[i].NotRange.Usage;
+        int hi = bc[i].IsRange ? bc[i].Range.UsageMax : bc[i].NotRange.Usage;
+        for (int u = lo; u <= hi && u < 32; u++) if (u >= 0) have[u] = 1;
+    }
+    return have[1] && have[2] && have[4] && have[5] && !have[3] && !have[6];
+}
+
+static void pad_hid_write(PadHidDev* dv, const u8* data, size_t n)
+{
+    u8 buf[128];
+    size_t len = dv->out_len ? dv->out_len : n;
+    if (len > sizeof buf) len = sizeof buf;
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, data, n < len ? n : len);
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD wr = 0;
+    if (!WriteFile(dv->h, buf, (DWORD)len, &wr, &ov) && GetLastError() == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(ov.hEvent, 200) != WAIT_OBJECT_0) CancelIo(dv->h);
+        GetOverlappedResult(dv->h, &ov, &wr, FALSE);
+    }
+    CloseHandle(ov.hEvent);
+}
+
+static void pad_switch_subcmd(PadHidDev* dv, u8 cmd, u8 arg)
+{
+    u8 r[12] = { 0x01, (u8)(dv->sw_cnt++ & 0x0F),
+                 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, cmd, arg };
+    pad_hid_write(dv, r, sizeof r);
+}
+
+static void pad_switch_init(PadHidDev* dv)
+{
+    if (!dv->sw_bt) {            /* USB: handshake, then stop the USB timeout */
+        static const u8 c1[] = { 0x80, 0x02 }, c2[] = { 0x80, 0x04 };
+        pad_hid_write(dv, c1, 2); Sleep(20);
+        pad_hid_write(dv, c2, 2); Sleep(20);
+    }
+    pad_switch_subcmd(dv, 0x03, 0x30); Sleep(20);   /* full input report mode */
+    pad_switch_subcmd(dv, 0x30, 0x01);              /* player 1 light */
+}
+
+static DWORD WINAPI pad_hid_reader(LPVOID arg)
+{
+    PadHidDev* dv = (PadHidDev*)arg;
+    u8 buf[512];
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (dv->kind == HK_SWITCH) pad_switch_init(dv);
+    unsigned long long last_report = GetTickCount64(), sw_retry = GetTickCount64();
+    int sw_got30 = 0;
+    for (;;) {
+        DWORD rd = 0;
+        ResetEvent(ov.hEvent);
+        DWORD len = dv->in_len && dv->in_len <= sizeof buf ? dv->in_len : (DWORD)sizeof buf;
+        if (!ReadFile(dv->h, buf, len, &rd, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING) break;
+            DWORD w = WaitForSingleObject(ov.hEvent, 500);
+            if (w == WAIT_TIMEOUT) {
+                CancelIo(dv->h); GetOverlappedResult(dv->h, &ov, &rd, TRUE);
+                if (GetTickCount64() - last_report > 1500) {   /* silent: show as idle */
+                    EnterCriticalSection(&dv->cs);
+                    pad_host_release(&dv->st); dv->st.connected = 1;
+                    LeaveCriticalSection(&dv->cs);
+                }
+                if (dv->kind == HK_SWITCH && !sw_got30 && GetTickCount64() - sw_retry > 1000) {
+                    sw_retry = GetTickCount64(); pad_switch_init(dv);
+                }
+                continue;
+            }
+            if (!GetOverlappedResult(dv->h, &ov, &rd, FALSE)) break;
+        }
+        if (rd < 10) continue;
+        last_report = GetTickCount64();
+        PadHostState s = dv->st;
+        int ok = 1;
+        const u8 id = buf[0];
+        switch (dv->kind) {
+        case HK_DS4:
+            if (id == 0x01)       pad_parse_sony(&s, buf + 1, buf + 5, buf[8], buf[9]);
+            else if (id == 0x11)  pad_parse_sony(&s, buf + 3, buf + 7, buf[10], buf[11]);
+            else ok = 0;
+            break;
+        case HK_DS5:
+            if (id == 0x01 && rd >= 64) pad_parse_sony(&s, buf + 1, buf + 8, buf[5], buf[6]);
+            else if (id == 0x01)        pad_parse_sony(&s, buf + 1, buf + 5, buf[8], buf[9]);
+            else if (id == 0x31)        pad_parse_sony(&s, buf + 2, buf + 9, buf[6], buf[7]);
+            else ok = 0;
+            break;
+        case HK_SWITCH:
+            if (id == 0x30 || id == 0x21) { pad_parse_switch30(&s, buf); sw_got30 = 1; }
+            else if (id == 0x3F)          pad_parse_switch3f(&s, buf);
+            else ok = 0;
+            break;
+        default:
+            EnterCriticalSection(&dv->cs);
+            pad_parse_generic(dv, (char*)buf, rd);
+            LeaveCriticalSection(&dv->cs);
+            continue;
+        }
+        if (!ok) continue;
+        s.connected = 1;
+        EnterCriticalSection(&dv->cs);
+        dv->st = s;
+        LeaveCriticalSection(&dv->cs);
+    }
+    CloseHandle(ov.hEvent);
+    CloseHandle(dv->h); dv->h = INVALID_HANDLE_VALUE;
+    if (dv->pp) { HidD_FreePreparsedData(dv->pp); dv->pp = NULL; }
+    printf("[cellPad] HID pad gone: %ls\n", dv->path); fflush(stdout);
+    InterlockedExchange(&dv->live, 0);
+    return 0;
+}
+
+static int pad_hid_classify(USHORT vid, USHORT pid, const WCHAR* path, USHORT page, USHORT usage)
+{
+    if (vid == 0x28DE) return 0;                         /* Valve / Steam virtual */
+    if (wcsstr(path, L"IG_") || wcsstr(path, L"ig_")) return 0;   /* XInput pad: read there */
+    if (vid == 0x054C) {
+        if (pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0) return HK_DS4;
+        if (pid == 0x0CE6 || pid == 0x0DF2) return HK_DS5;
+    }
+    if (vid == 0x057E && (pid == 0x2009 || pid == 0x2017 || pid == 0x2069)) return HK_SWITCH;
+    if (page == HID_USAGE_PAGE_GENERIC &&
+        (usage == HID_USAGE_GENERIC_GAMEPAD || usage == HID_USAGE_GENERIC_JOYSTICK))
+        return HK_GENERIC;
+    return 0;
+}
+
+static void pad_hid_scan(void)
+{
+    GUID g; HidD_GetHidGuid(&g);
+    HDEVINFO di = SetupDiGetClassDevsW(&g, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) return;
+    SP_DEVICE_INTERFACE_DATA ifd; ifd.cbSize = sizeof ifd;
+    for (DWORD k = 0; SetupDiEnumDeviceInterfaces(di, NULL, &g, k, &ifd); k++) {
+        union { SP_DEVICE_INTERFACE_DETAIL_DATA_W d; u8 raw[sizeof(DWORD) + 600 * sizeof(WCHAR)]; } det;
+        det.d.cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(di, &ifd, &det.d, sizeof det, NULL, NULL)) continue;
+        const WCHAR* path = det.d.DevicePath;
+        if (wcslen(path) >= 260) continue;
+        int known = 0;
+        for (int i = 0; i < PAD_HID_MAX; i++)
+            if (s_hid[i].live && !_wcsicmp(s_hid[i].path, path)) { known = 1; break; }
+        if (known) continue;
+
+        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED, NULL);
+        if (h == INVALID_HANDLE_VALUE)        /* some pads refuse write access */
+            h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HIDD_ATTRIBUTES at; at.Size = sizeof at;
+        PHIDP_PREPARSED_DATA pp = NULL; HIDP_CAPS caps; memset(&caps, 0, sizeof caps);
+        int kind = 0;
+        if (HidD_GetAttributes(h, &at) && HidD_GetPreparsedData(h, &pp)) {
+            HidP_GetCaps(pp, &caps);
+            kind = pad_hid_classify(at.VendorID, at.ProductID, path, caps.UsagePage, caps.Usage);
+        }
+        if (!kind) { if (pp) HidD_FreePreparsedData(pp); CloseHandle(h); continue; }
+        int slot = -1;
+        for (int i = 0; i < PAD_HID_MAX; i++) if (!s_hid[i].live) { slot = i; break; }
+        if (slot < 0) { HidD_FreePreparsedData(pp); CloseHandle(h); break; }
+        PadHidDev* dv = &s_hid[slot];
+        EnterCriticalSection(&dv->cs);
+        wcscpy(dv->path, path);
+        dv->kind = kind; dv->h = h;
+        dv->in_len = caps.InputReportByteLength; dv->out_len = caps.OutputReportByteLength;
+        dv->xlayout = 0;
+        if (kind == HK_GENERIC) {
+            dv->pp = pp;
+            const char* xl = getenv("PAD_HID_XLAYOUT");   /* 0 = old 1..12 map, 1 = force */
+            dv->xlayout = xl ? atoi(xl) != 0 : pad_hid_xlayout(pp);
+        } else { HidD_FreePreparsedData(pp); dv->pp = NULL; }
+        dv->sw_bt = (wcsstr(path, L"00001124") || wcsstr(path, L"{00001124")) ? 1 : 0;
+        if (kind == HK_SWITCH && caps.InputReportByteLength != 64) dv->sw_bt = 1;
+        pad_host_release(&dv->st); dv->st.connected = 1;
+        dv->prev_btn = 0; dv->prev_lx = dv->prev_ly = 128;
+        LeaveCriticalSection(&dv->cs);
+        InterlockedExchange(&dv->live, 1);
+        static const char* const kn[] = { "", "DualShock 4", "DualSense", "Switch Pro", "generic HID" };
+        printf("[cellPad] HID pad: %s%s (VID %04X PID %04X)\n", kn[kind],
+               dv->xlayout ? ", Xbox layout" : "", at.VendorID, at.ProductID);
+        fflush(stdout);
+        HANDLE th = CreateThread(NULL, 0, pad_hid_reader, dv, 0, NULL);
+        if (th) CloseHandle(th); else InterlockedExchange(&dv->live, 0);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+}
+
+static DWORD WINAPI pad_hid_manager(LPVOID arg)
+{
+    (void)arg;
+    for (;;) { pad_hid_scan(); Sleep(2000); }
+    return 0;
+}
+
+/* --------------------------------------------------------------- keyboard */
+
+static volatile u8 s_kb_down[256];
+static volatile LONG s_kb_hooked;
+
+static int pad_allow_injected(void)
+{
+    static int allow = -1;
+    if (allow < 0) allow = getenv("PAD_ALLOW_INJECTED") ? 1 : 0;
+    return allow;
+}
+
+/* True while one of our windows is the foreground window. Controller mappers
+ * (Steam Input's desktop layout, DS4Windows, ...) turn the pad into synthetic
+ * mouse/keyboard events system-wide; while the game is focused those events
+ * would drive Windows (cursor, clicks, Win/Alt keys) behind the game, so the
+ * hooks swallow them then. Real devices are never touched. */
+static int pad_game_foreground(void)
+{
+    HWND w = GetForegroundWindow();
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return pid != 0 && pid == GetCurrentProcessId();
+}
+
+static LRESULT CALLBACK pad_kb_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION) {
+        const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
+        const int allow = pad_allow_injected();
+        if (!allow && (k->flags & LLKHF_INJECTED) && pad_game_foreground())
+            return 1;
+        if (k->vkCode < 256 && (allow || !(k->flags & LLKHF_INJECTED))) {
+            const int down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+            s_kb_down[k->vkCode] = (u8)down;
+            /* Generic VK_SHIFT/CONTROL/MENU too, the key map uses them. */
+            if (k->vkCode == VK_LSHIFT || k->vkCode == VK_RSHIFT) s_kb_down[VK_SHIFT] = (u8)down;
+            if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL) s_kb_down[VK_CONTROL] = (u8)down;
+            if (k->vkCode == VK_LMENU || k->vkCode == VK_RMENU) s_kb_down[VK_MENU] = (u8)down;
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static LRESULT CALLBACK pad_mouse_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION) {
+        const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)lp;
+        if ((m->flags & LLMHF_INJECTED) && !pad_allow_injected() && pad_game_foreground())
+            return 1;
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static DWORD WINAPI pad_kb_thread(LPVOID arg)
+{
+    (void)arg;
+    HHOOK hk = SetWindowsHookExW(WH_KEYBOARD_LL, pad_kb_hook, GetModuleHandleW(NULL), 0);
+    if (!hk) { printf("[cellPad] keyboard hook failed: injected keys are not filtered\n"); return 0; }
+    HHOOK hm = SetWindowsHookExW(WH_MOUSE_LL, pad_mouse_hook, GetModuleHandleW(NULL), 0);
+    if (!hm) printf("[cellPad] mouse hook failed: injected mouse input is not filtered\n");
+    InterlockedExchange(&s_kb_hooked, 1);
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+    if (hm) UnhookWindowsHookEx(hm);
+    UnhookWindowsHookEx(hk);
+    InterlockedExchange(&s_kb_hooked, 0);
+    return 0;
+}
+
+/* Key state for the keyboard fallback: from the hook when it runs (physical
+ * keys only), else GetAsyncKeyState. */
+static int pad_key_down(int vk)
+{
+    if (s_kb_hooked) return s_kb_down[vk & 0xFF] != 0;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+/* --------------------------------------------------------------- glue */
+
+static void pad_host_ext_init(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    pad_steamfilter_load();
+    InitializeCriticalSection(&s_hid_list_cs);
+    for (int i = 0; i < PAD_HID_MAX; i++) {
+        InitializeCriticalSection(&s_hid[i].cs);
+        s_hid[i].h = INVALID_HANDLE_VALUE;
+    }
+    s_hid_off = getenv("PAD_NO_HID") ? 1 : 0;
+    if (!s_hid_off) { HANDLE t = CreateThread(NULL, 0, pad_hid_manager, NULL, 0, NULL); if (t) CloseHandle(t); }
+    if (!getenv("PAD_NO_KEYBOARD")) {
+        HANDLE t = CreateThread(NULL, 0, pad_kb_thread, NULL, 0, NULL); if (t) CloseHandle(t);
+    }
+    const char* g = getenv("PAD_GLYPHS");
+    s_glyph_forced = -1;
+    if (g) {
+        if (!_stricmp(g, "kbm")) s_glyph_forced = GK_KBM;
+        else if (!_stricmp(g, "xbox")) s_glyph_forced = GK_XBOX;
+        else if (!_stricmp(g, "ps")) s_glyph_forced = GK_PS;
+        else if (!_stricmp(g, "switch")) s_glyph_forced = GK_SWITCH;
+        else if (!_stricmp(g, "generic")) s_glyph_forced = GK_GENERIC;
+    }
+}
+
+static int pad_state_active(const PadHostState* s, u16 prev_btn)
+{
+    if ((s->buttons & ~prev_btn) != 0) return 1;     /* a new press */
+    int d = (int)s->analog_lx - 128, e = (int)s->analog_ly - 128;
+    int f = (int)s->analog_rx - 128, g = (int)s->analog_ry - 128;
+    return d * d > 60 * 60 || e * e > 60 * 60 || f * f > 60 * 60 || g * g > 60 * 60
+        || s->trigger_l2 > 100 || s->trigger_r2 > 100;
+}
+
+static int pad_hid_glyph(const PadHidDev* dv)
+{
+    int kind = dv->kind;
+    if (kind == HK_GENERIC && dv->xlayout) return GK_XBOX;
+    return kind == HK_DS4 || kind == HK_DS5 ? GK_PS : kind == HK_SWITCH ? GK_SWITCH : GK_GENERIC;
+}
+
+/* HID pads into the ports XInput left empty, in slot order. */
+static void pad_poll_hid(void)
+{
+    if (s_hid_off) return;
+    int port = 0;
+    for (int i = 0; i < PAD_HID_MAX; i++) {
+        PadHidDev* dv = &s_hid[i];
+        if (!dv->live) continue;
+        while (port < PAD_MAX_HOST_PORTS && s_host_state[port].connected) port++;
+        if (port >= PAD_MAX_HOST_PORTS) return;
+        PadHostState s;
+        EnterCriticalSection(&dv->cs);
+        s = dv->st;
+        LeaveCriticalSection(&dv->cs);
+        if (pad_state_active(&s, dv->prev_btn)) pad_glyph_touch(pad_hid_glyph(dv));
+        dv->prev_btn = s.buttons;
+        const u16 b = s.buttons;
+        s.press_up = (b & CELL_PAD_CTRL_UP) ? 255 : 0;
+        s.press_down = (b & CELL_PAD_CTRL_DOWN) ? 255 : 0;
+        s.press_left = (b & CELL_PAD_CTRL_LEFT) ? 255 : 0;
+        s.press_right = (b & CELL_PAD_CTRL_RIGHT) ? 255 : 0;
+        s.press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        s.press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
+        s.press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0;
+        s.press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
+        s.press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;
+        s.press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
+        s.connected = 1;
+        s_host_state[port] = s;
+        port++;
+    }
+}
+
+/* Keyboard state merged into port 0: a pad there keeps working, and the
+ * keyboard is usable beside it. Stick values from keys win only when a key
+ * steers; buttons are OR'd. */
+static void pad_merge_keyboard(PadHostState* pad, const PadHostState* kb)
+{
+    pad->buttons |= kb->buttons;
+    if (kb->analog_lx != 128) pad->analog_lx = kb->analog_lx;
+    if (kb->analog_ly != 128) pad->analog_ly = kb->analog_ly;
+    if (kb->trigger_l2 > pad->trigger_l2) pad->trigger_l2 = kb->trigger_l2;
+    if (kb->trigger_r2 > pad->trigger_r2) pad->trigger_r2 = kb->trigger_r2;
+    const u16 b = kb->buttons;
+    if (b & CELL_PAD_CTRL_UP) pad->press_up = 255;
+    if (b & CELL_PAD_CTRL_DOWN) pad->press_down = 255;
+    if (b & CELL_PAD_CTRL_LEFT) pad->press_left = 255;
+    if (b & CELL_PAD_CTRL_RIGHT) pad->press_right = 255;
+    if (b & CELL_PAD_CTRL_TRIANGLE) pad->press_triangle = 255;
+    if (b & CELL_PAD_CTRL_CIRCLE) pad->press_circle = 255;
+    if (b & CELL_PAD_CTRL_CROSS) pad->press_cross = 255;
+    if (b & CELL_PAD_CTRL_SQUARE) pad->press_square = 255;
+    if (b & CELL_PAD_CTRL_L1) pad->press_l1 = 255;
+    if (b & CELL_PAD_CTRL_R1) pad->press_r1 = 255;
+}
+
+int cellPad_host_glyph_kind(void)
+{
+    if (s_glyph_forced >= 0) return s_glyph_forced;
+    LONG k = s_glyph_kind;
+    if (k >= 0) return (int)k;
+    /* Nothing touched yet: the first connected pad, else the keyboard. */
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
+        if (s_host_state[i].connected && s_xi_steam[i] == 0) return GK_XBOX;
+    for (int i = 0; i < PAD_HID_MAX; i++)
+        if (s_hid[i].live) return pad_hid_glyph(&s_hid[i]);
+    return GK_KBM;
+}
