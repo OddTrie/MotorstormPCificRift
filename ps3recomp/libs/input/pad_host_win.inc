@@ -688,7 +688,7 @@ int cellPad_host_glyph_kind(void)
     if (k >= 0) return (int)k;
     /* Nothing touched yet: the first connected pad, else the keyboard. */
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
-        if (s_host_state[i].connected && s_xi_steam[i] == 0) return GK_XBOX;
+        if (s_host_state[i].connected && s_port_xi[i]) return GK_XBOX;
     for (int i = 0; i < PAD_HID_MAX; i++)
         if (s_hid[i].live) return pad_hid_glyph(&s_hid[i]);
     return GK_KBM;

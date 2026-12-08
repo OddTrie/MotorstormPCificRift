@@ -252,10 +252,11 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
     return (u8)val;
 }
 
+static int s_port_xi[PAD_MAX_HOST_PORTS];   /* port is fed by a real XInput pad (rumble) */
+static int s_port_slot[PAD_MAX_HOST_PORTS]; /* ...and from which XInput slot */
 #ifdef _WIN32
 #include "pad_host_win.inc"
 #endif
-static int s_port_xi[PAD_MAX_HOST_PORTS];   /* port is fed by a real XInput pad (rumble) */
 
 /* Keyboard fallback for port 0.
  *
@@ -545,14 +546,20 @@ static int pad_poll_keyboard(PadHostState* hs)
 #define PAD_EMPTY_RECHECK_MS 1000
 static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
 
+/* XInput slot i used to be port i, and a title that reads port 0 alone (most
+ * single-player ones) never saw a pad Windows had put in slot 1: an 8BitDo in
+ * XInput mode can land there, as can any pad next to a virtual one. The
+ * connected pads now fill the ports from 0 in slot order, as the HID pads do
+ * after them. Rumble goes back to the slot through s_port_slot. */
 static void pad_poll_xinput(void)
 {
     const unsigned long long now = pad_now_ms();
+    PadHostState got[PAD_MAX_HOST_PORTS];
+    int on[PAD_MAX_HOST_PORTS];
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
-            s_host_state[i].connected = 0;
-            continue;
-        }
+        on[i] = 0;
+        pad_host_release(&got[i]);
+        if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) continue;
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
 
@@ -560,21 +567,18 @@ static void pad_poll_xinput(void)
                                       : ERROR_DEVICE_NOT_CONNECTED;
         if (result == ERROR_SUCCESS && pad_xi_is_steam(i)) {
             /* Steam's virtual pad: the real device behind it is read directly. */
-            pad_host_release(&s_host_state[i]);
-            s_port_xi[i] = 0;
             continue;
         }
         if (result != ERROR_SUCCESS) {
-            pad_host_release(&s_host_state[i]);
             s_xi_steam[i] = -1;
-            s_port_xi[i] = 0;
             s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
                                  + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
             continue;
         }
         s_pad_empty_until[i] = 0;
 
-        s_host_state[i].connected = 1;
+        on[i] = 1;
+        got[i].connected = 1;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
 
         /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
@@ -596,36 +600,53 @@ static void pad_poll_xinput(void)
         if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
         if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
 
-        s_host_state[i].buttons = btns;
+        got[i].buttons = btns;
 
         /* Analog sticks. PS3 Y axis is inverted vs XInput (up = 0). Reflect about
          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
          * (via sagemono, PR #42) */
-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+        got[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
+        got[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+        got[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
+        got[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
 
         /* Triggers */
-        s_host_state[i].trigger_l2 = gp->bLeftTrigger;
-        s_host_state[i].trigger_r2 = gp->bRightTrigger;
+        got[i].trigger_l2 = gp->bLeftTrigger;
+        got[i].trigger_r2 = gp->bRightTrigger;
 
         /* Pressure-sensitive buttons: XInput has digital only, so 0 or 255 */
-        s_host_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
-        s_host_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
-        s_host_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
-        s_host_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
-        s_host_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
-        s_host_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
-        s_host_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
-        s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
-        s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
-        s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
-        s_port_xi[i] = 1;
+        got[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+        got[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+        got[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+        got[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+        got[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        got[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+        got[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+        got[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+        got[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+        got[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
         { static u16 prev[PAD_MAX_HOST_PORTS];
-          if (pad_state_active(&s_host_state[i], prev[i])) pad_glyph_touch(GK_XBOX);
+          if (pad_state_active(&got[i], prev[i])) pad_glyph_touch(GK_XBOX);
           prev[i] = btns; }
+    }
+    static int said[PAD_MAX_HOST_PORTS];
+    int port = 0;
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        if (!on[i]) { said[i] = 0; continue; }
+        if (!said[i] && port != i) {
+            said[i] = 1;
+            printf("[cellPad] XInput %d is port %d\n", i, port);
+            fflush(stdout);
+        }
+        s_host_state[port] = got[i];
+        s_port_xi[port] = 1;
+        s_port_slot[port] = i;
+        port++;
+    }
+    for (; port < PAD_MAX_HOST_PORTS; port++) {
+        pad_host_release(&s_host_state[port]);
+        s_port_xi[port] = 0;
     }
 }
 
@@ -1688,7 +1709,7 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
         XINPUT_VIBRATION vib;
         vib.wLeftMotorSpeed  = (WORD)lo;
         vib.wRightMotorSpeed = (WORD)hi;
-        if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
+        if (p_xi_set_state) p_xi_set_state((DWORD)s_port_slot[port_no], &vib);
     }
 #endif
 
