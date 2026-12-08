@@ -1,6 +1,28 @@
 # Launch the current 60 FPS target without unattended input or capture diagnostics.
 param([ValidateRange(0,100)][int]$Volume=100,[string]$Display='',[ValidateSet(30,60)][int]$Fps=60,[ValidateRange(1,4)][int]$ResScale=1,[ValidateSet(0,1)][int]$FxcO3=1,[ValidateSet(0,1)][int]$RecompLogo=1,[ValidateSet(0,1)][int]$Fullscreen=0)
 $ErrorActionPreference='Stop'
+# A dump made to a FAT32 drive splits each file over 4 GB into name.66600, name.66601, ...; the game
+# opens the whole file (ms2.psarc). Joins the parts back, then deletes them (as installer\windows\build_game.ps1 does).
+function Join-SplitDump([string]$Dir) {
+    foreach($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Filter '*.66600' -ErrorAction SilentlyContinue)) {
+        $base=$f.FullName.Substring(0,$f.FullName.Length-6)
+        if(Test-Path -LiteralPath $base) {continue}
+        $parts=@(); for($i=0;$i -lt 100;$i++) {$p=$base+'.666'+$i.ToString('00'); if(-not(Test-Path -LiteralPath $p)) {break}; $parts+=$p}
+        $total=($parts | ForEach-Object {(Get-Item -LiteralPath $_).Length} | Measure-Object -Sum).Sum
+        Write-Host "== Joining the $($parts.Count) parts of $base (a FAT32 dump splits files over 4 GB). This takes a minute, once."
+        $tmp="$base.joining"
+        try {
+            $out=[IO.File]::Create($tmp)
+            try {foreach($p in $parts) {$in=[IO.File]::OpenRead($p); try {$in.CopyTo($out,4MB)} finally {$in.Close()}}} finally {$out.Close()}
+            if((Get-Item -LiteralPath $tmp).Length -ne $total) {throw 'short file'}
+        } catch {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            throw "Could not join the parts of $base ($($_.Exception.Message)). It needs $([Math]::Ceiling($total/1GB)) GB free on that drive."
+        }
+        Move-Item -LiteralPath $tmp $base
+        foreach($p in $parts) {Remove-Item -LiteralPath $p -Force}
+    }
+}
 $root=Split-Path -Parent $PSScriptRoot
 $logs=Join-Path $root ('analysis\play60\'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
@@ -30,6 +52,7 @@ try {
         if(-not $letter) {throw 'Mounted disc has no drive letter'}
         $disc="$letter`:\"
     }
+    if(-not $iso) {Join-SplitDump (Join-Path $disc 'PS3_GAME')}
     Add-Type -AssemblyName System.Windows.Forms
     $screen=$null; if($Display) {$screen=[System.Windows.Forms.Screen]::AllScreens | Where-Object {$_.DeviceName -like ('*'+$Display)} | Select-Object -First 1}
     if(-not $screen) {$screen=[System.Windows.Forms.Screen]::PrimaryScreen}

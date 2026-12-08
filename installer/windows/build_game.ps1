@@ -57,6 +57,29 @@ function Remove-Tree([string]$Path, [switch]$Soft) {
         if ($Soft) { Write-Host $msg } else { throw $msg }
     }
 }
+# A dump made to a FAT32 drive (multiMAN, webMAN) splits each file over 4 GB into name.66600,
+# name.66601, ... The game opens the whole file (ms2.psarc), so join the parts back, then delete them.
+# tools\play60.ps1 has a copy of this, for installs built before it.
+function Join-SplitDump([string]$Dir) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Filter "*.66600" -ErrorAction SilentlyContinue)) {
+        $base = $f.FullName.Substring(0, $f.FullName.Length - 6)
+        if (Test-Path -LiteralPath $base) { continue }
+        $parts = @(); for ($i = 0; $i -lt 100; $i++) { $p = $base + ".666" + $i.ToString("00"); if (-not (Test-Path -LiteralPath $p)) { break }; $parts += $p }
+        $total = ($parts | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
+        Write-Host "Joining the $($parts.Count) parts of $base (a FAT32 dump splits files over 4 GB)"
+        $tmp = "$base.joining"
+        try {
+            $out = [IO.File]::Create($tmp)
+            try { foreach ($p in $parts) { $in = [IO.File]::OpenRead($p); try { $in.CopyTo($out, 4MB) } finally { $in.Close() } } } finally { $out.Close() }
+            if ((Get-Item -LiteralPath $tmp).Length -ne $total) { throw "short file" }
+        } catch {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            throw "Could not join the parts of $base ($($_.Exception.Message)). It needs $([Math]::Ceiling($total / 1GB)) GB free on that drive."
+        }
+        Move-Item -LiteralPath $tmp $base
+        foreach ($p in $parts) { Remove-Item -LiteralPath $p -Force }
+    }
+}
 $work = Join-Path $Root "installer\work"
 New-Item -ItemType Directory -Force $work, "$Root\game" | Out-Null
 if ($Background) { (Get-Process -Id $PID).PriorityClass = "BelowNormal" }
@@ -105,6 +128,12 @@ if ($Disc) {
     Set-Content (Join-Path $Root "disc.txt") $Disc -Encoding utf8
 } elseif (Test-Path (Join-Path $Root "disc.txt")) {
     $Disc = (Get-Content (Join-Path $Root "disc.txt") -TotalCount 1).Trim()
+}
+if ($Disc -and $Disc -notmatch '\.iso$') {
+    $t = $Disc
+    if (Test-Path -LiteralPath $t -PathType Leaf) { $t = Split-Path -Parent $t }
+    if ((Split-Path -Leaf $t) -eq "PS3_GAME") { $t = Split-Path -Parent $t }
+    if (Test-Path -LiteralPath (Join-Path $t "PS3_GAME")) { Join-SplitDump (Join-Path $t "PS3_GAME") }
 }
 
 # ---- Already built? RecompLauncher runs its setup step again after every release.
@@ -195,6 +224,29 @@ if ((Test-Path $elf) -and (Test-Eboot $elf)) {
         Copy-Item -LiteralPath $bin "$dec\EBOOT.BIN"
     } finally { if ($mounted) { Dismount-DiskImage -ImagePath $mounted.ImagePath | Out-Null } }
 
+    # Some dumps carry an EBOOT.BIN that is already decrypted (a plain ELF). RPCS3 skips those
+    # without a word (exit 0, no EBOOT.elf), so use it as it is.
+    $hdr = New-Object byte[] 0x100
+    $fs = [IO.File]::OpenRead("$dec\EBOOT.BIN")
+    try { $n = $fs.Read($hdr, 0, $hdr.Length) } finally { $fs.Close() }
+    $magic = [Text.Encoding]::ASCII.GetString($hdr, 0, 4)
+    if ($magic -eq "$([char]0x7F)ELF") {
+        Step "Your EBOOT.BIN is already decrypted" 3
+        if (-not (Test-Eboot "$dec\EBOOT.BIN")) { Stop-Input "This is not the European disc (BCES00129) this port is built from." }
+        Copy-Item "$dec\EBOOT.BIN" $elf -Force
+        Remove-Tree $dec -Soft
+    } elseif ($magic -ne "SCE$([char]0)") {
+        Stop-Input "$bin is not a PS3 executable (it starts with neither SCE nor ELF): the disc dump is damaged or incomplete. Dump the disc again."
+    }
+}
+if (-not ((Test-Path $elf) -and (Test-Eboot $elf))) {
+    # The SELF's app info says what kind of executable it is: type 8 is a PSN (NPDRM) one, which
+    # needs a license key RPCS3 asks for on a console nobody sees.
+    $be = { param([int]$o, [int]$len) $v = [uint64]0; for ($i = 0; $i -lt $len; $i++) { $v = ($v -shl 8) -bor $hdr[$o + $i] }; $v }
+    $ai = [long](& $be 0x28 8)
+    $selfType = if ($ai -gt 0 -and $ai + 16 -le $n) { [int](& $be ($ai + 12) 4) } else { 0 }
+    if ($selfType -eq 8) { Stop-Input "This EBOOT.BIN is from a PSN (download) copy. The port is built from the European disc, BCES00129." }
+
     Step "Downloading RPCS3 to decrypt EBOOT.BIN" 2
     $rel = Invoke-RestMethod $Rpcs3Api -UseBasicParsing -Headers @{ "User-Agent" = "recomp-installer" }
     $asset = $rel.assets | Where-Object { $_.name -like "*.7z" } | Select-Object -First 1
@@ -206,7 +258,13 @@ if ((Test-Path $elf) -and (Test-Eboot $elf)) {
     Step "Decrypting EBOOT.BIN" 3
     $p = Start-Process "$dec\rpcs3\rpcs3.exe" -ArgumentList "--decrypt", "`"$dec\EBOOT.BIN`"" -WorkingDirectory "$dec\rpcs3" -Wait -PassThru -WindowStyle Hidden
     $out = Get-ChildItem $dec -Filter "EBOOT.elf" -Recurse | Select-Object -First 1
-    if (-not $out) { throw "RPCS3 did not write EBOOT.elf (exit $($p.ExitCode))." }
+    if (-not $out) {
+        # RPCS3 refuses to run from a temporary folder (it exits at once).
+        if ($dec.StartsWith([IO.Path]::GetTempPath().TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+            throw "RPCS3 will not run from a temporary folder ($dec). Install the game somewhere else, such as C:\Games, and build again."
+        }
+        throw "RPCS3 could not decrypt EBOOT.BIN (exit $($p.ExitCode)). The disc dump may be damaged: dump the disc again, or decrypt EBOOT.BIN with RPCS3 yourself (Utilities > Decrypt PS3 Binaries) and put the EBOOT.elf in the install folder's game folder ($elf)."
+    }
     if (-not (Test-Eboot $out.FullName)) { Stop-Input "This is not the European disc (BCES00129) this port is built from." }
     Copy-Item $out.FullName $elf -Force
     Remove-Tree $dec -Soft

@@ -165,6 +165,8 @@ fi
 [ -n "$TREE" ] || die "No disc given (--disc)."
 [ "$(basename "$TREE")" = PS3_GAME ] && TREE="$(dirname "$TREE")"
 [ -d "$TREE/PS3_GAME/USRDIR" ] || die "$TREE holds no PS3_GAME/USRDIR. Pick the disc folder or a decrypted .iso."
+# A dump made to a FAT32 drive splits each file over 4 GB into name.66600, name.66601, ...
+bash "$ROOT/installer/linux/join_split.sh" "$TREE/PS3_GAME" || die "Could not join the split files of the disc dump (is the drive full?)."
 # launch.sh reads the disc tree from here.
 echo "$TREE" > "$ROOT/game/disc_tree.txt"
 
@@ -180,6 +182,7 @@ fi
 # ---- EBOOT.elf
 ELF="$ROOT/game/EBOOT.elf"
 ok_eboot() { [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$EBOOT_SHA" ]; }
+MAGIC=""
 if [ -f "$ELF" ] && ok_eboot "$ELF"; then
     step "Game executable already present" 3
 elif [ -n "$EBOOT" ]; then
@@ -190,6 +193,24 @@ else
     BIN="$TREE/PS3_GAME/USRDIR/EBOOT.BIN"
     [ -f "$BIN" ] || bad_input "$BIN not found. Pick the disc folder that holds PS3_GAME, or a decrypted .iso."
     DEC="$WORK/decrypt"; rm -rf "$DEC"; mkdir -p "$DEC/home"; cp "$BIN" "$DEC/EBOOT.BIN"
+    MAGIC=$(head -c 4 "$DEC/EBOOT.BIN" | od -An -tx1 | tr -d ' \n')
+fi
+if [ -f "$ELF" ] && ok_eboot "$ELF"; then :
+elif [ "$MAGIC" = 7f454c46 ]; then
+    # Some dumps carry an EBOOT.BIN that is already decrypted (a plain ELF). RPCS3 skips those
+    # without a word (no EBOOT.elf), so use it as it is.
+    step "Your EBOOT.BIN is already decrypted" 3
+    ok_eboot "$DEC/EBOOT.BIN" || bad_input "This is not the European disc (BCES00129) this port is built from."
+    cp "$DEC/EBOOT.BIN" "$ELF"; rm -rf "$DEC"
+elif [ "$MAGIC" != 53434500 ]; then
+    bad_input "$BIN is not a PS3 executable (it starts with neither SCE nor ELF): the disc dump is damaged or incomplete. Dump the disc again."
+else
+    # The SELF's app info says what kind of executable it is: type 8 is a PSN (NPDRM) one, which
+    # needs a license key RPCS3 asks for on a console nobody sees.
+    be_hex() { dd if="$DEC/EBOOT.BIN" bs=1 skip="$1" count="$2" 2>/dev/null | od -An -tx1 | tr -d ' \n'; }
+    AI=$((16#$(be_hex 40 8)))
+    STYPE=0; [ "$AI" -gt 0 ] && [ "$AI" -lt 4096 ] && STYPE=$((16#$(be_hex $((AI + 12)) 4)))
+    [ "$STYPE" != 8 ] || bad_input "This EBOOT.BIN is from a PSN (download) copy. The port is built from the European disc, BCES00129."
     step "Downloading RPCS3 to decrypt EBOOT.BIN" 2
     URL=$(latest "$RPCS3_API" '\.AppImage$') || URL=""
     [ -n "$URL" ] || die "No RPCS3 Linux build found."
@@ -200,7 +221,7 @@ else
     (cd "$DEC" && QT_QPA_PLATFORM=offscreen HOME="$DEC/home" XDG_CONFIG_HOME="$DEC/home/.config" \
         ./squashfs-root/AppRun --decrypt "$DEC/EBOOT.BIN" >"$WORK/decrypt.log" 2>&1) || true
     OUT=$(find "$DEC" -name EBOOT.elf -print -quit)
-    [ -n "$OUT" ] || die "RPCS3 did not write EBOOT.elf (installer/work/decrypt.log)."
+    [ -n "$OUT" ] || die "RPCS3 could not decrypt EBOOT.BIN (installer/work/decrypt.log). The disc dump may be damaged: dump the disc again, or decrypt EBOOT.BIN with RPCS3 yourself (Utilities > Decrypt PS3 Binaries) and put the EBOOT.elf at $ELF."
     ok_eboot "$OUT" || bad_input "This is not the European disc (BCES00129) this port is built from."
     cp "$OUT" "$ELF"; rm -rf "$DEC"
 fi

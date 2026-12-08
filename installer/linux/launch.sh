@@ -33,6 +33,8 @@ EXE="$ROOT/build/MotorStormPR.exe"
 TREE="$(head -n1 "$ROOT/game/disc_tree.txt")"
 # A disc folder is played from where it is: moved or deleted, say so (RecompLauncher shows exit 5's message).
 [ -f "$TREE/PS3_GAME/USRDIR/EBOOT.BIN" ] || { echo "Your disc folder is no longer at $TREE: set the game up again with it." >&2; exit 5; }
+# A dump made to a FAT32 drive splits each file over 4 GB (ms2.psarc) into name.66600, name.66601, ...
+bash "$ROOT/installer/linux/join_split.sh" "$TREE/PS3_GAME" || { echo "Could not join the split files in $TREE (is the drive full?)." >&2; exit 1; }
 
 # launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen (the Windows launcher's settings).
 ini() { sed -n "s/^$1=//p" "$ROOT/launcher.ini" 2>/dev/null | tail -n1 | tr -d '\r'; }
