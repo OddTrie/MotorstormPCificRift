@@ -10,7 +10,7 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.5](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.5)**
+**[Download v0.1.6](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.6)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -84,10 +84,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.5-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.6-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.5-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.5-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.6-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.6-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
@@ -110,6 +110,9 @@ Start the game with `MotorStormLauncher.exe`. Before you play, it lets you:
 - turn mods on or off and choose which one wins when two change the same thing
 - turn cheats on or off
 - pick which screen to play on, 30 or 60 fps, and the volume
+- pick the game's language. Automatic follows the system language, which in Steam's Game
+  Mode is English; any language on your disc can be picked instead (RecompLauncher has
+  the same setting, or set `language=fr`, `de`, `es`... in `launcher.ini`)
 - set the graphics (the **Graphics...** button): shadows, effects and detail distance
   (Low, Medium, High), and motion blur and debris (on or off). High is the game as it
   was made; Detail distance also has Ultra, which needs a fast CPU.

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MotorStormPR
-    VERSION 0.1.5
+    VERSION 0.1.6
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )
@@ -546,7 +546,7 @@ if(NOT PORT_PROFILE_MODE STREQUAL "OFF")
     set(_profile_opts "${_profile_flag}" "/clang:-funique-internal-linkage-names")
     set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_OPTIONS ${_profile_opts})
     foreach(_chunk IN LISTS PORT_PPU_FMA_CHUNKS)
-        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/recompiled/ppu_recomp_${_chunk}.cpp"
+        set_property(SOURCE "${RECOMP_DIR}/ppu_recomp_${_chunk}.cpp"
                      APPEND PROPERTY COMPILE_OPTIONS ${_profile_opts})
     endforeach()
     set(_profile_runtime
@@ -592,7 +592,7 @@ if(PORT_PPU_VMX_FMA4)
         message(FATAL_ERROR "Four-lane VMX requires the verified clang-cl PPU FMA build")
     endif()
     foreach(_chunk IN LISTS PORT_PPU_FMA_CHUNKS)
-        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/recompiled/ppu_recomp_${_chunk}.cpp"
+        set_property(SOURCE "${RECOMP_DIR}/ppu_recomp_${_chunk}.cpp"
                      APPEND PROPERTY COMPILE_OPTIONS "-msse4.1"
                      "/FI${PS3RECOMP_DIR}/runtime/ppu/ppu_vmx_fma4.h")
     endforeach()
