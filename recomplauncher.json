@@ -56,17 +56,18 @@
         "launcher/res_scale": "1",
         "launcher/fxc_o3": "1",
         "launcher/recomp_logo": "1",
-        "launcher/fullscreen": "0"
+        "launcher/fullscreen": "0",
+        "launcher/language": "auto"
       }
     }
   ],
   "settings": [
     {
       "id": "fps", "label": "Frame rate", "group": "Video",
-      "help": "30 is the original speed. 60 is optional and not steady yet.",
+      "help": "30 is the original speed and steady. 60 is experimental: the camera can stutter and the frame rate dips.",
       "choices": [
-        { "label": "30 FPS", "set": { "launcher/fps": "30" } },
-        { "label": "60 FPS", "set": { "launcher/fps": "60" } }
+        { "label": "30 FPS (stable)", "set": { "launcher/fps": "30" } },
+        { "label": "60 FPS (experimental)", "set": { "launcher/fps": "60" } }
       ],
       "defaults": { "launcher/fps": "30" }
     },
@@ -138,6 +139,28 @@
         { "label": "On", "set": { "launcher/gfx_debris": "1" } }
       ],
       "defaults": { "launcher/gfx_debris": "1" }
+    },
+    {
+      "id": "language", "label": "Language", "group": "Language",
+      "help": "Menus, subtitles and voices. Automatic uses the system language, which is English in Steam's Game Mode. Your disc has to include the language.",
+      "choices": [
+        { "label": "Automatic (system language)", "set": { "launcher/language": "auto" } },
+        { "label": "English (US)", "set": { "launcher/language": "en" } },
+        { "label": "English (UK)", "set": { "launcher/language": "en-gb" } },
+        { "label": "Français", "set": { "launcher/language": "fr" } },
+        { "label": "Deutsch", "set": { "launcher/language": "de" } },
+        { "label": "Español", "set": { "launcher/language": "es" } },
+        { "label": "Italiano", "set": { "launcher/language": "it" } },
+        { "label": "Nederlands", "set": { "launcher/language": "nl" } },
+        { "label": "Português", "set": { "launcher/language": "pt" } },
+        { "label": "Svenska", "set": { "launcher/language": "sv" } },
+        { "label": "Norsk", "set": { "launcher/language": "no" } },
+        { "label": "Dansk", "set": { "launcher/language": "da" } },
+        { "label": "Suomi", "set": { "launcher/language": "fi" } },
+        { "label": "Русский", "set": { "launcher/language": "ru" } },
+        { "label": "日本語", "set": { "launcher/language": "ja" } }
+      ],
+      "defaults": { "launcher/language": "auto" }
     },
     {
       "id": "volume", "label": "Volume", "group": "Audio",

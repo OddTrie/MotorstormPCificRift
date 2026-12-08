@@ -320,11 +320,11 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG,
     TIMER_WATCH = 1,
     WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
 };
-static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name;
+static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name, g_lang;
 static HWND g_btn[5];
 static void load_settings(); static void wheel_env();
 static bool name_ok(const wstring& s);
@@ -341,7 +341,19 @@ static std::vector<std::pair<int, int>> g_cheat_rows;    /* list row -> (mod, ch
 
 static int S(int v) { return (int)(v * g_scale + 0.5); }
 static const int BAN = 104;
-static const int H = 712;                 /* client height below the banner (unscaled px) */               /* banner strip above the controls (unscaled px) */
+static const int H = 746;                 /* client height below the banner (unscaled px) */               /* banner strip above the controls (unscaled px) */
+
+/* launcher.ini language: tools/play60.ps1 and installer/linux/launch.sh pass it
+   to the game as PS3_LANG. Automatic is the system language, which under
+   Proton in Steam's Game Mode is English whatever the Deck is set to. */
+struct LangRow { const wchar_t* code; const wchar_t* label; };
+static const LangRow kLang[] = {
+    { L"auto", L"Automatic (system language)" }, { L"en", L"English (US)" }, { L"en-gb", L"English (UK)" },
+    { L"fr", L"Français" }, { L"de", L"Deutsch" }, { L"es", L"Español" }, { L"it", L"Italiano" },
+    { L"nl", L"Nederlands" }, { L"pt", L"Português" }, { L"sv", L"Svenska" }, { L"no", L"Norsk" },
+    { L"da", L"Dansk" }, { L"fi", L"Suomi" }, { L"ru", L"Русский" },
+    { L"ja", L"日本語" },
+};
 static int g_top = 0;                     /* y offset ctl() adds while laying out */
 static HBITMAP g_banner;
 static const wchar_t* DISCORD_URL = L"https://discord.com/invite/YwAx7DrrFY";
@@ -356,6 +368,9 @@ static void log_text(const wstring& s)
 }
 static void post_log(const wstring& s) { if (g_wnd) PostMessageW(g_wnd, WM_APP_LOG, 0, (LPARAM)new wstring(s)); }
 static void set_status(const wstring& s) { SetWindowTextW(g_status, s.c_str()); }
+/* 60 fps is not steady yet (README): people report the camera stutter as a bug. */
+static const wchar_t FPS60_WARN[] =
+    L"60 FPS is experimental: the camera can stutter and the frame rate dips. Pick 30 for a steady game.";
 
 static int selected(HWND lv) { return (int)SendMessageW(lv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED); }
 
@@ -666,6 +681,8 @@ static void play()
     int fs = SendMessageW(g_fullscreen, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
     ini_set(L"fullscreen", std::to_wstring(fs));
     ini_set(L"display", display); ini_set(L"fps", std::to_wstring(fps)); ini_set(L"volume", std::to_wstring(vol));
+    { const int li = (int)SendMessageW(g_lang, CB_GETCURSEL, 0, 0);
+      ini_set(L"language", li > 0 && li < (int)(sizeof kLang / sizeof kLang[0]) ? kLang[li].code : L"auto"); }
     wheel_env();
     wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) +
@@ -673,6 +690,7 @@ static void play()
     if (!display.empty()) cmd += L" -Display " + display;
     post_log(L"\r\n== Starting the game on " + display + L", " + std::to_wstring(fps) + L" FPS, volume " + std::to_wstring(vol) + L"%, resolution " +
              std::to_wstring(res) + L"x" + (o3 ? L", faster shaders" : L"") + (fs ? L", fullscreen" : L"") + L"\r\n");
+    if (fps == 60) post_log(wstring(L"   ") + FPS60_WARN + L"\r\n");
     g_launching = true; update_buttons();
     set_status(L"Starting the game...");
     CloseHandle(CreateThread(nullptr, 0, launch_thread, new wstring(cmd), 0, nullptr));
@@ -749,37 +767,41 @@ static void create_controls()
     column(g_cheats_lv, 0, L"Cheat", 300); column(g_cheats_lv, 1, L"From mod", 400);
     g_cheat_desc = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 484, 738, 20, ID_CHEAT_DESC);
 
-    g = ctl(L"BUTTON", L"Screen and sound", BS_GROUPBOX, 10, 518, 760, 64, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    g = ctl(L"BUTTON", L"Screen and sound", BS_GROUPBOX, 10, 518, 760, 98, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
     ctl(L"STATIC", L"Screen", SS_LEFT, 22, 545, 44, 20, 0);
     g_monitor = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 68, 541, 250, 200, ID_MONITOR);
     ctl(L"STATIC", L"Frame rate", SS_LEFT, 334, 545, 64, 20, 0);
     g_fps = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 400, 541, 130, 100, ID_FPS);
-    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"60 FPS (smooth)");
-    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"30 FPS (original)");
+    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"60 (experimental)");
+    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"30 (stable)");
     g_volume_txt = ctl(L"STATIC", L"", SS_LEFT, 546, 545, 84, 20, ID_VOLUME_TXT);
     g_volume = ctl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 630, 540, 134, 28, ID_VOLUME);
     SendMessageW(g_volume, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
     SendMessageW(g_volume, TBM_SETPAGESIZE, 0, 10);
+    ctl(L"STATIC", L"Language", SS_LEFT, 22, 579, 60, 20, 0);
+    g_lang = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 88, 575, 230, 300, ID_LANG);
+    for (const LangRow& l : kLang) SendMessageW(g_lang, CB_ADDSTRING, 0, (LPARAM)l.label);
+    ctl(L"STATIC", L"Menus, subtitles and voices. Your disc has to include the language.", SS_LEFT | SS_NOPREFIX, 334, 579, 426, 20, 0);
 
-    g = ctl(L"BUTTON", L"Graphics and build", BS_GROUPBOX, 10, 588, 760, 64, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
-    ctl(L"STATIC", L"Resolution", SS_LEFT, 22, 615, 64, 20, 0);
-    g_res = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 88, 611, 200, 120, ID_RES);
+    g = ctl(L"BUTTON", L"Graphics and build", BS_GROUPBOX, 10, 622, 760, 64, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    ctl(L"STATIC", L"Resolution", SS_LEFT, 22, 649, 64, 20, 0);
+    g_res = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 88, 645, 200, 120, ID_RES);
     for (const wchar_t* t : {L"1x  1280 x 720 (native 720p)", L"2x  2560 x 1440 (1440p)", L"3x  3840 x 2160 (4K)", L"4x  5120 x 2880 (5K)"})
         SendMessageW(g_res, CB_ADDSTRING, 0, (LPARAM)t);
-    g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 296, 612, 104, 22, ID_FXC);
-    g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 402, 612, 84, 22, ID_LOGO);
-    g_fullscreen = ctl(L"BUTTON", L"Fullscreen", BS_AUTOCHECKBOX | WS_TABSTOP, 488, 612, 80, 22, ID_FULLSCREEN);
-    g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 572, 609, 82, 28, ID_BUILD_GAME);
-    g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 660, 609, 100, 28, ID_LAST_LOG);
+    g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 296, 646, 104, 22, ID_FXC);
+    g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 402, 646, 84, 22, ID_LOGO);
+    g_fullscreen = ctl(L"BUTTON", L"Fullscreen", BS_AUTOCHECKBOX | WS_TABSTOP, 488, 646, 80, 22, ID_FULLSCREEN);
+    g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 572, 643, 82, 28, ID_BUILD_GAME);
+    g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 660, 643, 100, 28, ID_LAST_LOG);
 
-    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 672, 200, 22, ID_STATUS);
-    ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 218, 667, 80, 28, ID_GFX);
-    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 304, 667, 80, 28, ID_WHEEL);
-    ctl(L"STATIC", L"Online name", SS_LEFT, 392, 673, 76, 20, 0);
-    g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 470, 669, 160, 26, ID_NAME);
+    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 706, 200, 22, ID_STATUS);
+    ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 218, 701, 80, 28, ID_GFX);
+    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 304, 701, 80, 28, ID_WHEEL);
+    ctl(L"STATIC", L"Online name", SS_LEFT, 392, 707, 76, 20, 0);
+    g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 470, 703, 160, 26, ID_NAME);
     SendMessageW(g_name, EM_SETLIMITTEXT, 16, 0);
     SendMessageW(g_name, EM_SETCUEBANNER, TRUE, (LPARAM)L"your user name");
-    g_play = ctl(L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, 640, 664, 130, 38, ID_PLAY);
+    g_play = ctl(L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, 640, 698, 130, 38, ID_PLAY);
     SendMessageW(g_play, WM_SETFONT, (WPARAM)g_big, TRUE);
     for (HWND lv : {g_mods_lv, g_cheats_lv}) {
         ListView_SetBkColor(lv, C_FIELD); ListView_SetTextBkColor(lv, C_FIELD); ListView_SetTextColor(lv, C_TEXT);
@@ -793,6 +815,10 @@ static void create_controls()
 static void load_settings()
 {
     SendMessageW(g_fps, CB_SETCURSEL, ini_get(L"fps", L"60") == L"30" ? 1 : 0, 0);
+    { const wstring lc = ini_get(L"language", L"auto"); int li = 0;
+      for (int i = 0; i < (int)(sizeof kLang / sizeof kLang[0]); i++) if (!_wcsicmp(lc.c_str(), kLang[i].code)) li = i;
+      SendMessageW(g_lang, CB_SETCURSEL, li, 0); }
+    if (ini_get(L"fps", L"60") != L"30") post_log(wstring(FPS60_WARN) + L"\r\n");
     int vol = _wtoi(ini_get(L"volume", L"100").c_str());
     SendMessageW(g_volume, TBM_SETPOS, TRUE, std::clamp(vol, 0, 100));
     SendMessageW(g_res, CB_SETCURSEL, std::clamp(_wtoi(ini_get(L"res_scale", L"1").c_str()), 1, 4) - 1, 0);
@@ -1147,6 +1173,14 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case ID_FOLDER: ShellExecuteW(h, L"open", g_mods_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case ID_FPS:
+            if (HIWORD(wp) == CBN_SELCHANGE)
+            {
+                const bool f60 = SendMessageW(g_fps, CB_GETCURSEL, 0, 0) != 1;
+                set_status(f60 ? L"60 FPS is experimental." : L"30 FPS: steady.");
+                if (f60) post_log(wstring(L"\r\n") + FPS60_WARN + L"\r\n");
+            }
+            break;
         case ID_PLAY: play(); break;
         case ID_BUILD_GAME: build_game(); break;
         case ID_WHEEL: wheel_settings(); break;

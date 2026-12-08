@@ -36,7 +36,7 @@ TREE="$(head -n1 "$ROOT/game/disc_tree.txt")"
 # A dump made to a FAT32 drive splits each file over 4 GB (ms2.psarc) into name.66600, name.66601, ...
 bash "$ROOT/installer/linux/join_split.sh" "$TREE/PS3_GAME" || { echo "Could not join the split files in $TREE (is the drive full?)." >&2; exit 1; }
 
-# launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen (the Windows launcher's settings).
+# launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen, language (the Windows launcher's settings).
 ini() { sed -n "s/^$1=//p" "$ROOT/launcher.ini" 2>/dev/null | tail -n1 | tr -d '\r'; }
 FPS=$(ini fps); VOL=$(ini volume); RES=$(ini res_scale); O3=$(ini fxc_o3); LOGO=$(ini recomp_logo); FS=$(ini fullscreen)
 LOGS="$ROOT/analysis/play60/$(date +%Y%m%d_%H%M%S)"; mkdir -p "$LOGS" "$ROOT/hdd0" "$ROOT/hdd1"
@@ -46,6 +46,9 @@ w() { echo "Z:${1//\//\\}"; }
 export PS3_VFS_ROOT="$(w "$TREE")" PS3_HDD0_ROOT="$(w "$ROOT/hdd0")" PS3_HDD1_ROOT="$(w "$ROOT/hdd1")"
 export PS3_TITLE=MotorStormPR PS3_VOLUME="${VOL:-100}" PS3_VERBOSE=0 PS3_WINDOW_NOACTIVATE=0
 export MOTORSTORM_FPS="${FPS:-30}" SPU_FLOAT_RZ=1 D3D12_VSYNC=1
+# Language (launcher.ini language, RecompLauncher's Language setting). Automatic is the
+# system language, which in Steam's Game Mode reaches Proton as English.
+LANGSEL=$(ini language); [ -n "$LANGSEL" ] && [ "$LANGSEL" != auto ] && export PS3_LANG="$LANGSEL"
 # Lean SPU indirect-branch dispatch: Steam Deck driven races ~4% faster (HANDOFF 2026-12-03).
 export SPU_IB_FAST="${SPU_IB_FAST:-1}"
 export VTX_DECODE_SIMD=1 VTX_DECODE_WHOLE=1 VTX_PAGE_CACHE=1

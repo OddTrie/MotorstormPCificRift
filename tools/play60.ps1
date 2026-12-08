@@ -79,6 +79,10 @@ try {
     $env:SPU_INTERP_UNLIFTED='1'; $env:MS_MP3_HLE='decode'
     $env:PS3_DEV_FLASH=Join-Path $root 'fw_hle\dev_flash'
     $env:MOTORSTORM_FPS="$Fps"; $env:SPU_FLOAT_RZ='1'
+    # launcher.ini language (the launcher's Language list): auto = the system language.
+    $lang=''; $lini=Join-Path $root 'launcher.ini'
+    if(Test-Path -LiteralPath $lini) {foreach($l in Get-Content -LiteralPath $lini) {if($l -match '^\s*language\s*=\s*([A-Za-z-]+)\s*$') {$lang=$Matches[1]}}}
+    if($lang -and $lang -ne 'auto') {$env:PS3_LANG=$lang}
     $env:D3D12_VSYNC='1'
     $env:VTX_DECODE_SIMD='1'; $env:VTX_DECODE_WHOLE='1'
     $env:VTX_PAGE_CACHE='1'
