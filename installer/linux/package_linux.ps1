@@ -4,8 +4,8 @@
 # data or keys). Running it unpacks to a temp folder and runs installer/linux/install.sh.
 # Scripts are started with bash explicitly, since Windows tar keeps no executable bits.
 #
-#   powershell -ExecutionPolicy Bypass -File package_linux.ps1 [-Version 0.1.4]
-param([string]$Version = "0.1.4")
+#   powershell -ExecutionPolicy Bypass -File package_linux.ps1 [-Version 0.1.5]
+param([string]$Version = "0.1.5")
 $ErrorActionPreference = "Stop"
 
 $installer = Resolve-Path "$PSScriptRoot\.."
@@ -17,7 +17,7 @@ Invoke-Stage -Stage $stage -Version $Version
 # Windows-only pieces stay out; the Windows build script stays too (harmless, small).
 Remove-Item -Force "$stage\MotorStormLauncher.exe", "$stage\play.bat" -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$stage\installer\linux" | Out-Null
-foreach ($f in "build_game.sh", "install.sh", "launch.sh", "uninstall.sh", "xwin-toolchain.cmake", "setup.py", "pytools.py", "MotorStormPR.sh") {
+foreach ($f in "build_game.sh", "install.sh", "launch.sh", "join_split.sh", "uninstall.sh", "xwin-toolchain.cmake", "setup.py", "pytools.py", "MotorStormPR.sh") {
     # LF line endings: bash rejects CRLF.
     $t = [IO.File]::ReadAllText("$PSScriptRoot\$f") -replace "`r`n", "`n"
     [IO.File]::WriteAllText("$stage\installer\linux\$f", $t, (New-Object Text.UTF8Encoding $false))
