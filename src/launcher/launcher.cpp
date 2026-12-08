@@ -579,7 +579,19 @@ static wstring file_text(const wstring& path)
 static DWORD WINAPI game_build_thread(LPVOID)
 {
     DWORD code;
-    if (!is_file(g_root + L"\\build\\build.ninja")) {
+    /* build\build-version.txt is written by build_game.ps1 after a finished build. When it is
+       missing or names another version (an update copied over an older install), the quick
+       build.cmd path is not enough: the lifted code and the build folder need the full script,
+       which also re-dates files a zip left in the future (ninja: "still dirty after 100 tries"). */
+    auto first_line = [](const wstring& p) { auto l = read_lines(p); return l.empty() ? std::string() : trim(l[0]); };
+    const std::string built = first_line(g_root + L"\\build\\build-version.txt");
+    const std::string want = first_line(g_root + L"\\version.txt");
+    if (!want.empty() && is_file(g_root + L"\\build\\build.ninja") && built != want) {
+        post_log(L"\r\n== This build folder is from another version: running the full build (installer\\windows\\build_game.ps1).\r\n"
+                 L"   It needs your disc, which Setup asked for, and takes 30 to 90 minutes.\r\n");
+        code = run_logged(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
+        if (code != 0) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
+    } else if (!is_file(g_root + L"\\build\\build.ninja")) {
         /* Never configured (Setup's build was skipped or failed): build.cmd only updates an existing
            build, so run the full first build, the same script as Rebuild game in the Start menu. */
         post_log(L"\r\n== The game was never built here: running the full first build (installer\\windows\\build_game.ps1).\r\n"

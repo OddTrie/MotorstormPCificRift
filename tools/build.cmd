@@ -21,6 +21,9 @@ if exist "%~dp0..\build\CMakeCache.txt" for /f "tokens=2 delims==" %%c in ('find
 if exist "%PROFTXT%" if not exist "%PROFDAT%" if defined CC for %%c in ("%CC%") do (
   "%%~dpcllvm-profdata.exe" merge "%PROFTXT%" -o "%PROFDAT%" || echo build.cmd: could not convert the speed profile
 )
+rem Files dated in the future (a zip unpacked west of where it was made, or copied from a PC whose
+rem clock is ahead) make ninja regenerate build.ninja forever: "still dirty after 100 tries".
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$n=Get-Date; Get-ChildItem -LiteralPath '%~dp0..' -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $n } | ForEach-Object { try { $_.LastWriteTime = $n } catch {} }"
 rem Optional 2nd arg: one target, e.g. "build.cmd 4 MotorStormPR" (the launcher uses this).
 set "TGT="
 if not "%~2"=="" set "TGT=--target %~2"
