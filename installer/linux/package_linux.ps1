@@ -4,8 +4,8 @@
 # data or keys). Running it unpacks to a temp folder and runs installer/linux/install.sh.
 # Scripts are started with bash explicitly, since Windows tar keeps no executable bits.
 #
-#   powershell -ExecutionPolicy Bypass -File package_linux.ps1 [-Version 0.1.6]
-param([string]$Version = "0.1.6")
+#   powershell -ExecutionPolicy Bypass -File package_linux.ps1 [-Version 0.1.7]
+param([string]$Version = "0.1.7")
 $ErrorActionPreference = "Stop"
 
 $installer = Resolve-Path "$PSScriptRoot\.."
