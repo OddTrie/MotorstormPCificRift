@@ -191,6 +191,9 @@ typedef struct {
      * 3 get (query_ea = guest report address). */
     int   query_op;
     u32   query_a, query_ea;
+    /* DR_MEMO: dr_shadow / dr_cube_mask results, valid while mz_*_ep == s_fpm_epoch (render thread only). */
+    u32 mz_shd_ep, mz_shk, mz_cube_ep, mz_cube;
+    u8 mz_shd[64];
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -2709,19 +2712,31 @@ static struct { ID3D12Resource* res; u32 w, h, dxgi; D3D12_RESOURCE_STATES st; }
 /* Which texture units each fragment program actually samples, filled at
  * compile time. Hundreds of draws bind their target to a unit they never read;
  * copying for those would cost a full-screen copy each. */
-static struct { u32 fp, mask; } s_fpuse[1024];
-static void fpuse_set(u32 fp, u32 mask)
+/* Keyed by address, so the entry also carries the code hash: a race reload puts
+ * other programs at old addresses. Merging masks across them (and, once 1024
+ * addresses had been seen, "unknown = every unit" for each new one) made the
+ * second race convert depth / copy its target before most draws: GPU time per
+ * frame 5 -> 12+ ms, 60 -> 43 fps (the player's "2nd race 100%" report). A
+ * different program at an address replaces the mask; a full table overwrites
+ * the home slot (8 probes) instead of forgetting the program. */
+#define FPUSE_N 8192u
+#define FPUSE_PROBE 8u
+static struct { u32 fp, uhash, mask; } s_fpuse[FPUSE_N];
+static void fpuse_set(u32 fp, u32 uhash, u32 mask)
 {
-    u32 i = (fp >> 4) & 1023u;
-    for (u32 k = 0; k < 1024u; k++, i = (i + 1) & 1023u)
+    const u32 h = (fp >> 4) & (FPUSE_N - 1u);
+    u32 i = h;
+    for (u32 k = 0; k < FPUSE_PROBE; k++, i = (i + 1) & (FPUSE_N - 1u))
         if (!s_fpuse[i].fp || s_fpuse[i].fp == fp) {
-            s_fpuse[i].mask = (s_fpuse[i].fp == fp ? s_fpuse[i].mask : 0) | mask;
-            s_fpuse[i].fp = fp; return; }
+            const int same = s_fpuse[i].fp == fp && s_fpuse[i].uhash == uhash;
+            s_fpuse[i].mask = (same ? s_fpuse[i].mask : 0) | mask;
+            s_fpuse[i].fp = fp; s_fpuse[i].uhash = uhash; return; }
+    s_fpuse[h].fp = fp; s_fpuse[h].uhash = uhash; s_fpuse[h].mask = mask;
 }
 static u32 fpuse_get(u32 fp)   /* unknown program: assume every unit */
 {
-    u32 i = (fp >> 4) & 1023u;
-    for (u32 k = 0; k < 1024u; k++, i = (i + 1) & 1023u) {
+    u32 i = (fp >> 4) & (FPUSE_N - 1u);
+    for (u32 k = 0; k < FPUSE_PROBE; k++, i = (i + 1) & (FPUSE_N - 1u)) {
         if (s_fpuse[i].fp == fp) return s_fpuse[i].mask;
         if (!s_fpuse[i].fp) break;
     }
@@ -2731,11 +2746,11 @@ static u32 fpuse_get(u32 fp)   /* unknown program: assume every unit */
  * hit at a new address must inherit the compiled program's mask; otherwise
  * it stays "unknown" and forces depth conversions for every bound unit.
  * FP_USE_ALIAS=0 restores the old cache-hit behaviour for A/B profiling. */
-static void fpuse_alias(u32 fp, u32 mask)
+static void fpuse_alias(u32 fp, u32 uhash, u32 mask)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("FP_USE_ALIAS"); on = !(e && e[0] == '0'); }
-    if (on) fpuse_set(fp, mask);
+    if (on) fpuse_set(fp, uhash, mask);
 }
 static int snap_op_get(void)
 {
@@ -3706,7 +3721,18 @@ static int hlsl_apply_texscale(char* buf, size_t cap, u32 cube_mask)
 
 static u32 s_fpm_epoch;   /* defined with the PSO memo below */
 /* Which of a draw's texture units are cube textures, as a 4-bit mask. */
+/* DR_MEMO (off by default, =1 on; measured 12-09: no gain): the per-draw texture-unit scans below are pure functions of the
+ * draw record and the FP bytes within one render_frame, and ran several times per draw. */
+static int dr_memo_on(void) { static int m = -1; if (m < 0) { const char* e = getenv("DR_MEMO"); m = (e && e[0] == '1'); } return m; }
+static u32 dr_cube_mask_calc(const D3D12DrawRecord* dr);
 static u32 dr_cube_mask(const D3D12DrawRecord* dr)
+{
+    if (!dr_memo_on()) return dr_cube_mask_calc(dr);
+    D3D12DrawRecord* const mz = (D3D12DrawRecord*)dr;
+    if (mz->mz_cube_ep != s_fpm_epoch) { mz->mz_cube = dr_cube_mask_calc(dr); mz->mz_cube_ep = s_fpm_epoch; }
+    return mz->mz_cube;
+}
+static u32 dr_cube_mask_calc(const D3D12DrawRecord* dr)
 {
     /* ON by default (RSX_CUBE_TEX=0 to disable). This was off while the cube path
      * cost 2262 PSO misses per 20 frames and 0.38 fps -- both caused by inline
@@ -3818,7 +3844,18 @@ static u32 dr_vol_mask(const D3D12DrawRecord* dr)
  * MotorStorm's shadow-lit menu scene black. Fills sd[16] (unsupported units
  * zeroed) and returns a key over the enabled units, 0 = none.
  * RSX_SHADOW_CMP=0 disables. */
+static u32 dr_shadow_calc(const D3D12DrawRecord* dr, rsx_fp_shadow_desc sd[16]);
 static u32 dr_shadow(const D3D12DrawRecord* dr, rsx_fp_shadow_desc sd[16])
+{
+    _Static_assert(16 * sizeof(rsx_fp_shadow_desc) == sizeof(((D3D12DrawRecord*)0)->mz_shd), "mz_shd size");
+    if (!dr_memo_on()) return dr_shadow_calc(dr, sd);
+    D3D12DrawRecord* const mz = (D3D12DrawRecord*)dr;
+    if (mz->mz_shd_ep != s_fpm_epoch) {
+        mz->mz_shk = dr_shadow_calc(dr, (rsx_fp_shadow_desc*)mz->mz_shd); mz->mz_shd_ep = s_fpm_epoch; }
+    memcpy(sd, mz->mz_shd, sizeof mz->mz_shd);
+    return mz->mz_shk;
+}
+static u32 dr_shadow_calc(const D3D12DrawRecord* dr, rsx_fp_shadow_desc sd[16])
 {
     static int en = -1;
     if (en < 0) { const char* e = getenv("RSX_SHADOW_CMP"); en = e ? atoi(e) : 1; }
@@ -4459,6 +4496,12 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     extern u32 cellGcmResolveOffset(u32);
     if (!fp_addr || !vm_base) return NULL;
     { static int _off=-1; if(_off<0)_off=getenv("FP_OFF")?1:0; if(_off) return NULL; }
+    /* FP_SKIP=<hex,...>: skip the draws of these programs (GPU cost A/B, debug only). */
+    { static int ns = -1; static u32 sk[16];
+      if (ns < 0) { ns = 0; const char* e = getenv("FP_SKIP");
+          while (e && *e && ns < 16) { char* q; u32 v = (u32)strtoul(e, &q, 16); if (q == e) break;
+              sk[ns++] = v; e = (*q == ',') ? q + 1 : q; } }
+      for (int i = 0; i < ns; i++) if (sk[i] == fp_addr) return NULL; }
     /* Resolve the VS: the draw's cached per-VP blob, else the primary. */
     ID3DBlob* vsb = NULL; u32 vs_hash = 0;
     if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
@@ -4575,7 +4618,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             VPFPEntry t = s_d3d.vp_fp[i];
             if (!fpdbg_key) t.fp_addr = 0;
             if (fpx_same(&t, &fkey)) {
-                fpuse_alias(fp_addr, s_d3d.vp_fp[i].sample_units);
+                fpuse_alias(fp_addr, uhash, s_d3d.vp_fp[i].sample_units);
                 s_fp_pending = s_fpx_pend[i];
                 return s_d3d.vp_fp[i].pso;
             }
@@ -4594,7 +4637,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].shadow_key == shadow_key &&
             s_d3d.vp_fp[i].gamma_key == gamma_key && s_d3d.vp_fp[i].srgb_out == srgbk)
         {
-            fpuse_alias(fp_addr, s_d3d.vp_fp[i].sample_units);
+            fpuse_alias(fp_addr, uhash, s_d3d.vp_fp[i].sample_units);
             return s_d3d.vp_fp[i].pso;
         }
     const uint64_t pso_miss_start = RFT_T0();
@@ -5150,7 +5193,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
           snprintf(tk, sizeof tk, "rsx_tex[%u]", _u);
           if (strstr(hlsl, tk)) sample_units |= 1u << _u;
       }
-      fpuse_set(fp_addr, sample_units); }
+      fpuse_set(fp_addr, uhash, sample_units); }
     /* GPU_BURN adds a never-taken discard, which turns off early depth and
      * stencil tests, so hidden pixels still pay the burn. When that discard
      * is the only one and the program writes no depth, force early tests
@@ -13184,6 +13227,12 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
 /* Stamp and slot interleaved so each lookup touches one cache line. */
 typedef struct { u32 stamp; u32 slot; } IxEnt;   /* generation that converted it, vertex within the run */
 static IxEnt* s_ix_ent;
+/* IX_CACHE: cross-frame results of fresh-run strip/fan assembly (see upload_strip_vp_ix).
+ * blob = guest index bytes (padded to 4) + slots[m] + new-vertex list[nnew]. Drain thread only. */
+#define IXC_N 8192u
+typedef struct { u8* blob; u32 cap, ioff, dma, first, count, rv, m, nnew, minix, maxix, seg_out; u8 fan, restart; } IxcEnt;
+static IxcEnt s_ixc_tab[IXC_N];
+static unsigned long long s_ixc_hit, s_ixc_miss;
 static u32  s_ix_gen, s_ix_vbyte, s_ix_vstride, s_ix_nverts;
 static int  s_ix_gpu;   /* the open run's vertices are GPU-fetched (gf_vb) */
 
@@ -14124,6 +14173,41 @@ static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int 
 #define FS_RES(V, S) do { if ((S) == ~0u) { const u32 _v = (V);                 if (_v >= (1u << 20)) { ixg_abort(3); return 0; }                 IxEnt* const _e = &ent[_v];                 if (_e->stamp != gen) { _e->stamp = gen; _e->slot = (S) = n++;                     if (_v < minix) minix = _v; if (_v > maxix) maxix = _v; gi[nnew++] = _v; }                 else (S) = _e->slot; } } while (0)
 #define FS_STRIP(LD, RST, FAN) do {             u32 pm2 = (first >= seg + 2) ? LD(gip, first - 2) : 0;             u32 pm1 = (first >= seg + 1) ? LD(gip, first - 1) : 0;             u32 fa  = (first > seg) ? LD(gip, seg) : 0;             u32 s2 = ~0u, s1 = ~0u, sf = ~0u;             for (u32 k = first; k < gend; k++) {                 const u32 cur = LD(gip, k); u32 sc = ~0u;                 if (RST && cur == rv) { seg = k + 1; continue; }                 if (FAN && k == seg) { fa = cur; sf = ~0u; }                 if (k >= seg + 2) {                     if (FAN) {                         if (fa != pm1 && pm1 != cur && fa != cur) {                             FS_RES(fa, sf); FS_RES(pm1, s1); FS_RES(cur, sc);                             gib[m] = sf; gib[m + 1] = s1; gib[m + 2] = sc; m += 3; }                     } else if (pm2 != pm1 && pm1 != cur && pm2 != cur) {                         if ((k - seg) & 1) { FS_RES(pm2, s2); FS_RES(cur, sc); FS_RES(pm1, s1);                             gib[m] = s2; gib[m + 1] = sc; gib[m + 2] = s1; }                         else { FS_RES(pm2, s2); FS_RES(pm1, s1); FS_RES(cur, sc);                             gib[m] = s2; gib[m + 1] = s1; gib[m + 2] = sc; }                         m += 3;                     }                 }                 pm2 = pm1; pm1 = cur; s2 = s1; s1 = sc;             } } while (0)
 #define FS_STRIP_W(LD) do {             if (restart) { if (fan) FS_STRIP(LD, 1, 1); else FS_STRIP(LD, 1, 0); }             else         { if (fan) FS_STRIP(LD, 0, 1); else FS_STRIP(LD, 0, 0); } } while (0)
+        /* IX_CACHE (off by default, =1 on; measured 12-09: 97% hits, no fps gain): a strip/fan draw that starts a fresh run
+         * (no continuation, no carried strip state) assembles to a result that
+         * depends only on its own index bytes. Keep that result across frames
+         * and reuse it when the bytes compare equal: slots (run-relative), the
+         * new-vertex list and its index range, and restore the stamp table so a
+         * following continuation draw still finds these vertices. */
+        static int s_ixc = -1;
+        if (s_ixc < 0) { const char* e = getenv("IX_CACHE"); s_ixc = (e && e[0] == '1'); }
+        IxcEnt* ixc = NULL;
+        const u32 ibytes = count * (g16 ? 2u : 4u);
+        if (s_ixc && !cont && seg == first && n == 0 && ibytes <= (1u << 20)) {
+            const u32 key_h = (state->index_array_offset * 2654435761u) ^ (first * 40503u) ^ (count * 2246822519u) ^
+                              ((u32)fan << 1) ^ (u32)g16 ^ ((u32)restart << 2) ^ (restart ? rv * 3266489917u : 0);
+            ixc = &s_ixc_tab[(key_h >> 16) & (IXC_N - 1)];
+            if (ixc->blob && ixc->ioff == state->index_array_offset && ixc->dma == state->index_array_dma &&
+                ixc->first == first && ixc->count == count && ixc->fan == (u8)fan && ixc->restart == (u8)restart &&
+                ixc->rv == (restart ? rv : 0) && !memcmp(ixc->blob, gip + (u64)first * (g16 ? 2 : 4), ibytes)) {
+                const u32 hm = ixc->m, hn = ixc->nnew;
+                const u32* sl = (const u32*)(ixc->blob + ((ibytes + 3) & ~3u));
+                const u32* gv = sl + hm;
+                memcpy(gib, sl, (size_t)hm * 4);
+                memcpy(gi, gv, (size_t)hn * 4);
+                for (u32 j = 0; j < hn; j++) { IxEnt* const e = &ent[gv[j]]; e->stamp = gen; e->slot = j; }
+                s_ixc_hit++;
+                if ((s_ixc_hit & 0x3FFFFu) == 0) fprintf(stderr, "[IXC] hits %llu misses %llu%c", s_ixc_hit, s_ixc_miss, 10);
+                if (hm) {
+                    const u32 pre[4] = { hn, hn, ixc->minix, ixc->maxix };
+                    if (!ix_gpu_call(state, first, count, gip, g16, 0, 0, gib, NULL, hm, pre)) return 0;
+                } else s_ix_run_valid = 1;
+                s_sc_fan = fan; s_sc_epoch = state->begin_epoch; s_sc_end = gend; s_sc_seg = ixc->seg_out;
+                s_sc_ioff = state->index_array_offset;
+                *emitted = hm;
+                return 1;
+            }
+        }
         const unsigned long long _vt0 = s_vs_on > 0 ? __rdtsc() : 0;
         static int s_fs_split = -1;
         if (s_fs_split < 0) { const char* e = getenv("FS_SPLIT"); s_fs_split = (e && e[0] == '1'); }
@@ -14136,6 +14220,22 @@ static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int 
 #undef FS_STRIP_W
 #undef FS_STRIP
 #undef FS_RES
+        if (ixc) {   /* store this fresh run's result for the next frames */
+            const size_t need = ((ibytes + 3) & ~3u) + ((size_t)m + nnew) * 4;
+            if (need <= (4u << 20)) {
+                if (ixc->cap < need) { free(ixc->blob); ixc->blob = (u8*)malloc(need); ixc->cap = ixc->blob ? (u32)need : 0; }
+                if (ixc->blob) {
+                    memcpy(ixc->blob, gip + (u64)first * (g16 ? 2 : 4), ibytes);
+                    u32* sl = (u32*)(ixc->blob + ((ibytes + 3) & ~3u));
+                    memcpy(sl, gib, (size_t)m * 4); memcpy(sl + m, gi, (size_t)nnew * 4);
+                    ixc->ioff = state->index_array_offset; ixc->dma = state->index_array_dma;
+                    ixc->first = first; ixc->count = count; ixc->fan = (u8)fan; ixc->restart = (u8)restart;
+                    ixc->rv = restart ? rv : 0; ixc->m = m; ixc->nnew = nnew;
+                    ixc->minix = minix; ixc->maxix = maxix; ixc->seg_out = seg;
+                    s_ixc_miss++;
+                }
+            }
+        }
         if (m) {
             const u32 pre[4] = { n, nnew, minix, maxix };
             if (!ix_gpu_call(state, first, count, gip, g16, 0, 0, gib, NULL, m, pre)) return 0;
