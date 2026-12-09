@@ -950,6 +950,8 @@ static void dbg_watch_arm(unsigned guest)
  * goes into a buffer only: that thread may hold the CRT stream lock. */
 extern "C" const char* g_hle_inflight[];    /* ppu_hle.cpp; 64 entries */
 extern "C" void ppu_report_guest_lrs(void); /* ppu_loader.cpp; to stderr */
+extern "C" void sys_event_dump_queues(void); /* sys_event.c; to stderr */
+extern "C" void spu_taskset_dump_signals(void); /* spu_workload.c; to stderr */
 static char   s_dbg_buf[1 << 20];
 static size_t s_dbg_n;
 static void dbg_put(const char* fmt, ...)
@@ -1036,6 +1038,8 @@ static DWORD WINAPI dbg_console(LPVOID param)
         if (!strncmp(cmd, "threads", 7)) {
             fprintf(stderr, "[dbg] guest threads, by guest lr:\n");
             ppu_report_guest_lrs();
+            sys_event_dump_queues();
+            spu_taskset_dump_signals();
             dbg_threads(self);
         } else if (!strncmp(cmd, "clock-settings", 14)) {
             /* Read-only diagnostic: find fixed-step settings in committed

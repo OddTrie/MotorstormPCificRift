@@ -74,5 +74,30 @@
     "        }"
    ]
   ]
+ ],
+ "spu_task_A96C7480/spu_recomp.c": [
+  [
+   10754,
+   [
+    "        /* PORT PATCH (hand edit, keep on regen): 0xC288..0xC2C0 wraps the angle",
+    "         * r2 to within pi of r4 by adding/subtracting 2pi one step at a time.",
+    "         * With either operand at or past 2^20 (or inf/NaN bits) x-2pi == x and",
+    "         * the loop never ends: the SPU task spins at 100% of a core and main",
+    "         * waits forever on the semaphore this task posts (the race freeze, seen",
+    "         * in wreck replays). Snap the bad operand so the wrap is a no-op. */",
+    "        {   const uint32_t _x = ctx->gpr[2]._u32[0], _r = ctx->gpr[4]._u32[0];",
+    "            const int _xb = ((_x >> 23) & 0xFFu) >= 147u, _rb = ((_r >> 23) & 0xFFu) >= 147u;",
+    "            if (__builtin_expect(_xb | _rb, 0)) {",
+    "                static int _n = 0;",
+    "                if (_n < 16) { _n++;",
+    "                    fprintf(stderr, \"[angle-wrap] task A96C7480 pc 0xC288: x=0x%08X ref=0x%08X \"",
+    "                            \"(in r18=0x%08X r94=0x%08X) snapped\\n\", _x, _r,",
+    "                            ctx->gpr[18]._u32[0], ctx->gpr[94]._u32[0]); fflush(stderr); }",
+    "                if (_xb) { ctx->gpr[2] = _rb ? spu_il(0) : ctx->gpr[4]; ctx->gpr[3] = ctx->gpr[2]; }",
+    "                if (_rb) ctx->gpr[4] = ctx->gpr[2];",
+    "            }",
+    "        }"
+   ]
+  ]
  ]
 }

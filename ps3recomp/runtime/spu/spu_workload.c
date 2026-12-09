@@ -1,4 +1,4 @@
-﻿/* spu_workload.c â€” SPU workload / task dispatch registry (see spu_workload.h).
+/* spu_workload.c â€” SPU workload / task dispatch registry (see spu_workload.h).
  *
  * Maps a registered SPU image (by FNV-1a-64 content fingerprint) to its
  * pre-lifted native entry, loads the image into a 256 KB local store, and runs
@@ -1461,7 +1461,8 @@ int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
  * before, task 4 slept forever and the frame label stopped advancing after two
  * frames. Do the whole read-modify-write under the lock, as a PPU atomic would,
  * and drop every reservation on the line. */
-static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
+/* Returns whether the bit was set before the update. */
+static int spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
 {
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
@@ -1474,10 +1475,43 @@ static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
     uint8_t* p = vm_base + word;
     spu_lockline_lock();
     uint32_t v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    const int was = (v & mask) != 0;
+    if (!set && !was) { spu_lockline_unlock(); return 0; }   /* nothing to take */
     v = set ? (v | mask) : (v & ~mask);
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
     spu_coh_notify_write(word);
     spu_lockline_unlock();
+    return was;
+}
+
+/* Freeze diagnostics: per-task signal/wait history, printed by the debug
+ * console's `threads` command. Racy counters; good enough for a dump. */
+#define SPU_SIGH_MAX 48
+typedef struct { uint32_t ts, tid; unsigned sigs, waits, inwait;
+                 unsigned long long sig_ms, enter_ms, exit_ms; } spu_sigh;
+static spu_sigh s_sigh[SPU_SIGH_MAX];
+static spu_sigh* spu_sigh_get(uint32_t ts, uint32_t tid)
+{
+    for (int i = 0; i < SPU_SIGH_MAX; i++) {
+        if (s_sigh[i].ts == ts && s_sigh[i].tid == tid) return &s_sigh[i];
+        if (!s_sigh[i].ts) { s_sigh[i].tid = tid; s_sigh[i].ts = ts; return &s_sigh[i]; }
+    }
+    return NULL;
+}
+void spu_taskset_dump_signals(void)
+{
+    extern unsigned long long ps3_ms_now(void);
+    const unsigned long long now = ps3_ms_now();
+    fprintf(stderr, "[sig-dump] now=%llums\n", now);
+    for (int i = 0; i < SPU_SIGH_MAX && s_sigh[i].ts; i++) {
+        const spu_sigh* h = &s_sigh[i];
+        fprintf(stderr, "[sig-dump] ts=0x%08X task=%u bit=%d inwait=%u sigs=%u waits=%u "
+                "sig-%llums enter-%llums exit-%llums\n", h->ts, h->tid,
+                spurs_bitset_test(h->ts + CSTS_SIGNALLED, h->tid), h->inwait, h->sigs, h->waits,
+                h->sig_ms ? now - h->sig_ms : 0ull, h->enter_ms ? now - h->enter_ms : 0ull,
+                h->exit_ms ? now - h->exit_ms : 0ull);
+    }
+    fflush(stderr);
 }
 
 /* Wake WAIT_SIGNAL sleepers when the signalled line is written, including by
@@ -1531,6 +1565,9 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
      * lock-line and take s_sig_lock, so lock-line must never nest inside it. */
     spu_signalled_update(taskset_ea, taskId, 1);
     spu_taskset_wake_written(NULL);
+    { extern unsigned long long ps3_ms_now(void);
+      spu_sigh* h = spu_sigh_get(taskset_ea, taskId);
+      if (h) { h->sigs++; h->sig_ms = ps3_ms_now(); } }
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
         fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
                 taskId, taskset_ea); fflush(stderr); }
@@ -1662,10 +1699,19 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
           YieldProcessor();
       } }
 #endif
+    spu_sigh* hist = spu_sigh_get(taskset_ea, taskId);
+    if (hist) { extern unsigned long long ps3_ms_now(void);
+                hist->waits++; hist->inwait = 1; hist->enter_ms = ps3_ms_now(); }
     spu_coh_watch watch;
     spu_lockline_lock();
     spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
     spu_lockline_unlock();
+    /* Consume the signal in the same locked step that observes it. Testing
+     * the bit here and clearing it later dropped any signal landing in
+     * between: it re-set a bit that was already set, and the clear then took
+     * both. A signal after the take re-sets the bit for the next wait, as the
+     * SPURS kernel does when it clears the bit on resuming the task. */
+    while (!drained && !spu_signalled_update(taskset_ea, taskId, 0)) {
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     int sw = -1;
@@ -1703,11 +1749,12 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     }
     pthread_mutex_unlock(&s_sig_lock);
 #endif
+    }
     spu_lockline_lock();
     spu_coh_watch_remove(&watch);
     spu_lockline_unlock();
-    /* Signals coalesce in the bit, so consuming it outside s_sig_lock loses none. */
-    if (!drained) spu_signalled_update(taskset_ea, taskId, 0);
+    if (hist) { extern unsigned long long ps3_ms_now(void);
+                hist->inwait = 0; hist->exit_ms = ps3_ms_now(); }
     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
         fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }

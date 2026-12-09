@@ -61,6 +61,17 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea);
  * lookup guarded by a global that is zero until the first GETLLAR. */
 int spu_coh_is_reserved(uint32_t addr);
 
+/* A PPU atomic (stwcx./stdcx.) that finds its line unmarked commits without
+ * the lock-line lock. The check and the CAS are not one step, so an SPU can
+ * mark the line, GETLLAR it and reach its PUTLLC in between; the CAS then
+ * lands inside PUTLLC's compare-and-commit and is overwritten by the SPU's
+ * stale copy of the word. begin() announces the CAS before reading the mark
+ * (returns the mark: 1 = take the locked path, the announcement is already
+ * withdrawn); end() withdraws it. A committing PUTLLC drains the slot first. */
+int  spu_coh_ppu_cas_begin(uint32_t ea);
+void spu_coh_ppu_cas_end(uint32_t ea);
+void spu_coh_ppu_cas_drain(uint32_t ea);
+
 /* A store by the PPU landed on `ea`'s line. Raise SPU_EVENT_LR on every SPU
  * whose live reservation covers it, drop that reservation, and wake the host
  * thread in case it is parked in `rdch SPU_RdEventStat`.

@@ -156,7 +156,10 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
 #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
-static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+/* Exported at a fixed address: the lifted PPU store path (PPU_ST_LEAN2) reads it directly,
+ * PORT_PPU_FASTMEM as 32-bit words, so it is word aligned. */
+__attribute__((aligned(64))) unsigned char g_spu_coh_bitmap[SPU_COH_BITMAP_SZ];
+#define s_coh_bitmap g_spu_coh_bitmap
 
 /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
  * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
@@ -185,8 +188,12 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
      * the bitmap byte. */
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
     const unsigned char bit = (unsigned char)(1u << (line & 7));
-    if (!(s_coh_bitmap[line >> 3] & bit))
+    if (!(s_coh_bitmap[line >> 3] & bit)) {
         s_coh_bitmap[line >> 3] |= bit;
+        /* Mark before the line copy and before any later PUTLLC reads the
+         * PPU CAS announcements (spu_coh_ppu_cas_begin). */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
     if (!g_spu_coh_bits)
         g_spu_coh_bits = s_coh_bitmap;
 
@@ -293,6 +300,44 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 int spu_coh_is_reserved(uint32_t addr)
 {
     return spu_coh_line_reserved(addr);
+}
+
+/* PPU atomics in flight on unmarked lines (see spu_coherency.h). Dekker
+ * shape: the PPU announces (seq_cst RMW) and then reads the mark; the SPU's
+ * first GETLLAR of a line stores the mark, fences, and its PUTLLC later reads
+ * the announcements. Either the PPU sees the mark and takes the locked path,
+ * or the PUTLLC sees the announcement and waits for that CAS to land, so its
+ * compare catches it. Slots are per line hash, one cache line each. The race
+ * it closes froze MotorStorm's main thread in a semaphore wait (2026-12-08):
+ * the waiter count it had added with stwcx. was overwritten by an SPU post. */
+typedef struct { volatile long n; char pad[60]; } spu_coh_cas_slot;
+static __attribute__((aligned(64))) spu_coh_cas_slot s_ppu_cas[64];
+static inline volatile long* spu_coh_cas_n(uint32_t ea) { return &s_ppu_cas[(ea >> 7) & 63u].n; }
+
+int spu_coh_ppu_cas_begin(uint32_t ea)
+{
+    volatile long* n = spu_coh_cas_n(ea);
+    __atomic_fetch_add(n, 1, __ATOMIC_SEQ_CST);
+    if (spu_coh_line_reserved(ea)) {
+        __atomic_fetch_sub(n, 1, __ATOMIC_RELEASE);
+        return 1;
+    }
+    return 0;
+}
+
+void spu_coh_ppu_cas_end(uint32_t ea)
+{
+    __atomic_fetch_sub(spu_coh_cas_n(ea), 1, __ATOMIC_RELEASE);
+}
+
+void spu_coh_ppu_cas_drain(uint32_t ea)
+{
+    volatile long* n = spu_coh_cas_n(ea);
+    while (__atomic_load_n(n, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
 }
 
 /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own

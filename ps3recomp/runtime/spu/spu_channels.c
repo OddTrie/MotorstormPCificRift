@@ -934,6 +934,9 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
           uint32_t b = g_barrier_sync_watch;
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         spu_lockline_lock();
+        /* A PPU stwcx. that saw this line unmarked may still be landing;
+         * let it, so the compare below sees it (spu_coherency.h). */
+        spu_coh_ppu_cas_drain(ea);
         if (ctx->resv_valid && ctx->resv_ea == ea &&
             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);

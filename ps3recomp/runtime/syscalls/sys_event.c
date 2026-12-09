@@ -25,6 +25,47 @@ void (*g_spurs_kernel_hook)(uint32_t) = 0;
 sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
 sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
+/* Freeze report: the last 16 pushes and receives per queue (host tid, guest
+ * tid for receives, the event words, ms tick). Unlocked writers; a torn entry
+ * only garbles one diagnostic line. */
+typedef struct { unsigned long long ms; uint64_t src, d1, d2; uint32_t htid, gtid; char kind; } evq_hist_t;
+static evq_hist_t s_evq_hist[SYS_EVENT_QUEUE_MAX][16];
+static volatile long s_evq_hist_n[SYS_EVENT_QUEUE_MAX];
+static void evq_hist_note(int qi, char kind, const sys_event_t* e, uint32_t gtid)
+{
+    if (qi < 0 || qi >= SYS_EVENT_QUEUE_MAX) return;
+#ifdef _WIN32
+    long n = InterlockedIncrement(&s_evq_hist_n[qi]) - 1;
+    evq_hist_t* h = &s_evq_hist[qi][n & 15];
+    h->ms = GetTickCount64(); h->src = e->source; h->d1 = e->data1; h->d2 = e->data2;
+    h->htid = GetCurrentThreadId(); h->gtid = gtid; h->kind = kind;
+#else
+    (void)kind; (void)e; (void)gtid;
+#endif
+}
+/* Freeze report (PS3_DEBUG `threads`): pending events per live queue, unlocked
+ * (the reader is a diagnostic that may run while a holder is suspended). */
+void sys_event_dump_queues(void)
+{
+    for (int i = 0; i < SYS_EVENT_QUEUE_MAX; i++) {
+        const sys_event_queue_info* q = &g_sys_event_queues[i];
+        if (!q->active) continue;
+        fprintf(stderr, "[WATCHDOG]   queue %-3d count=%d cap=%d cancelled=%d\n",
+                i + 1, q->count, q->capacity, q->cancelled);
+        const long hn = s_evq_hist_n[i];
+        for (long k = hn > 16 ? hn - 16 : 0; k < hn; k++) {
+            const evq_hist_t* h = &s_evq_hist[i][k & 15];
+            fprintf(stderr, "[WATCHDOG]     %c #%ld t=%llu htid=%u gtid=%u src=0x%llX d1=0x%llX d2=0x%llX\n",
+                    h->kind, k, h->ms, h->htid, h->gtid, (unsigned long long)h->src,
+                    (unsigned long long)h->d1, (unsigned long long)h->d2);
+        }
+    }
+    for (int i = 0; i < SYS_EVENT_PORT_MAX; i++) {
+        const sys_event_port_info* p = &g_sys_event_ports[i];
+        if (!p->active) continue;
+        fprintf(stderr, "[WATCHDOG]   port %-3d -> queue %d\n", i + 1, (int)p->connected_queue);
+    }
+}
 
 /* Table lock for allocation */
 #ifdef _WIN32
@@ -585,6 +626,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     q->count--;
 
     LeaveCriticalSection(&q->lock);
+    evq_hist_note((int)(q - g_sys_event_queues), 'R', &evt, (uint32_t)ctx->thread_id);
 #else
     pthread_mutex_lock(&q->lock);
 
@@ -762,6 +804,7 @@ int64_t sys_event_queue_drain(ppu_context* ctx)
 /* Helper to enqueue an event into a queue */
 static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
 {
+    evq_hist_note((int)(q - g_sys_event_queues), 'P', evt, 0);
     { const int qi = (int)(q - g_sys_event_queues);
       if (qi >= 0 && qi < SYS_EVENT_QUEUE_MAX) { s_last_evt[qi] = *evt; s_have_last_evt[qi] = 1; } }
     /* EVT_PUSHLOG=<qid>: log every push to that queue with the host caller, to

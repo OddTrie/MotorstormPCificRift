@@ -305,6 +305,14 @@ if(SPU_SOURCES)
                 string(APPEND _fpn_re "|spu_task_")
             endif()
             list(FILTER _fpn INCLUDE REGEX "/(${_fpn_re})[^/]+/")
+            # PORT_SPU_FP_EXACT_RE: lifted dirs (regex) kept on the exact path even
+            # with native float on. spu_task_A96C7480 wraps an angle in a loop that
+            # never ends once a native inf/NaN reaches it (the 2026-12-08 race freeze).
+            set(PORT_SPU_FP_EXACT_RE "spu_task_A96C7480" CACHE STRING
+                "Lifted SPU dirs (regex) that stay exact under PORT_SPU_FP_NATIVE")
+            if(PORT_SPU_FP_EXACT_RE)
+                list(FILTER _fpn EXCLUDE REGEX "/(${PORT_SPU_FP_EXACT_RE})/")
+            endif()
             # The sound code always gets the clamped mode (SPU_FP_NATIVE=3), so the
             # mixer never sees an inf/NaN, whatever the other files use. Keep OFF:
             # on the Deck (2026-12-07) the mixer (spu_0001) then hit its own

@@ -928,6 +928,8 @@ extern "C" void ppu_log_host_chain(const char* tag);  /* fwd decl (defined below
  * a pointer that stays NULL until an SPU reserves its first line, so an
  * ordinary store pays one branch. */
 extern "C" int  spu_coh_is_reserved(uint32_t addr);
+extern "C" int  spu_coh_ppu_cas_begin(uint32_t ea);   /* spu_coherency.h */
+extern "C" void spu_coh_ppu_cas_end(uint32_t ea);
 extern "C" void spu_lockline_lock(void);
 extern "C" void spu_lockline_unlock(void);
 extern "C" void spu_coh_notify_write(uint32_t addr);
@@ -1015,6 +1017,21 @@ extern "C" void ppu_report_guest_lrs(void)
         fprintf(stderr, "[WATCHDOG]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X\n",
                 (unsigned)c->thread_id, (uint32_t)c->lr,
                 (uint32_t)c->gpr[3], (uint32_t)c->gpr[1]);
+        /* Callee-saved registers: a thread parked in a game-level wait keeps
+         * its object pointers there (MotorStorm's semaphore wait holds the
+         * semaphore in r31), which is what a freeze report needs to read the
+         * object's state. */
+        fprintf(stderr, "[WATCHDOG]     r14-r31:");
+        for (int g = 14; g < 32; g++) fprintf(stderr, " %08X", (uint32_t)c->gpr[g]);
+        fprintf(stderr, "\n");
+        { const uint32_t o = (uint32_t)c->gpr[31];
+          if (o >= 0x10000u && o < 0x3FFF0000u && !(o & 3u)) {
+              const uint32_t w0 = vm_read32(o), w1 = vm_read32(o + 4), w2 = vm_read32(o + 8), w3 = vm_read32(o + 12);
+              fprintf(stderr, "[WATCHDOG]     [r31] %08X %08X %08X %08X", w0, w1, w2, w3);
+              if (w1 >= 0x10000u && w1 < 0x3FFF0000u && !(w1 & 3u))
+                  fprintf(stderr, "  [[r31+4]]=%08X", vm_read32(w1));
+              fprintf(stderr, "\n");
+          } }
         /* With BCTRL_RING armed, follow it with that thread's recent INDIRECT
          * targets. lr cannot see those (bctrl does not write it), so for a
          * thread looping on a vtable call the ring is the only record of where
@@ -1118,7 +1135,7 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
      * notify: the same serialization the coherent stores use, so a PPU commit
      * cannot land inside an SPU PUTLLC's compare/commit window (nor the
      * reverse), and the reserving SPU gets its lost-reservation event. */
-    int coh = spu_coh_is_reserved((uint32_t)ea);
+    int coh = spu_coh_ppu_cas_begin((uint32_t)ea);   /* announce, then read the mark */
     /* SPU_PUTLLC_WHY=1: count PPU commits that land on a line an SPU has
      * reserved. If an SPU's PUTLLC never succeeds for "no reservation", the
      * PPU hammering the same 128-byte line is one of only two agents that can
@@ -1142,6 +1159,7 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
         if (ok) spu_coh_notify_write((uint32_t)ea);
         spu_lockline_unlock();
     }
+    else spu_coh_ppu_cas_end((uint32_t)ea);
     if (ok) ppu_resv_break(ea);
     resv_unlock(L);
     /* PPU_CASWATCH=<hex ea>: log successful stwcx. on that 128-byte line.
@@ -1205,7 +1223,7 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
     volatile LONG* L = resv_slot(ea);   /* ea and ea+4 share a 16-byte-block slot */
     resv_lock(L);
     if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
-    int coh = spu_coh_is_reserved((uint32_t)ea);
+    int coh = spu_coh_ppu_cas_begin((uint32_t)ea);   /* announce, then read the mark */
     if (coh) spu_lockline_lock();
     if (coh && self && self->reserve_addr != (uint32_t)ea) {   /* as in ppu_stwcx32 */
         spu_lockline_unlock(); resv_unlock(L); return 0;
@@ -1215,6 +1233,7 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
         if (ok) spu_coh_notify_write((uint32_t)ea);
         spu_lockline_unlock();
     }
+    else spu_coh_ppu_cas_end((uint32_t)ea);
     if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
     resv_unlock(L);
     if (ok && g_ww_lo && (uint32_t)ea + 4u >= g_ww_lo && (uint32_t)ea < g_ww_hi) {
