@@ -318,7 +318,8 @@ if ($LASTEXITCODE) {
 $cfg ="-S `"$Root`" -B `"$b`" -G Ninja -DCMAKE_BUILD_TYPE=Port -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl " +
        "-DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$opt -DPORT_PPU_FMA=$opt -DPORT_PPU_VMX_FMA4=$opt -DPORT_THINLTO_SPU=ON -DPORT_SPU_NATIVE_RZ=$opt " +
        "-DPORT_SPU_ASSUME_RZ=$opt -DPORT_SPU_HASWELL_TUNE=$opt $pgo"
-cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake $cfg > `"$work\configure.log`" 2>&1"
+# PORT_APP_RC=ON every time: a folder an earlier fallback (below) left without the icon gets it back.
+cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake $cfg -DPORT_APP_RC=ON > `"$work\configure.log`" 2>&1"
 if ($LASTEXITCODE) { Get-Content "$work\configure.log" -Tail 30; throw "Configuring the build failed (installer\work\configure.log)" }
 
 # ---- Build: ninja's [n/total] becomes PROGRESS 27..99
@@ -327,22 +328,69 @@ $last = -1
 # One log per run (the previous one is kept), so the first error in it is this run's.
 $log = Join-Path $work "build.log"
 if (Test-Path $log) { Move-Item $log (Join-Path $work "build.previous.log") -Force -ErrorAction SilentlyContinue }
-cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake --build `"$b`" -j $jobs --target MotorStormPR 2>&1" | ForEach-Object {
-    Add-Content $log $_
-    if ($_ -match '^\[(\d+)/(\d+)\]') {
-        $p = 27 + [int](72 * [int]$Matches[1] / [int]$Matches[2])
-        if ($p -ne $last) { Prog $p; $last = $p }
-    } elseif ($_ -match 'error( C[0-9]+)?:|^FAILED:|LLVM ERROR') { Write-Host $_ }
+# Real errors, matched case-sensitively: "error:", "error C2065:", "fatal error RC1015:", "LLVM ERROR".
+# Source lines a compiler quotes under a warning (" 1527 |   ...") are skipped: one holding
+# "ERROR: could not load" was reported as the build error in GitHub #14.
+$errPat = '(^|[\s:])(fatal )?error( [A-Z]+\d+)? ?:|LLVM ERROR|^FAILED:|out of memory|bad_alloc|crash backtrace|PLEASE submit a bug'
+$srcLine = '^\s*\d*\s*\|'
+function Invoke-GameBuild {
+    cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake --build `"$b`" -j $jobs --target MotorStormPR 2>&1" | ForEach-Object {
+        Add-Content $log $_
+        if ($_ -match '^\[(\d+)/(\d+)\]') {
+            $p = 27 + [int](72 * [int]$Matches[1] / [int]$Matches[2])
+            if ($p -ne $script:last) { Prog $p; $script:last = $p }
+        } elseif ($_ -notmatch $srcLine -and $_ -cmatch $errPat) { Write-Host $_ }
+    }
+    return [int]$LASTEXITCODE
 }
-if ($LASTEXITCODE -or -not (Test-Path "$b\MotorStormPR.exe")) {
-    # Repeat the first real errors at the end, where a player copies from.
-    $errs = @(Select-String -LiteralPath $log -Pattern 'error( C\d+)?:|LLVM ERROR|out of memory|bad_alloc|^FAILED:|crash backtrace|PLEASE submit a bug' -ErrorAction SilentlyContinue |
-        Select-Object -First 12 | ForEach-Object { $_.Line })
-    if ($errs) { Write-Host "First errors in installer\work\build.log:"; $errs | ForEach-Object { Write-Host "  $_" } }
+$rc = Invoke-GameBuild
+# The icon and version info (app.rc) are the only step the game can do without. If the resource
+# compiler is all that failed (GitHub #14), build again without them: a generic icon, same game.
+# Its error stays in installer\work\build.noicon.log.
+$failed = @(Select-String -LiteralPath $log -Pattern '^FAILED:' -CaseSensitive -ErrorAction SilentlyContinue | ForEach-Object { $_.Line })
+if ($rc -and $failed.Count -and -not @($failed | Where-Object { $_ -notmatch 'app\.rc\.res' }).Count) {
+    Write-Host "Compiling the game's icon (app.rc) failed: building without it. The game plays the same."
+    Move-Item $log (Join-Path $work "build.noicon.log") -Force -ErrorAction SilentlyContinue
+    cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake $cfg -DPORT_APP_RC=OFF >> `"$work\configure.log`" 2>&1"
+    if ($LASTEXITCODE) { Get-Content "$work\configure.log" -Tail 30; throw "Configuring the build failed (installer\work\configure.log)" }
+    $rc = Invoke-GameBuild
+}
+if ($rc -or -not (Test-Path "$b\MotorStormPR.exe")) {
+    # Repeat the first real errors at the end, where a player copies from. ninja follows each
+    # FAILED: line with the command and then the tool's own output, which holds the reason:
+    # show that (the command shortened).
+    $lines = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
+    $errs = New-Object System.Collections.Generic.List[string]
+    $why = $null; $nfail = 0
+    for ($i = 0; $i -lt $lines.Count -and $errs.Count -lt 40; $i++) {
+        $l = $lines[$i]
+        if ($l -cmatch '^FAILED:') {
+            if (++$nfail -gt 3) { continue }
+            $errs.Add($l)
+            $first = $null; $hit = $null
+            for ($j = $i + 1; $j -lt $lines.Count -and $j -le $i + 30; $j++) {
+                $t = $lines[$j]
+                if ($t -match '^\[\d+/\d+\]|^FAILED:|^ninja: ') { break }
+                if (-not $t.Trim()) { continue }   # rc.exe pads its banner with blank lines
+                if ($j -eq $i + 1 -and $t.Length -gt 160) { $t = $t.Substring(0, 157) + '...' }
+                $errs.Add('    ' + $t)
+                if ($j -gt $i + 1 -and $t.Trim()) {
+                    if (-not $first) { $first = $t.Trim() }
+                    if (-not $hit -and $t -notmatch $srcLine -and $t -cmatch $errPat) { $hit = $t.Trim() }
+                }
+            }
+            if (-not $why) { $why = if ($hit) { $hit } else { $first } }
+            $i = $j - 1   # its output is shown; don't list its error lines again
+        } elseif ($errs.Count -lt 12 -and $l -notmatch $srcLine -and $l -cmatch $errPat) {
+            $errs.Add($l)
+            if (-not $why) { $why = $l.Trim() }
+        }
+    }
+    if ($errs.Count) { Write-Host "First errors in installer\work\build.log:"; $errs | ForEach-Object { Write-Host "  $_" } }
     if (($errs -join "`n") -match 'out of memory|bad_alloc|not enough memory|paging file') {
         Write-Host "The compiler ran out of memory. Close other programs and run Rebuild game again: it builds fewer files at once."
     }
-    throw "The build failed (installer\work\build.log)$(if ($errs) { ': ' + $errs[0].Trim() })"
+    throw "The build failed (installer\work\build.log)$(if ($why) { ': ' + $why })"
 }
 
 # The game links the MSVC runtime dynamically; put it next to the exe so no redistributable is needed.

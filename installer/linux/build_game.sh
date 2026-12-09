@@ -277,38 +277,68 @@ fi
 FPN=(-DPORT_SPU_FP_NATIVE=ON -DPORT_SPU_FP_NATIVE_TASKS=ON -DPORT_SPU_FP_NATIVE_SOUND=OFF)
 step "Configuring the build ($JOBS jobs, AVX2 $AVX)" 26
 rm -f "$STAMP"
-"$CMAKE" -S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port \
-    "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY" \
-    -DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$AVX -DPORT_PPU_FMA=$AVX -DPORT_PPU_VMX_FMA4=$AVX -DPORT_THINLTO_SPU=ON \
-    -DPORT_SPU_NATIVE_RZ=$AVX -DPORT_SPU_ASSUME_RZ=$AVX -DPORT_SPU_HASWELL_TUNE=$AVX "${PGO[@]}" "${FPN[@]}" \
+CFG=(-S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port
+    "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY"
+    -DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$AVX -DPORT_PPU_FMA=$AVX -DPORT_PPU_VMX_FMA4=$AVX -DPORT_THINLTO_SPU=ON
+    -DPORT_SPU_NATIVE_RZ=$AVX -DPORT_SPU_ASSUME_RZ=$AVX -DPORT_SPU_HASWELL_TUNE=$AVX "${PGO[@]}" "${FPN[@]}")
+# PORT_APP_RC=ON every time: a folder an earlier fallback (below) left without the icon gets it back.
+"$CMAKE" "${CFG[@]}" -DPORT_APP_RC=ON \
     >"$WORK/configure.log" 2>&1 || { tail -n 30 "$WORK/configure.log"; die "Configuring the build failed (installer/work/configure.log)"; }
 
 # ---- Build: ninja's [n/total] becomes PROGRESS 27..99
 step "Compiling (this is the long part)" 27
 : > "$WORK/build.log"
-# Lines worth echoing: real errors only, not warnings that mention the FAILED() macro.
-ERR_RE='error( C[0-9]+)?:|^FAILED:|LLVM ERROR'
-set +e
-"$CMAKE" --build "$B" -j "$JOBS" --target MotorStormPR 2>&1 | {
-    LAST=-1
-    while IFS= read -r l; do
-        echo "$l" >> "$WORK/build.log"
-        if [[ "$l" =~ ^\[([0-9]+)/([0-9]+)\] ]]; then
-            P=$(( 27 + 72 * BASH_REMATCH[1] / BASH_REMATCH[2] ))
-            if [ "$P" != "$LAST" ]; then prog "$P"; LAST=$P; fi
-        elif [[ "$l" =~ $ERR_RE ]]; then echo "$l"; fi
-    done
+# Lines worth echoing: real errors only, not warnings that mention the FAILED() macro, and
+# not source lines a compiler quotes under a warning (" 1527 |   ..."): one holding
+# "ERROR: could not load" was reported as the build error in GitHub #14.
+ERR_RE='(^|[[:space:]:])(fatal )?error( [A-Z]+[0-9]+)? ?:|^FAILED:|LLVM ERROR'
+SRC_RE='^[[:space:]]*[0-9]*[[:space:]]*[|]'
+game_build() {
+    "$CMAKE" --build "$B" -j "$JOBS" --target MotorStormPR 2>&1 | {
+        LAST=-1
+        while IFS= read -r l; do
+            echo "$l" >> "$WORK/build.log"
+            if [[ "$l" =~ ^\[([0-9]+)/([0-9]+)\] ]]; then
+                P=$(( 27 + 72 * BASH_REMATCH[1] / BASH_REMATCH[2] ))
+                if [ "$P" != "$LAST" ]; then prog "$P"; LAST=$P; fi
+            elif [[ "$l" =~ $ERR_RE && ! "$l" =~ $SRC_RE ]]; then echo "$l"; fi
+        done
+    }
+    RC=${PIPESTATUS[0]}
 }
-RC=${PIPESTATUS[0]}
+set +e
+game_build
+# The icon and version info (app.rc) are the only step the game can do without. If the resource
+# compiler is all that failed (GitHub #14), build again without them: a generic icon, same game.
+# Its error stays in installer/work/build.noicon.log.
+if [ "$RC" != 0 ] && grep -q '^FAILED:' "$WORK/build.log" && ! grep '^FAILED:' "$WORK/build.log" | grep -qv 'app\.rc\.res'; then
+    echo "Compiling the game's icon (app.rc) failed: building without it. The game plays the same."
+    mv -f "$WORK/build.log" "$WORK/build.noicon.log"; : > "$WORK/build.log"
+    "$CMAKE" "${CFG[@]}" -DPORT_APP_RC=OFF >>"$WORK/configure.log" 2>&1 \
+        || { tail -n 30 "$WORK/configure.log"; die "Configuring the build failed (installer/work/configure.log)"; }
+    game_build
+fi
 set -e
 if [ "$RC" != 0 ] || [ ! -f "$B/MotorStormPR.exe" ]; then
-    # Repeat the first real errors at the end, where a player copies from.
-    ERRS=$(grep -E 'error( C[0-9]+)?:|LLVM ERROR|out of memory|bad_alloc|^FAILED:|Killed signal' "$WORK/build.log" | head -n 12 || true)
+    # Repeat the first real errors at the end, where a player copies from. ninja follows each
+    # FAILED: line with the command and then the tool's own output, which holds the reason:
+    # show that (the command shortened). WHY: the first error line of the first failed step.
+    ERRS=$(awk -v ere="$ERR_RE|out of memory|bad_alloc|Killed signal" -v sre="$SRC_RE" '
+        /^FAILED:/ { if (++nf > 3) { blk = 0; next } print; blk = 1; n = 0; next }
+        blk && (/^\[[0-9]+\/[0-9]+\]/ || /^ninja: /) { blk = 0 }
+        blk && /^[[:space:]]*$/ { next }
+        blk { if (++n > 30) { blk = 0; next }
+              if (n == 1 && length($0) > 160) $0 = substr($0, 1, 157) "..."
+              print "    " $0; next }
+        $0 ~ ere && $0 !~ sre && ++ne <= 12 { print }' "$WORK/build.log" | head -n 40 || true)
+    WHY=$(echo "$ERRS" | grep -v '^FAILED:' | sed 's/^    //' | grep -E "$ERR_RE|out of memory|bad_alloc|Killed signal" | grep -vE "$SRC_RE" | head -n1 || true)
+    [ -n "$WHY" ] || WHY=$(echo "$ERRS" | awk '/^FAILED:/ { f = 1; c = 0; next } f && ++c == 2 && NF { sub(/^ +/, ""); print; exit }')
+    [ -n "$WHY" ] || WHY=$(echo "$ERRS" | head -n1)
     if [ -n "$ERRS" ]; then echo "First errors in installer/work/build.log:"; echo "$ERRS" | sed 's/^/  /'; fi
     if echo "$ERRS" | grep -qE 'out of memory|bad_alloc|Killed signal'; then
         echo "The compiler ran out of memory. Close other programs and build again."
     fi
-    die "The build failed (installer/work/build.log)${ERRS:+: $(echo "$ERRS" | head -n1)}"
+    die "The build failed (installer/work/build.log)${WHY:+: $WHY}"
 fi
 # Online: the EOS credentials go next to the exe (the SDK DLL is copied there by the build).
 [ -f "$ROOT/eos.ini" ] && cp -f "$ROOT/eos.ini" "$B/"

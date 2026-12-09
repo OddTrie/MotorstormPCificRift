@@ -341,7 +341,10 @@ endif()
 # app.rc carries the icon, the version block and the manifest, and needs a
 # resource compiler. Listing it as a source on a host that has none is not a
 # link error, it is a "no rule to make" for a file nothing can consume.
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
+# PORT_APP_RC=OFF leaves it out: the installers rebuild that way when the resource
+# compiler fails (GitHub #14), since the game plays the same with a generic icon.
+option(PORT_APP_RC "Embed app.rc (window icon, version info)" ON)
+if(WIN32 AND PORT_APP_RC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
     target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
 endif()
 
