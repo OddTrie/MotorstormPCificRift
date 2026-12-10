@@ -101,7 +101,9 @@ try {
     # Put the renderer in the foreground for gameplay. Benchmarks use their own
     # no-focus launch path so they do not interrupt a user's desktop work.
     $windowReady=$false
-    for($attempt=0;$attempt -lt 60 -and -not $game.HasExited;$attempt++) {
+    # Up to 2 minutes: a first start from a slow (USB, network, spun-down) drive can take
+    # well over the 30 s this used to allow, and stopping the game then lost its log (GitHub #17).
+    for($attempt=0;$attempt -lt 240 -and -not $game.HasExited;$attempt++) {
         # The renderer registers this exact class. Do not mistake the process's
         # large console window for the D3D12 game window.
         $console=[MotorstormPlayWindow]::Find([uint32]$game.Id,'ConsoleWindowClass')
@@ -124,7 +126,7 @@ try {
         Start-Sleep -Milliseconds 500
         $game.Refresh()
     }
-    if(-not $windowReady -and -not $game.HasExited) {throw 'Game window did not become available within 30 seconds'}
+    if(-not $windowReady -and -not $game.HasExited) {throw 'Game window did not become available within 2 minutes'}
     $game.WaitForExit()
     "exit_code=$($game.ExitCode)" | Set-Content (Join-Path $logs 'exit.txt') -Encoding ascii
 } catch {

@@ -12,7 +12,7 @@
 ; /BUILD=fast|background|none (default fast; none for /SILENT installs, which never install Visual Studio).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.7"
+  #define AppVersion "0.1.8"
 #endif
 #ifndef Stage
   #define Stage "..\out\stage\windows"

@@ -48,6 +48,7 @@ extern "C" int __llvm_profile_write_file(void);
 #include <math.h>
 
 #include "../ps3recomp/include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE present/pump spans */
+#include "../ps3recomp/runtime/platform/ps3_stdio.h"  /* ps3_stdio_init: log streams at start */
 
 #ifndef _WIN32
 #include <sys/mman.h>   /* mmap: the guest arena, see alloc_guest_vm */
@@ -128,6 +129,13 @@ static int ms_ui_state(void)
     if (!*(const volatile uint8_t*)(vm_base + 0x010D581Du)) return CELLPAD_UI_PAUSED;
     if (*(const volatile uint8_t*)(vm_base + 0x0123FD92u)) return CELLPAD_UI_MENU;
     return CELLPAD_UI_DRIVING;
+}
+/* A race event is loaded (0x01270000 == 4): racing, its results and its pause menu. */
+static int ms_in_race(void)
+{
+    if (!vm_base || settings_menu_is_open()) return 0;
+    const volatile uint8_t* m = vm_base + 0x01270000u;
+    return ((uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3]) == 4;
 }
 #endif
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
@@ -1196,8 +1204,13 @@ int main(int argc, char** argv)
             SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
         }
     }
-    setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: do not lose prints on a kill */
-    setvbuf(stderr, NULL, _IONBF, 0);
+    /* Buffered streams, copied to the log files by a background thread and
+     * flushed every 50 ms, at exit and on a crash (ps3recomp ps3_stdio.c).
+     * This used to set both unbuffered, which writes the log one character at
+     * a time on the main thread: a log on a drive that stalled writes held the
+     * start-up past the start script's 30 s window check (GitHub #17). The
+     * guest run's own call is then a no-op. */
+    ps3_stdio_init();
     /* Online name: name= in launcher.ini (set in the launcher or on the PCific
      * settings page), unless PS3_NP_ONLINE_ID is set already. Before anything
      * reads that variable. */
@@ -1549,6 +1562,7 @@ int main(int argc, char** argv)
     lv2_init_syscalls();     /* the lv2 syscall table */
 #ifdef _WIN32
     cellPad_host_ui_state = ms_ui_state;   /* W/S/Esc in menus */
+    cellPad_host_in_race = ms_in_race;     /* W/S also drive on race screens (#19) */
 #endif
     settings_menu_init();    /* PCIFIC entry in the game's Options */
     mods_init();             /* mods/: file, texture, shader overrides, cheats, plugins */

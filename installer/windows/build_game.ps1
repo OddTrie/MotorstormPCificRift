@@ -236,7 +236,7 @@ if ((Test-Path $elf) -and (Test-Eboot $elf)) {
         Copy-Item "$dec\EBOOT.BIN" $elf -Force
         Remove-Tree $dec -Soft
     } elseif ($magic -ne "SCE$([char]0)") {
-        Stop-Input "$bin is not a PS3 executable (it starts with neither SCE nor ELF): the disc dump is damaged or incomplete. Dump the disc again."
+        Stop-Input "$bin is not readable as a PS3 executable. Most often the disc image is still encrypted (Redump .iso dumps are): decrypt the .iso with its disc key (the .dkey from the same dump) and pick the decrypted .iso. Otherwise the dump is damaged or incomplete: dump the disc again."
     }
 }
 if (-not ((Test-Path $elf) -and (Test-Eboot $elf))) {
@@ -297,6 +297,20 @@ $ramGb = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 $jobs = [Math]::Max(1, [Math]::Min($cores, [int]($ramGb / 3)))
 if ($Background) { $jobs = [Math]::Max(1, [int]($jobs / 2)) }
 Step "Configuring the build ($jobs jobs, AVX2 $opt)" 26
+# An update builds on the old build folder, and the release's files keep their own dates, which
+# can be older than the objects the last build left: ninja then links a stale object and fails
+# on a symbol the new sources need (GitHub #14, 0.1.6 -> 0.1.7). When the last finished build was
+# another version (or did not finish), date the shipped sources now so ninja rebuilds them. The
+# lifted code is regenerated above, so only the runtime and the port's own sources are touched.
+$built = if (Test-Path $stamp) { (Get-Content $stamp -TotalCount 1).Trim() } else { "" }
+if ($built -ne $version -and (Test-Path $b)) {
+    $now = Get-Date
+    foreach ($d in @("ps3recomp", "src")) {
+        Get-ChildItem (Join-Path $Root $d) -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in ".c", ".cpp", ".cc", ".h", ".hpp", ".inc", ".inl", ".txt", ".cmake", ".rc", ".hlsl" } |
+            ForEach-Object { try { $_.LastWriteTime = $now } catch {} }
+    }
+}
 Remove-Item $stamp -ErrorAction SilentlyContinue
 # Files dated in the future (installed by 0.1.1 west of UTC+1, or copied from a PC with a clock
 # ahead) make ninja regenerate build.ninja forever: "still dirty after 100 tries". Date them now.

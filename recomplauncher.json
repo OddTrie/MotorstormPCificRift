@@ -93,11 +93,12 @@
     },
     {
       "id": "shadows", "label": "Shadows", "group": "Graphics",
-      "help": "Shadow sharpness and distance. Lower runs faster on a Steam Deck.",
+      "help": "Shadow sharpness and distance. Lower runs faster on a Steam Deck. Ultra is sharper.",
       "choices": [
         { "label": "Low", "set": { "launcher/gfx_shadows": "0" } },
         { "label": "Medium", "set": { "launcher/gfx_shadows": "1" } },
-        { "label": "High", "set": { "launcher/gfx_shadows": "2" } }
+        { "label": "High", "set": { "launcher/gfx_shadows": "2" } },
+        { "label": "Ultra", "set": { "launcher/gfx_shadows": "3" } }
       ],
       "defaults": { "launcher/gfx_shadows": "2" }
     },

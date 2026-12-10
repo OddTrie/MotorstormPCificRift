@@ -203,7 +203,7 @@ elif [ "$MAGIC" = 7f454c46 ]; then
     ok_eboot "$DEC/EBOOT.BIN" || bad_input "This is not the European disc (BCES00129) this port is built from."
     cp "$DEC/EBOOT.BIN" "$ELF"; rm -rf "$DEC"
 elif [ "$MAGIC" != 53434500 ]; then
-    bad_input "$BIN is not a PS3 executable (it starts with neither SCE nor ELF): the disc dump is damaged or incomplete. Dump the disc again."
+    bad_input "$BIN is not readable as a PS3 executable. Most often the disc image is still encrypted (Redump .iso dumps are): decrypt the .iso with its disc key (the .dkey from the same dump) and pick the decrypted .iso. Otherwise the dump is damaged or incomplete: dump the disc again."
 else
     # The SELF's app info says what kind of executable it is: type 8 is a PSN (NPDRM) one, which
     # needs a license key RPCS3 asks for on a console nobody sees.
@@ -276,6 +276,14 @@ fi
 # Linux builds are the Steam Deck's, where it is worth a few percent; it is what Deck tests measure.
 FPN=(-DPORT_SPU_FP_NATIVE=ON -DPORT_SPU_FP_NATIVE_TASKS=ON -DPORT_SPU_FP_NATIVE_SOUND=OFF)
 step "Configuring the build ($JOBS jobs, AVX2 $AVX)" 26
+# An update builds on the old build folder with the release's own file dates, which can be older
+# than the last build's objects: ninja then links a stale object (GitHub #14). When the last
+# finished build was another version, date the shipped sources now (the lifted code is regenerated).
+if [ -d "$B" ] && [ "$( [ -f "$STAMP" ] && head -n1 "$STAMP")" != "$VERSION" ]; then
+    find "$ROOT/ps3recomp" "$ROOT/src" -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.cc' -o -name '*.h' \
+        -o -name '*.hpp' -o -name '*.inc' -o -name '*.inl' -o -name '*.txt' -o -name '*.cmake' -o -name '*.rc' \
+        -o -name '*.hlsl' \) -exec touch {} + 2>/dev/null || true
+fi
 rm -f "$STAMP"
 CFG=(-S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port
     "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY"

@@ -2,7 +2,7 @@
 # The install folder mirrors the repo root (the launcher finds it by tools\play60.ps1).
 # The player's PC rebuilds recompiled\ and spu\ from their own EBOOT (installer\common\regen_*.py).
 #
-#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.7
+#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.8
 $ErrorActionPreference = "Stop"
 
 function Copy-Tree([string]$from, [string]$to, [string[]]$xd = @(), [string[]]$xf = @()) {
@@ -26,9 +26,9 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
     # Backups and logs from development.
     $jf = "*.bak*", "*.pre?*", "*.orig", "*.log", "*.err", "*.mixbak", "*.diff", "*.patch", "build_log.txt"
     # Not finished, so not shipped: the trainer (its cheats do not work yet), the custom track (and the tools only it uses) and low_cpu_ai.
-    $wipMods = "example_trainer", "example_custom_track", "low_cpu_ai"
+    $wipMods = "example_trainer", "example_custom_track", "low_cpu_ai", "test_cam_noshake", "test_poslog"
     $wipTools = "navonline.ps1", "rpk_surface.py", "rpk_props.py", "track_logic.py",
-        "track_audio.py", "ppu_promote.py", "spu_promote.py", "scan_boost.py", "memscan.py"
+        "track_audio.py", "ppu_promote.py", "spu_promote.py", "scan_boost.py", "memscan.py", "deck_order.py"
     Copy-Tree "$repo\src" "$Stage\src" $junk $jf
     Copy-Tree "$repo\third_party" "$Stage\third_party" $junk
     Copy-Tree "$repo\assets" "$Stage\assets" $junk ($jf + "cut*.py", "tag*.py", "recomp_logo_v*.png")

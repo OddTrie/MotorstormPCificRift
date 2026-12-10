@@ -1011,7 +1011,7 @@ static void wheel_settings()
 enum { ID_G_OK = 500, ID_G_CANCEL, ID_G_DEFAULTS, ID_G_FIRST };
 struct GfxRow { const wchar_t* label; const wchar_t* key; int def; int nopt; const wchar_t* opts[4]; const wchar_t* hint; };
 static const GfxRow kGfx[] = {
-    { L"Shadows", L"gfx_shadows", 2, 3, { L"Low", L"Medium", L"High" }, L"Lower runs faster on a Steam Deck." },
+    { L"Shadows", L"gfx_shadows", 2, 4, { L"Low", L"Medium", L"High", L"Ultra" }, L"Lower runs faster on a Steam Deck. Ultra is sharper." },
     { L"Effects", L"gfx_effects", 2, 3, { L"Low", L"Medium", L"High" }, L"Smoke, dust, mud spray and rain." },
     { L"Detail distance", L"gfx_detail", 2, 4, { L"Low", L"Medium", L"High", L"Ultra" }, L"Ultra needs a fast CPU." },
     { L"Motion blur", L"gfx_motion_blur", 1, 2, { L"Off", L"On" }, L"Blur at high speed." },
@@ -1434,7 +1434,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     AdjustWindowRectEx(&r, style, FALSE, 0);
     int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;   /* shrunk to fit: centre it, or the default spot can still clip it */
     if (fit < 1) { wx = wa.left + ((wa.right - wa.left) - (r.right - r.left)) / 2; wy = wa.top + ((wa.bottom - wa.top) - (r.bottom - r.top)) / 2; }
-    HWND h = CreateWindowExW(0, wc.lpszClassName, L"PCific Rift Recomp", style, wx, wy,
+    /* The version in the title (version.txt, written by the installer), so a player can tell which one they have. */
+    wstring title = L"PCific Rift Recomp";
+    { auto v = read_lines(g_root + L"\\version.txt"); if (!v.empty() && !trim(v[0]).empty()) title += L"  " + W(trim(v[0])); }
+    HWND h = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, wx, wy,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, show);
     MSG m;

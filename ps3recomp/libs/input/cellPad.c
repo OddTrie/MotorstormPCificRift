@@ -290,6 +290,7 @@ volatile int cellPad_host_keyboard_suppressed = 0;
 
 /* What is on screen, from the game (CELLPAD_UI_*). NULL: always driving. */
 int (*volatile cellPad_host_ui_state)(void) = 0;
+int (*volatile cellPad_host_in_race)(void) = 0;
 
 /* A host menu over the game: gets port 0's digital buttons (DIGITAL1 |
  * DIGITAL2 << 8) on each poll. Nonzero = the game sees a neutral pad. */
@@ -354,6 +355,11 @@ static u16 pad_menu_keys(u16 btns, u16 pad_btns)
     const int ui = cellPad_host_ui_state();
     const int paused = ui == CELLPAD_UI_PAUSED;
     const int host = ui == CELLPAD_UI_HOST;
+    /* GitHub #19: a player's W stopped accelerating after the first race while
+     * other keys worked -- the menu/pause state stuck in a way not reproduced
+     * here. In a race event, on its results and pause screens, W/S also press
+     * R2/L2, which those screens ignore, so a stuck state still drives. */
+    const int race = !host && cellPad_host_in_race && cellPad_host_in_race();
     if (paused && !was_paused) depth = 0;
     /* The Cross that opened the port's page counted as a level. Presses in
      * the page do not count, so closing it takes that level off. */
@@ -365,6 +371,7 @@ static u16 pad_menu_keys(u16 btns, u16 pad_btns)
         if (!down) held[i] = 0;
         else if (!held[i]) {
             held[i] = ui == CELLPAD_UI_DRIVING ? drive[i] : menu[i];
+            if (i < 2 && race && ui != CELLPAD_UI_DRIVING) held[i] |= drive[i];
             if (i == 2 && paused && depth == 0) held[i] = CELL_PAD_CTRL_START;
         } else if (i < 2 && ui == CELLPAD_UI_DRIVING) held[i] = drive[i];
         if (down && !pad_kb_down(other[i])) btns &= (u16)~drive[i];

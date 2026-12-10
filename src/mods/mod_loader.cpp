@@ -560,7 +560,7 @@ static void gfx_load()
         const int v = e && *e ? atoi(e) : ini[0] ? (int)GetPrivateProfileIntA("launcher", key, def, ini) : def;
         return std::clamp(v, lo, hi);
     };
-    g_gfx.shadows = get("gfx_shadows", "MS_GFX_SHADOWS", 2, 0, 2);
+    g_gfx.shadows = get("gfx_shadows", "MS_GFX_SHADOWS", 2, 0, 3);
     g_gfx.effects = get("gfx_effects", "MS_GFX_EFFECTS", 2, 0, 2);
     g_gfx.detail  = get("gfx_detail", "MS_GFX_DETAIL", 2, 0, 3);
     g_gfx.blur    = get("gfx_motion_blur", "MS_GFX_MOTION_BLUR", 1, 0, 1);
@@ -611,6 +611,14 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
             size_t b, e; group = find_attr("name", b, e) ? tag.substr(b, e - b) : "";
         } else if (name == "General") {
             if (!g_gfx.blur) set("enableMotionBlur", "false");
+        } else if (name == "Shadows" && g_gfx.shadows > 2) {
+            /* Ultra: twice the shadow map resolution (1024x2048 -> 2048x4096 in a
+             * one-player race, checked with SHADOW_SIZE_LOG=1), sharper edges;
+             * splits and fade distance stay. MS_GFX_SHADOW_SCALE (test) overrides
+             * the factor. */
+            double f = 2.0;
+            if (const char* e = getenv("MS_GFX_SHADOW_SCALE"); e && *e) f = atof(e);
+            scale("shadowMapScale", f);
         } else if (name == "Shadows" && g_gfx.shadows < 2) {
             const bool low = g_gfx.shadows == 0;
             double n;

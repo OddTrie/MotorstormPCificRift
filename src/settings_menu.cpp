@@ -69,7 +69,7 @@ static Setting g_set[S_COUNT] = {
     { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 1, 4, 1, 1, false, 0, 0 },
     { "fullscreen", "Fullscreen", "Fills the screen the game is on.", 0, 1, 1, 0, true, 0, 0 },
     /* Graphics: read by the mod loader at boot (src/mods/mod_loader.cpp, gfx_*). High is the game's own. */
-    { "gfx_shadows", "Shadows", "Shadow sharpness and distance. Lower runs faster on a Steam Deck.", 0, 2, 1, 2, false, 0, 0 },
+    { "gfx_shadows", "Shadows", "Shadow sharpness and distance. Lower is faster; Ultra is sharpest.", 0, 3, 1, 2, false, 0, 0 },
     { "gfx_effects", "Effects", "Smoke, dust, mud spray and rain. Lower runs faster on a Steam Deck.", 0, 2, 1, 2, false, 0, 0 },
     { "gfx_detail", "Detail distance", "How far objects keep their detail. Ultra needs a fast CPU.", 0, 3, 1, 2, false, 0, 0 },
     { "gfx_motion_blur", "Motion blur", "Blur at high speed.", 0, 1, 1, 1, false, 0, 0 },
@@ -299,6 +299,8 @@ static int menu_input(unsigned btn)
     return 1;
 }
 
+static char g_game_version[40];   /* "Version 0.1.8", from version.txt next to launcher.ini (the installer writes it) */
+
 /* ---- drawing (render thread) ---- */
 static HDC g_dc; static HBITMAP g_bmp; static uint32_t* g_px; static int g_w, g_h; static unsigned g_drawn;
 static void paint(int w, int h)
@@ -340,8 +342,8 @@ static void paint(int w, int h)
         text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, v.c_str(), DT_RIGHT);
     }
     SelectObject(g_dc, small_);
-    char pos[48];
-    snprintf(pos, sizeof pos, "%d / %d", g_sel + 1, R_COUNT);
+    char pos[96];   /* "Version 0.1.8   3 / 12": the version shares the row counter's corner */
+    snprintf(pos, sizeof pos, "%s%s%d / %d", g_game_version, g_game_version[0] ? "   " : "", g_sel + 1, R_COUNT);
     text(w / 2, 3 * u, w - 5 * u, 13 * u, dim, pos, DT_RIGHT);
     SelectObject(g_dc, small_);
     const char* help = g_sel == R_NAME
@@ -626,6 +628,14 @@ extern "C" void settings_menu_init()
     const char* off = getenv("MS_SETTINGS_MENU");
     if (off && *off == '0') return;
     if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
+    if (FILE* vf = fopen("version.txt", "r")) {
+        char v[32] = "";
+        if (fgets(v, sizeof v, vf)) {
+            v[strcspn(v, "\r\n \t")] = 0;
+            if (v[0]) snprintf(g_game_version, sizeof g_game_version, "Version %s", v);
+        }
+        fclose(vf);
+    }
     static const char* const env[S_COUNT] = { "MOTORSTORM_FPS", "RSX_RES_SCALE", "PS3_FULLSCREEN",
                                               "MS_GFX_SHADOWS", "MS_GFX_EFFECTS", "MS_GFX_DETAIL",
                                               "MS_GFX_MOTION_BLUR", "MS_GFX_DEBRIS",
