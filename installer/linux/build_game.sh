@@ -146,10 +146,35 @@ if [ -d "$COPY/PS3_GAME/USRDIR" ]; then
 elif [ -f "$DISC" ]; then
     # Only PS3_GAME (the game's data) is kept. PS3_UPDATE (Sony's console firmware) is skipped.
     step "Copying the game data out of the disc image" 1
+    # A disc image has "CD001" at byte 32769. Anything else (a .7z/.zip/.rar renamed to .iso,
+    # or a download that stopped early) fails later with a confusing extractor error.
+    if [ "$(dd if="$DISC" bs=1 skip=32769 count=5 2>/dev/null)" != CD001 ]; then
+        kind=""
+        case "$(head -c 6 "$DISC" | od -An -tx1 | tr -d ' \n')" in
+            377abcaf271c*) kind="a 7-Zip archive (.7z)";;
+            fd377a585a00*) kind="an xz archive (.xz)";;
+            504b0304*) kind="a zip archive";;
+            52617221*) kind="a RAR archive";;
+        esac
+        if [ -n "$kind" ]; then
+            bad_input "$(basename "$DISC") is $kind, not a disc image. Extract it first, then pick the .iso inside."
+        fi
+        bad_input "$(basename "$DISC") is not a disc image (.iso), or it is incomplete ($(stat -c %s "$DISC") bytes). Check the download or make the image again."
+    fi
+    # Read the ISO 9660 tree directly first. bsdtar guesses the format from the first bytes, and
+    # a PS3 image whose region table starts 00 00 00 01/02/04 looks like an LZMA stream to it
+    # ("Lzma library error: Corrupted input data"), so it is only a fallback.
     rm -rf "$COPY.tmp"; mkdir -p "$COPY.tmp"
-    if need bsdtar >/dev/null; then bsdtar -xf "$DISC" -C "$COPY.tmp" PS3_GAME
-    elif need 7z >/dev/null; then 7z x -y "-o$COPY.tmp" "$DISC" "PS3_GAME" -r >/dev/null
-    else "$PY" -I "$PYT" iso "$DISC" "$COPY.tmp" PS3_GAME; fi
+    ok=0
+    "$PY" -I "$PYT" iso "$DISC" "$COPY.tmp" PS3_GAME && ok=1
+    if [ $ok = 0 ] && need bsdtar >/dev/null; then
+        rm -rf "$COPY.tmp"; mkdir -p "$COPY.tmp"
+        bsdtar -xf "$DISC" -C "$COPY.tmp" PS3_GAME && ok=1
+    fi
+    if [ $ok = 0 ] && need 7z >/dev/null; then
+        rm -rf "$COPY.tmp"; mkdir -p "$COPY.tmp"
+        7z x -y "-o$COPY.tmp" "$DISC" "PS3_GAME" -r >/dev/null || true
+    fi
     [ -d "$COPY.tmp/PS3_GAME/USRDIR" ] || bad_input "The .iso holds no PS3_GAME folder. It must be a decrypted image."
     rm -rf "$COPY"; mv "$COPY.tmp" "$COPY"
     echo "The game data is now in $COPY. You can delete $DISC to get the space back."

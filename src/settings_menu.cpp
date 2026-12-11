@@ -299,7 +299,7 @@ static int menu_input(unsigned btn)
     return 1;
 }
 
-static char g_game_version[40];   /* "Version 0.1.8", from version.txt next to launcher.ini (the installer writes it) */
+static char g_game_version[40];   /* "Version 0.1.9", from version.txt next to launcher.ini (the installer writes it) */
 
 /* ---- drawing (render thread) ---- */
 static HDC g_dc; static HBITMAP g_bmp; static uint32_t* g_px; static int g_w, g_h; static unsigned g_drawn;
@@ -342,7 +342,7 @@ static void paint(int w, int h)
         text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, v.c_str(), DT_RIGHT);
     }
     SelectObject(g_dc, small_);
-    char pos[96];   /* "Version 0.1.8   3 / 12": the version shares the row counter's corner */
+    char pos[96];   /* "Version 0.1.9   3 / 12": the version shares the row counter's corner */
     snprintf(pos, sizeof pos, "%s%s%d / %d", g_game_version, g_game_version[0] ? "   " : "", g_sel + 1, R_COUNT);
     text(w / 2, 3 * u, w - 5 * u, 13 * u, dim, pos, DT_RIGHT);
     SelectObject(g_dc, small_);

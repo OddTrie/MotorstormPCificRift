@@ -119,13 +119,28 @@ uint8_t* vm_base = nullptr;
 #ifdef _WIN32
 void settings_menu_init();                    /* settings_menu.cpp */
 int settings_menu_is_open();
+/* GitHub #19: a Festival event started from the Festival page right after the
+ * first event's results races with the mode word still 3, so W stayed d-pad Up
+ * for the whole race. A race is also on while the game reads the player's
+ * driving controls (autopilot.cpp hooks those reads), and stays on while paused. */
+extern "C" unsigned long long ms_drive_poll_ms(void);
+static int ms_race_on(uint32_t mode)
+{
+    if (mode == 4) return 1;
+    static volatile int latch;
+    const unsigned long long t = ms_drive_poll_ms();
+    if (t && GetTickCount64() - t < 500) { latch = 1; return 1; }
+    if (latch && !*(const volatile uint8_t*)(vm_base + 0x010D581Du)) return 1;   /* paused mid-race */
+    latch = 0;
+    return 0;
+}
 static int ms_ui_state(void)
 {
     if (!vm_base) return CELLPAD_UI_DRIVING;
     if (settings_menu_is_open()) return CELLPAD_UI_HOST;
     const volatile uint8_t* m = vm_base + 0x01270000u;
     const uint32_t mode = (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
-    if (mode != 4) return CELLPAD_UI_MENU;
+    if (!ms_race_on(mode)) return CELLPAD_UI_MENU;
     if (!*(const volatile uint8_t*)(vm_base + 0x010D581Du)) return CELLPAD_UI_PAUSED;
     if (*(const volatile uint8_t*)(vm_base + 0x0123FD92u)) return CELLPAD_UI_MENU;
     return CELLPAD_UI_DRIVING;
@@ -135,7 +150,7 @@ static int ms_in_race(void)
 {
     if (!vm_base || settings_menu_is_open()) return 0;
     const volatile uint8_t* m = vm_base + 0x01270000u;
-    return ((uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3]) == 4;
+    return ms_race_on((uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3]);
 }
 #endif
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */

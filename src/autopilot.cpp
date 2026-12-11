@@ -25,6 +25,10 @@ extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 static uint32_t g_anchor, g_gen, g_done_gen, g_r7, g_r2, g_pre5, g_pre6; static int g_have_pre;
 static double g_dt;
 static uint32_t g_player_comp;
+static volatile ULONGLONG g_drive_poll_ms;
+/* When the game last read the local player's driving controls (0 = never):
+ * a race is on, whatever the front-end mode word says (main.cpp, GitHub #19). */
+extern "C" unsigned long long ms_drive_poll_ms(void) { return g_drive_poll_ms; }
 
 static int ap_on()
 {
@@ -76,6 +80,7 @@ extern "C" int ms_autopilot_axis(ppu_context* ctx, int slot)
     const uint32_t ai = vm_read32(comp + 0x1FAC);
     if (ai != comp + 0x1FC0u) return 0;
     g_player_comp = comp;   /* kept with the autopilot off too: ms_player_competitor */
+    g_drive_poll_ms = GetTickCount64();   /* the game is reading the player's driving controls */
     if (!ap_on()) {
         if (!cellPad_wheel_active()) return 0;
         if (slot == 0) wheel_track_speed(comp);

@@ -989,14 +989,39 @@ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
     return CELL_OK;
 }
 
+static double spurs_now_ms(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+    return (double)q.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
 s32 cellSpursJoinTaskset(CellSpursTaskset* taskset)
 {
+    const u32 ts_ea = (u32)(uintptr_t)taskset;
     taskset = GUEST_PTR(taskset, CellSpursTaskset*);
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
-    printf("[cellSpurs] JoinTaskset()\n");
-    /* In a full implementation, wait for all tasks to complete */
+    /* Wait for the taskset's tasks to finish, as lv2 does: a title may reuse
+     * the taskset's memory as soon as Join returns (Bink does, every movie),
+     * and a task still running there corrupts its successor. Capped so a task
+     * that never exits cannot hang the caller; SPURS_JOIN_WAIT_MS=0 restores
+     * the old immediate return. */
+    static int s_cap = -1;
+    if (s_cap < 0) { const char* e = getenv("SPURS_JOIN_WAIT_MS"); s_cap = e ? atoi(e) : 2000; }
+    extern int spu_taskset_join_wait(uint32_t taskset_ea, unsigned timeout_ms);
+    extern int spu_taskset_jobs_alive(uint32_t taskset_ea);
+    const int alive = spu_taskset_jobs_alive(ts_ea);
+    const double t0 = spurs_now_ms();
+    const int left = s_cap > 0 && alive ? spu_taskset_join_wait(ts_ea, (unsigned)s_cap) : alive;
+    const double waited = spurs_now_ms() - t0;
+    printf("[cellSpurs] JoinTaskset(0x%08X) %d task job(s) alive, waited %.2f ms%s\n", ts_ea, alive, waited,
+           left ? " -- still running, returning anyway" : "");
     return CELL_OK;
 }
 

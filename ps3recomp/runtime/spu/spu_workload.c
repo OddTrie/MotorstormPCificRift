@@ -569,6 +569,48 @@ void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
     spu_taskset_mark(taskset_ea, t, 1);
 }
 
+/* Host jobs alive per taskset: counted from dispatch until the job's host
+ * thread is completely done with it (LS slot released). cellSpursJoinTaskset
+ * waits on this. Bink rebuilds its taskset at the same address with the same
+ * context buffer for every movie, right after Shutdown+Join; when Join did not
+ * wait, a slow CPU still had the old movie's task running, and its exit
+ * cleared the new task's ready/enabled bits in the reused taskset (and it held
+ * the shared LS slot): the new task never ran and the main thread waited for
+ * its first frame forever (GitHub #8, freeze on the Garage screens). */
+#define TS_JOBS 16
+static struct { uint32_t ea; volatile LONG n; } s_ts_jobs[TS_JOBS];
+static void spu_ts_jobs_add(uint32_t ea, LONG d)
+{
+    if (!ea) return;
+    const int held = s_ts_held;   /* a task exit starting the next task already holds it */
+    if (!held) ts_lock();
+    int k = -1;
+    for (int i = 0; i < TS_JOBS; i++) if (s_ts_jobs[i].ea == ea) { k = i; break; }
+    if (k < 0 && d > 0)
+        for (int i = 0; i < TS_JOBS; i++) if (!s_ts_jobs[i].ea || !s_ts_jobs[i].n) { k = i; s_ts_jobs[i].ea = ea; s_ts_jobs[i].n = 0; break; }
+    if (k >= 0) { s_ts_jobs[k].n += d; if (s_ts_jobs[k].n < 0) s_ts_jobs[k].n = 0; }
+    if (!held) ts_unlock();
+}
+static LONG spu_ts_jobs_get(uint32_t ea)
+{
+    LONG n = 0;
+    const int held = s_ts_held;
+    if (!held) ts_lock();
+    for (int i = 0; i < TS_JOBS; i++) if (s_ts_jobs[i].ea == ea) { n = s_ts_jobs[i].n; break; }
+    if (!held) ts_unlock();
+    return n;
+}
+int spu_taskset_jobs_alive(uint32_t taskset_ea) { return (int)spu_ts_jobs_get(taskset_ea); }
+/* Wait up to timeout_ms for every host job of the taskset to finish; returns
+ * how many are still alive (0 = joined). */
+int spu_taskset_join_wait(uint32_t taskset_ea, unsigned timeout_ms)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    LONG n;
+    while ((n = spu_ts_jobs_get(taskset_ea)) > 0 && GetTickCount64() - t0 < timeout_ms) Sleep(1);
+    return (int)n;
+}
+
 /* CellSpursTaskset2 keeps a 16-byte task_exit_code[128] at +0x1980 that the
      * SPU-side join reads: byte 14 must be 0 (non-zero reads as ESRCH), byte 15 low nibble =
      * state (2 = exited, 4 = joined), exit code at +8. The SPURS kernel writes
@@ -770,6 +812,7 @@ static void spu_async_run(spu_async_job* j)
                 fprintf(stderr, "[cri] taskset policy RETURNED rc=%d\n", prc);
                 fflush(stderr);
                 if (ls_owned) free(ls);
+                spu_ts_jobs_add(j->taskset_ea, -1);
                 free(j); return;
             }
             /* YDKJ HLE cri-task path (image 22, cri_mpvps3spurs.elf): the real
@@ -1067,6 +1110,7 @@ static void spu_async_run(spu_async_job* j)
         pthread_mutex_unlock(&ts_slot->lock);
 #endif
     }
+    spu_ts_jobs_add(j->taskset_ea, -1);
     free(j);
 }
 
@@ -1812,6 +1856,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * tasks that made both run task 1's descriptor. */
     { extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
       j->taskset_ea = g_ydkj_real_taskset_ea; j->taskid = g_ydkj_real_taskid; }
+    spu_ts_jobs_add(j->taskset_ea, 1);
     /* Mark the task running NOW, not when its thread starts: in that gap another
      * task's exit saw it ready-but-not-running and started it a second time
      * (Twisted Metal's level-load inflate tasks each ran twice, concurrently). */
@@ -1871,7 +1916,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     if (spu_pool_enabled() && j->image_id != 22 && spu_pool_submit(j)) return 1;
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!th) { free(j); return 0; }
+    if (!th) { spu_ts_jobs_add(j->taskset_ea, -1); free(j); return 0; }
     CloseHandle(th);   /* detached */
 #else
     /* Same 256 MB reservation, for the same reason: pthread stacks are
@@ -1890,7 +1935,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * beats never dispatching at all. */
     if (prc != 0)
         prc = pthread_create(&th, NULL, spu_async_thread, j);
-    if (prc != 0) { free(j); return 0; }
+    if (prc != 0) { spu_ts_jobs_add(j->taskset_ea, -1); free(j); return 0; }
     pthread_detach(th);
 #endif
     return 1;
