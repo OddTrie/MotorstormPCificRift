@@ -458,6 +458,103 @@ static void save_or_warn()
 }
 
 /* ---------------------------------------------------------------- processes */
+/* Windows PowerShell by full path. CreateProcess finds a bare powershell.exe only through PATH,
+ * and some PCs have WindowsPowerShell\v1.0 missing from it (GitHub #18: "Could not start"). */
+static wstring powershell_exe()
+{
+    wchar_t sys[MAX_PATH];
+    const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (n && n < MAX_PATH) {
+        const wstring p = wstring(sys) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return L"\"" + p + L"\"";
+    }
+    return L"powershell.exe";
+}
+
+/* ---------------------------------------------------------------- Linux (Proton/Wine) */
+/* On Linux the launcher runs under Proton, which cannot start Linux programs for it (CreateProcess
+ * on a Linux binary reports success and runs nothing). installer/linux/launch.sh --launcher runs a
+ * small helper next to it instead: the launcher drops a request file in launcher_ipc\, the helper
+ * runs it (build_game.sh, a mod's build script, the game, xdg-open) and writes the output and the
+ * exit code back, which the launcher shows in its log as it does on Windows. */
+static bool g_wine = false;
+
+/* Z:\home\me\x -> /home/me/x (Wine maps the Linux root to Z:). */
+static wstring unix_path(const wstring& p)
+{
+    if (p.size() < 3 || towupper(p[0]) != L'Z' || p[1] != L':') return L"";
+    wstring u = p.substr(2);
+    for (auto& c : u) if (c == L'\\') c = L'/';
+    return u.empty() ? L"/" : u;
+}
+
+static bool write_utf8(const wstring& path, const string& text)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0; const BOOL ok = WriteFile(f, text.data(), (DWORD)text.size(), &n, nullptr);
+    CloseHandle(f);
+    return ok && n == text.size();
+}
+
+/* Run verb (build | mod | play | open) with arg through the helper; its output goes to the log
+ * unless quiet. Returns the exit code, or -1 when no helper answers. */
+static DWORD run_unix(const wstring& verb, const wstring& arg, bool quiet = false)
+{
+    const wstring dir = g_root + L"\\launcher_ipc";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    static LONG seq;
+    const wstring id = std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(InterlockedIncrement(&seq));
+    const wstring req = dir + L"\\req-" + id + L".txt", out = dir + L"\\out-" + id + L".txt", done = dir + L"\\done-" + id + L".txt";
+    if (!write_utf8(req + L".tmp", U(verb) + "\t" + U(arg) + "\n") || !MoveFileExW((req + L".tmp").c_str(), req.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        post_log(L"Could not write a request to " + dir + L"\r\n");
+        return (DWORD)-1;
+    }
+    const ULONGLONG t0 = GetTickCount64();
+    ULONGLONG pos = 0; string pending;
+    for (;;) {
+        const bool finished = is_file(done);
+        HANDLE f = CreateFileW(out.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER li; li.QuadPart = (LONGLONG)pos; SetFilePointerEx(f, li, nullptr, FILE_BEGIN);
+            char buf[4096]; DWORD n;
+            while (ReadFile(f, buf, sizeof buf, &n, nullptr) && n) { pending.append(buf, n); pos += n; }
+            CloseHandle(f);
+            const size_t e = pending.rfind('\n');
+            if (e != string::npos && !quiet) {
+                wstring w;
+                for (wchar_t ch : W(pending.substr(0, e + 1))) { if (ch == L'\r') continue; if (ch == L'\n') w += L'\r'; w += ch; }
+                post_log(w);
+            }
+            if (e != string::npos) pending.erase(0, e + 1);
+        }
+        if (finished) break;
+        /* The helper takes a request within a second; still there after 10 s means no helper. */
+        if (GetTickCount64() - t0 > 10000 && is_file(req)) {
+            DeleteFileW(req.c_str());
+            post_log(L"Nothing answered the request. Start the launcher with installer/linux/launch.sh --launcher\r\n"
+                     L"(the MotorStorm PCific Rift Launcher menu entry does).\r\n");
+            return (DWORD)-1;
+        }
+        Sleep(200);
+    }
+    if (!pending.empty() && !quiet) post_log(W(pending) + L"\r\n");
+    DWORD code = 1;
+    { auto l = read_lines(done); if (!l.empty()) code = (DWORD)atoi(trim(l[0]).c_str()); }
+    DeleteFileW(out.c_str()); DeleteFileW(done.c_str());
+    return code;
+}
+
+/* Open a folder, file or web page: Windows' shell, or xdg-open on Linux. */
+static void open_path(HWND h, const wstring& target)
+{
+    if (!g_wine) { ShellExecuteW(h, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL); return; }
+    const wstring u = target.compare(0, 8, L"https://") == 0 ? target : unix_path(target);
+    if (u.empty()) return;
+    CloseHandle(CreateThread(nullptr, 0, [](LPVOID a) -> DWORD {
+        wstring* t = (wstring*)a; run_unix(L"open", *t, true); delete t; return 0; }, new wstring(u), 0, nullptr));
+}
+
 /* Run cmd in dir with no window, sending its output to the log. Returns the exit code. */
 static DWORD run_logged(const wstring& cmd, const wstring& dir)
 {
@@ -474,7 +571,12 @@ static DWORD run_logged(const wstring& cmd, const wstring& dir)
     wstring c = cmd;
     BOOL ok = CreateProcessW(nullptr, &c[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
     CloseHandle(wr); CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); post_log(L"Could not start: " + cmd + L"\r\n"); return (DWORD)-1; }
+    if (!ok) {
+        const DWORD err = GetLastError();
+        CloseHandle(rd);
+        post_log(L"Could not start: " + cmd + L"\r\n   Windows error " + std::to_wstring(err) + L"\r\n");
+        return (DWORD)-1;
+    }
     string pending; char buf[4096]; DWORD n;
     while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n) {
         pending.append(buf, n);
@@ -510,13 +612,13 @@ struct BuildJob { std::vector<std::pair<wstring, wstring>> steps; bool then_play
 static DWORD WINAPI build_thread(LPVOID arg)
 {
     BuildJob* job = (BuildJob*)arg;
-    wstring py = find_python();
+    wstring py = g_wine ? L"python3" : find_python();
     bool ok = !py.empty();
     if (!ok) post_log(L"Python 3 was not found on PATH. Install it from python.org to build mods.\r\n");
     for (auto& s : job->steps) {
         if (!ok) break;
         post_log(L"\r\n== Building " + s.first + L"\r\n");
-        DWORD code = run_logged(py + L" -u \"" + s.second + L"\"", g_root);
+        DWORD code = g_wine ? run_unix(L"mod", unix_path(s.second)) : run_logged(py + L" -u \"" + s.second + L"\"", g_root);
         if (code != 0) { post_log(L"== " + s.first + L" failed (exit code " + std::to_wstring((int)code) + L")\r\n"); ok = false; }
         else post_log(L"== " + s.first + L" done\r\n");
     }
@@ -528,7 +630,24 @@ static DWORD WINAPI build_thread(LPVOID arg)
 static void start_builds(const std::vector<int>& mods, bool then_play)
 {
     BuildJob* job = new BuildJob{{}, then_play};
-    for (int i : mods) job->steps.push_back({W(g_mods[i].id), g_mods[i].dir + L"\\" + g_mods[i].build_script});
+    /* A build script that reads another mod's output names that mod (example_collision_check reads
+     * example_tall_palms' .rpk): build the named ones first, whatever the load order. */
+    std::vector<int> order(mods), done;
+    std::map<int, string> text;
+    for (int i : order) {
+        string t; for (auto& l : read_lines(g_mods[i].dir + L"\\" + g_mods[i].build_script)) t += l + "\n";
+        text[i] = t;
+    }
+    while (!order.empty()) {
+        size_t pick = 0;
+        for (size_t k = 0; k < order.size(); k++) {
+            bool waits = false;
+            for (int j : order) if (j != order[k] && text[order[k]].find(g_mods[j].id) != string::npos) waits = true;
+            if (!waits) { pick = k; break; }
+        }
+        done.push_back(order[pick]); order.erase(order.begin() + pick);
+    }
+    for (int i : done) job->steps.push_back({W(g_mods[i].id), g_mods[i].dir + L"\\" + g_mods[i].build_script});
     g_busy = true; update_buttons();
     set_status(L"Building...");
     CloseHandle(CreateThread(nullptr, 0, build_thread, job, 0, nullptr));
@@ -594,6 +713,14 @@ static wstring file_text(const wstring& path)
 static DWORD WINAPI game_build_thread(LPVOID)
 {
     DWORD code;
+    if (g_wine) {
+        /* build_game.sh decides itself between a full first build and an update. */
+        post_log(L"\r\n== Building the game (installer/linux/build_game.sh). The first build needs your disc and takes 30 to 90 minutes.\r\n");
+        code = run_unix(L"build", L"");
+        post_log(code == 0 ? wstring(L"== Game build done\r\n") : L"== Game build failed (exit code " + std::to_wstring((int)code) + L")\r\n");
+        PostMessageW(g_wnd, WM_APP_GAME_BUILT, code == 0, 0);
+        return 0;
+    }
     /* build\build-version.txt is written by build_game.ps1 after a finished build. When it is
        missing or names another version (an update copied over an older install), the quick
        build.cmd path is not enough: the lifted code and the build folder need the full script,
@@ -604,14 +731,14 @@ static DWORD WINAPI game_build_thread(LPVOID)
     if (!want.empty() && is_file(g_root + L"\\build\\build.ninja") && built != want) {
         post_log(L"\r\n== This build folder is from another version: running the full build (installer\\windows\\build_game.ps1).\r\n"
                  L"   It needs your disc, which Setup asked for, and takes 30 to 90 minutes.\r\n");
-        code = run_logged(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
+        code = run_logged(powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
         if (code != 0) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
     } else if (!is_file(g_root + L"\\build\\build.ninja")) {
         /* Never configured (Setup's build was skipped or failed): build.cmd only updates an existing
            build, so run the full first build, the same script as Rebuild game in the Start menu. */
         post_log(L"\r\n== The game was never built here: running the full first build (installer\\windows\\build_game.ps1).\r\n"
                  L"   It needs your disc, which Setup asked for, and takes 30 to 90 minutes.\r\n");
-        code = run_logged(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
+        code = run_logged(powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
         if (code != 0) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
     } else {
         post_log(L"\r\n== Building the game (build\\MotorStormPR.exe). This can take a long time.\r\n");
@@ -632,7 +759,8 @@ static void build_game()
 static DWORD WINAPI launch_thread(LPVOID arg)
 {
     wstring* cmd = (wstring*)arg;
-    DWORD code = run_logged(*cmd, g_root);
+    /* Linux: launch.sh reads the same launcher.ini that play() just wrote. */
+    DWORD code = g_wine ? run_unix(L"play", L"") : run_logged(*cmd, g_root);
     delete cmd;
     PostMessageW(g_wnd, WM_APP_LAUNCH_DONE, code, 0);
     return 0;
@@ -684,7 +812,7 @@ static void play()
     { const int li = (int)SendMessageW(g_lang, CB_GETCURSEL, 0, 0);
       ini_set(L"language", li > 0 && li < (int)(sizeof kLang / sizeof kLang[0]) ? kLang[li].code : L"auto"); }
     wheel_env();
-    wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
+    wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) +
                   L" -ResScale " + std::to_wstring(res) + L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
     if (!display.empty()) cmd += L" -Display " + display;
@@ -937,6 +1065,7 @@ static LRESULT CALLBACK wheel_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_W_SHOWLOG:
             if (GetFileAttributesW(wheel_log_path().c_str()) == INVALID_FILE_ATTRIBUTES)
                 MessageBoxW(h, L"No wheel log yet. It is written while the game runs with the wheel on.", L"Steering wheel", MB_OK);
+            else if (g_wine) open_path(h, wheel_log_path());
             else ShellExecuteW(h, L"open", L"explorer.exe", (L"/select,\"" + wheel_log_path() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
             return 0;
         }
@@ -1172,7 +1301,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (!v.empty()) start_builds(v, false);
             break;
         }
-        case ID_FOLDER: ShellExecuteW(h, L"open", g_mods_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case ID_FOLDER: open_path(h, g_mods_dir); break;
         case ID_FPS:
             if (HIWORD(wp) == CBN_SELCHANGE)
             {
@@ -1188,10 +1317,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_LAST_LOG: {
             wstring d = last_run_dir();
             if (d.empty()) set_status(L"No game logs yet: they appear in analysis\\play60\\ after Play.");
-            else ShellExecuteW(h, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else open_path(h, d);
             break;
         }
-        case ID_DISCORD: ShellExecuteW(h, L"open", DISCORD_URL, nullptr, nullptr, SW_SHOWNORMAL); break;
+        case ID_DISCORD: open_path(h, DISCORD_URL); break;
         }
         return 0;
     case WM_APP_LOG: { wstring* s = (wstring*)lp; log_text(*s); delete s; return 0; }
@@ -1319,7 +1448,7 @@ static wstring env(const wchar_t* n)
  *   --eboot=<EBOOT.elf>  --install-vs  --background */
 static int cli_prepare(int argc, wchar_t** argv)
 {
-    wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root +
+    wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root +
                   L"\\installer\\windows\\build_game.ps1\" -Machine -IfNeeded";
     for (int i = 1; i < argc; i++) {
         wstring a = argv[i];
@@ -1359,7 +1488,7 @@ static int cli_play()
     /* Big Picture mode is played from the couch: full screen. */
     const int fs = ini_get(L"fullscreen", L"0") == L"1" || env(L"RECOMPLAUNCHER_MODE") == L"bigpicture" ? 1 : 0;
     const wstring display = ini_get(L"display", L"");
-    wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
+    wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) + L" -ResScale " + std::to_wstring(res) +
                   L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
     if (!display.empty()) cmd += L" -Display " + display;
@@ -1370,6 +1499,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     g_root = find_root();
+    g_wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool prepare = false, play_now = false, window = false;

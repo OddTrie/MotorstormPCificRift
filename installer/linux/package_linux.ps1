@@ -4,8 +4,8 @@
 # data or keys). Running it unpacks to a temp folder and runs installer/linux/install.sh.
 # Scripts are started with bash explicitly, since Windows tar keeps no executable bits.
 #
-#   powershell -ExecutionPolicy Bypass -File package_linux.ps1 [-Version 0.1.9]
-param([string]$Version = "0.1.9")
+#   powershell -ExecutionPolicy Bypass -File package_linux.ps1 [-Version 0.1.10]
+param([string]$Version = "0.1.10")
 $ErrorActionPreference = "Stop"
 
 $installer = Resolve-Path "$PSScriptRoot\.."
@@ -15,7 +15,8 @@ $dist = Join-Path $installer "dist"
 Write-Host "== Staging $stage"
 Invoke-Stage -Stage $stage -Version $Version
 # Windows-only pieces stay out; the Windows build script stays too (harmless, small).
-Remove-Item -Force "$stage\MotorStormLauncher.exe", "$stage\play.bat" -ErrorAction SilentlyContinue
+# MotorStormLauncher.exe stays: launch.sh --launcher runs it under Proton (the Launcher menu entry).
+Remove-Item -Force "$stage\play.bat" -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$stage\installer\linux" | Out-Null
 foreach ($f in "build_game.sh", "install.sh", "launch.sh", "join_split.sh", "uninstall.sh", "xwin-toolchain.cmake", "setup.py", "pytools.py", "MotorStormPR.sh") {
     # LF line endings: bash rejects CRLF.

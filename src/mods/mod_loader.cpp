@@ -613,9 +613,12 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
             if (!g_gfx.blur) set("enableMotionBlur", "false");
         } else if (name == "Shadows" && g_gfx.shadows > 2) {
             /* Ultra: twice the shadow map resolution (1024x2048 -> 2048x4096 in a
-             * one-player race, checked with SHADOW_SIZE_LOG=1), sharper edges;
-             * splits and fade distance stay. MS_GFX_SHADOW_SCALE (test) overrides
-             * the factor. */
+             * one-player race), sharper edges; splits and fade distance stay.
+             * The game scales the cascade viewports and the shadow texture but
+             * keeps the 1024x2048 surface clip, so the renderer grows that depth
+             * surface to the sampled size (rsx_d3d12_backend.c ds_big_note,
+             * GitHub #15). Only exactly 2x is handled there. MS_GFX_SHADOW_SCALE
+             * (test) overrides the factor. */
             double f = 2.0;
             if (const char* e = getenv("MS_GFX_SHADOW_SCALE"); e && *e) f = atof(e);
             scale("shadowMapScale", f);

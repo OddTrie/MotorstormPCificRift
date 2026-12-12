@@ -3,7 +3,8 @@
 set -euo pipefail
 DEST="$(cd "$(dirname "$0")/../.." && pwd)"
 [ -f "$DEST/version.txt" ] && [ -f "$DEST/installer/linux/launch.sh" ] || { echo "Not an install folder: $DEST"; exit 1; }
-rm -f "$HOME/.local/bin/motorstorm-pr" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/motorstorm-pr.desktop"
+rm -f "$HOME/.local/bin/motorstorm-pr" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/motorstorm-pr.desktop" \
+      "${XDG_DATA_HOME:-$HOME/.local/share}/applications/motorstorm-pr-launcher.desktop"
 KEEP=0
 if [ -d "$DEST/hdd0" ]; then
     read -r -p "Delete your saves too ($DEST/hdd0)? [y/N] " r </dev/tty || r=""

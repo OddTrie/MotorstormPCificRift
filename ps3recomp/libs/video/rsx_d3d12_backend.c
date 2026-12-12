@@ -2635,6 +2635,12 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
     dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = pitch;
     src.pResource = res; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
+    if (dxgi == DXGI_FORMAT_R24G8_TYPELESS) {   /* depth plane: the device says how (a typeless copy removed the device) */
+        D3D12_RESOURCE_DESC dd; res->lpVtbl->GetDesc(res, &dd);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp; UINT nr = 0; UINT64 rsz = 0, tot = 0;
+        s_d3d.device->lpVtbl->GetCopyableFootprints(s_d3d.device, &dd, 0, 1, 0, &fp, &nr, &rsz, &tot);
+        if (tot <= (UINT64)pitch * h) dst.PlacedFootprint = fp;
+    }
     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
         /* TEXUP_DBG=1: texture uploads per second. A cache that misses every
          * draw re-uploads megabytes per frame, which is the kind of GPU work
@@ -8151,6 +8157,33 @@ static void off_ds_transition(int i, D3D12_RESOURCE_STATES to)
  * lost); a smaller one uses it as it is, so passes of two sizes sharing one
  * depth surface do not recreate it every frame. With the pool full, an entry
  * no pass bound this frame makes way. */
+/* Depth surfaces the guest samples at a larger size than it renders them with
+ * its surface clip. MotorStorm's Ultra shadows (gfx_shadows 3, shadowMapScale
+ * 2) scale the cascade viewports and the shadow texture to 2048x4096 but keep
+ * the 1024x2048 surface clip; on the RSX those viewports would overflow the
+ * surface (GitHub #15). The size a depth-compare fetch asks for is noted here,
+ * and the next frames' depth surface at that offset is made that size. */
+static struct { u32 off, w, h; } s_ds_big[4];
+static void ds_big_note(u32 off, u32 w, u32 h)
+{
+    if (!off || w > 4096 || h > 4096) return;
+    int i = 0;
+    for (; i < 4 && s_ds_big[i].off && s_ds_big[i].off != off; i++) {}
+    if (i == 4) return;
+    if (s_ds_big[i].w != w || s_ds_big[i].h != h)
+        fprintf(stderr, "[dsbig] depth 0x%08X sampled at %ux%u: rendered at that size from now on%c", off, w, h, 10);
+    s_ds_big[i].off = off; s_ds_big[i].w = w; s_ds_big[i].h = h;
+}
+static void ds_big_size(u32 off, u32* w, u32* h)
+{
+    for (int i = 0; i < 4 && s_ds_big[i].off; i++)
+        if (s_ds_big[i].off == off) {
+            if (s_ds_big[i].w > *w) *w = s_ds_big[i].w;
+            if (s_ds_big[i].h > *h) *h = s_ds_big[i].h;
+            return;
+        }
+}
+
 static int off_ds_get(u32 off, u32 w, u32 h)
 {
     if (!off || !w || !h) return off_ds_find(off);
@@ -9489,8 +9522,15 @@ static void render_frame_impl(void)
     tlw_reset();
     for (u32 _d = 0; _d < t_batch->draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &t_batch->draws[_d];
-        if (dr->is_vp && dr->rt_off)
-            off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
+        if (dr->is_vp && dr->rt_off) {
+            /* A depth-only pass into a grown depth surface (ds_big_note): its
+             * colour slot at the same offset takes the grown size too, the size
+             * the depth's colour copy uses. Two sizes re-created both every
+             * frame (10-25 ms each, Ultra shadows ran at 37 fps). */
+            u32 cw = dr->rt_w, ch = dr->rt_h;
+            if (dr->no_color && cw && ch) ds_big_size(dr->rt_off, &cw, &ch);
+            off_rt_get(dr->rt_off, cw, ch, dr->rt_fmt);
+        }
         for (int _m = 0; _m < 3; _m++)
             if (dr->is_vp && dr->rt_mrt[_m])
                 off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);
@@ -9503,7 +9543,9 @@ static void render_frame_impl(void)
           const int uses_ds = dr->is_clear ? (dr->clear_mask & 3u) != 0
                                            : ((dr->zs_key & 0x23u) != 0 || dr->no_color);
           if (dr->is_vp && dr->zeta_off && (dr->rt_off || dr->no_color) && (alls || uses_ds))
-              off_ds_get(dr->zeta_off, dr->rt_w, dr->rt_h); }
+          { u32 zw = dr->rt_w, zh = dr->rt_h;
+            if (zw && zh) ds_big_size(dr->zeta_off, &zw, &zh);
+            off_ds_get(dr->zeta_off, zw, zh); } }
         for (int _u = 0; _u < NTEX; _u++) dr->tex_ds[_u] = dr->tex_shz[_u] = -1;   /* set below for draws */
     }
     const double _ea3 = perf_on() ? perf_now() : 0.0;
@@ -9713,6 +9755,9 @@ static void render_frame_impl(void)
              * the FP does the comparison (dr_shadow). */
             if (_shk && _u < 16 && _shd[_u].enabled == 1) {
                 const int zds = off_ds_find(dr->tex[_u].raw);
+                if (zds >= 0 && (dr->tex[_u].w > s_d3d.off_ds[zds].w || dr->tex[_u].h > s_d3d.off_ds[zds].h) &&
+                    dr->tex[_u].w == 2 * s_d3d.off_ds[zds].w && dr->tex[_u].h == 2 * s_d3d.off_ds[zds].h)
+                    ds_big_note(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h);
                 { static int sl = -1; static u32 seen[64]; static int ns = 0;
                   if (sl < 0) { const char* e = getenv("SHADOWLOG"); sl = e ? atoi(e) : 0; }
                   int known = 0;
@@ -10556,12 +10601,13 @@ static void render_frame_impl(void)
                              * "torn paper" shapes. Other partial clears are
                              * done whole and logged. */
                             const int _part = dr->sc_x > 0 || dr->sc_y > 0 || x1 < zw || y1 < zh;
-                            if (_part && !(zw == 1024 && zh == 2048)) {
+                            const int _atlas = (zw == 1024 && zh == 2048) || (zw == 2048 && zh == 4096);   /* 4096: Ultra shadows */
+                            if (_part && !_atlas) {
                                 static int _lo = 0; if (PS3_LOG_FIRST(_lo, 24))
                                     fprintf(stderr, "[CLEARSC] full clear z=0x%08X %ux%u (scissor %u,%u..%u,%u)%c",
                                             dr->zeta_off, zw, zh, dr->sc_x, dr->sc_y, x1, y1, 10);
                             }
-                            if (_part && zw == 1024 && zh == 2048 && dr->sc_x == 0 && x1 == zw && y1 > dr->sc_y) {
+                            if (_part && _atlas && dr->sc_x == 0 && x1 == zw && y1 > dr->sc_y) {
                                 _cr.left = (LONG)(dr->sc_x * RS); _cr.top = (LONG)(dr->sc_y * RS);
                                 _cr.right = (LONG)(x1 * RS); _cr.bottom = (LONG)(y1 * RS);
                                 _nr = 1;
@@ -11768,8 +11814,11 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
               if (_st) {
                   u32 x0 = _st->scissor_x, y0 = _st->scissor_y;
                   u32 x1 = x0 + _st->scissor_w, y1 = y0 + _st->scissor_h;
-                  const u32 cx1 = _st->surface_clip_x + _st->surface_clip_w;
-                  const u32 cy1 = _st->surface_clip_y + _st->surface_clip_h;
+                  u32 cx1 = _st->surface_clip_x + _st->surface_clip_w;
+                  u32 cy1 = _st->surface_clip_y + _st->surface_clip_h;
+                  /* A depth surface made larger than its clip (Ultra shadows,
+                   * ds_big_note): its band clears reach past the clip. */
+                  if (dr->zeta_off && !_st->surface_clip_x && !_st->surface_clip_y) ds_big_size(dr->zeta_off, &cx1, &cy1);
                   if (_st->surface_clip_w && _st->surface_clip_h) {
                       if (x0 < _st->surface_clip_x) x0 = _st->surface_clip_x;
                       if (y0 < _st->surface_clip_y) y0 = _st->surface_clip_y;

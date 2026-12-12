@@ -2,15 +2,17 @@
 # Starts MotorStorm PCific Rift under Proton (preferred: vkd3d-proton runs its D3D12) or Wine.
 # Sets what tools/play60.ps1 sets on Windows (the Windows launcher needs PowerShell, so it is not
 # used here).
-#   launch.sh [--rebuild] [--wine]
+#   launch.sh [--rebuild] [--wine] [--launcher]
+#   --launcher opens MotorStormLauncher.exe (mods, cheats, settings, Build game, Play) instead of the game.
 #   PROTON=<path to a Proton folder> picks the Proton build; WINEPREFIX picks the Wine prefix.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-USE_WINE=0
+USE_WINE=0 LAUNCHER=0
 for a in "$@"; do
     case "$a" in
         --rebuild) exec bash "$ROOT/installer/linux/build_game.sh" ;;
         --wine) USE_WINE=1 ;;
+        --launcher) LAUNCHER=1 ;;
     esac
 done
 # With a compatibility tool set on the Steam shortcut (Proton-GE, say), Steam starts this script
@@ -19,14 +21,84 @@ done
 # through Steam's launcher service and run there; Steam still waits for the game to exit.
 if [ "${container:-}" = pressure-vessel ] && [ -z "${MSPR_ON_HOST:-}" ] && [ -n "${SRT_LAUNCHER_SERVICE_ALONGSIDE_STEAM:-}" ] \
    && command -v steam-runtime-launch-client >/dev/null 2>&1; then
+    # DISPLAY: in Game Mode Steam gives the game gamescope's game X display (:1); the host default (:0)
+    # is Steam's own UI.
     PASS=(MSPR_ON_HOST=1)
-    for v in SteamAppId SteamGameId SteamOverlayGameId SteamDeck SteamOS SteamClientLaunch SteamEnv LD_PRELOAD PROTON WINEDEBUG \
+    for v in SteamAppId SteamGameId SteamOverlayGameId DISPLAY SteamDeck SteamOS SteamClientLaunch SteamEnv LD_PRELOAD PROTON WINEDEBUG \
              $(compgen -e | grep -E '^(PS3_|MS_|PAD_|MOTORSTORM_)'); do
         [ -n "${!v+x}" ] && PASS+=("$v=${!v}")
     done
     exec steam-runtime-launch-client --bus-name="$SRT_LAUNCHER_SERVICE_ALONGSIDE_STEAM" --directory="$ROOT" -- \
         env "${PASS[@]}" bash "$ROOT/installer/linux/launch.sh" "$@"
 fi
+# Proton: $PROTON, else the newest one Steam has (official or GE in compatibilitytools.d).
+find_proton() {
+    [ -n "${PROTON:-}" ] && [ -x "$PROTON/proton" ] && { echo "$PROTON"; return; }
+    local d
+    for d in "$HOME/.steam/steam" "$HOME/.local/share/Steam" "$HOME/.var/app/com.valvesoftware.Steam/data/Steam"; do
+        # A missing Steam folder makes ls fail; under pipefail that must not end the launcher.
+        ls -d "$d"/compatibilitytools.d/*/ "$d"/steamapps/common/Proton*/ 2>/dev/null || true
+    done | while read -r p; do [ -x "$p/proton" ] && echo "${p%/}"; done | sort -V | tail -n1
+    return 0
+}
+# Wine wants Windows paths; Z: maps the Linux root.
+w() { echo "Z:${1//\//\\}"; }
+
+# ---- The launcher (--launcher): MotorStormLauncher.exe under the same Proton/Wine and prefix as the
+# game. Proton cannot start Linux programs for it, so this helper does: the launcher writes
+# launcher_ipc/req-<id>.txt ("verb<TAB>arg"), the helper runs it with the output in out-<id>.txt and
+# the exit code in done-<id>.txt. Only these verbs run; paths must be inside this folder.
+launcher_do() {
+    local verb="$1" arg="$2"
+    case "$verb" in
+        play)  bash "$ROOT/installer/linux/launch.sh" ;;
+        build) bash "$ROOT/installer/linux/build_game.sh" </dev/null ;;
+        mod)   case "$(realpath -m "$arg")" in "$ROOT"/mods/*.py) ;; *) echo "Not a mod build script: $arg"; return 2 ;; esac
+               ( cd "$ROOT" && PYTHONUTF8=1 python3 -u "$arg" ) ;;
+        open)  case "$arg" in https://*) ;; *) case "$(realpath -m "$arg")" in "$ROOT"|"$ROOT"/*) ;; *) return 2 ;; esac ;; esac
+               command -v xdg-open >/dev/null 2>&1 && xdg-open "$arg" >/dev/null 2>&1 & ;;
+        *)     echo "Unknown request: $verb"; return 2 ;;
+    esac
+}
+launcher_helper() {
+    local ipc="$1" f id verb arg
+    while :; do
+        for f in "$ipc"/req-*.txt; do
+            [ -e "$f" ] || continue
+            id=${f##*/req-}; id=${id%.txt}
+            verb="" arg=""; IFS=$'\t' read -r verb arg < "$f" || true; arg=${arg%$'\r'}
+            mv -f "$f" "$ipc/run-$id.txt" 2>/dev/null || continue
+            ( set +e; launcher_do "$verb" "$arg" >"$ipc/out-$id.txt" 2>&1; echo $? >"$ipc/done-$id.tmp"
+              mv -f "$ipc/done-$id.tmp" "$ipc/done-$id.txt"; rm -f "$ipc/run-$id.txt" ) &
+        done
+        sleep 0.3
+    done
+}
+if [ "$LAUNCHER" = 1 ]; then
+    LEXE="$ROOT/MotorStormLauncher.exe"
+    [ -f "$LEXE" ] || { echo "MotorStormLauncher.exe is missing from $ROOT." >&2; exit 1; }
+    IPC="$ROOT/launcher_ipc"; rm -rf "$IPC"; mkdir -p "$IPC"
+    launcher_helper "$IPC" & HELPER=$!
+    trap 'kill $HELPER 2>/dev/null; rm -rf "$IPC"' EXIT
+    export WINEDEBUG="${WINEDEBUG:--all}"
+    cd "$ROOT"
+    P=""; [ "$USE_WINE" = 0 ] && P=$(find_proton || true)
+    if [ -n "$P" ]; then
+        STEAM=$(cd "$P/../.." 2>/dev/null && pwd); [ -d "$STEAM/steamapps" ] || STEAM=$(cd "$P/../.." && cd .. && pwd)
+        export STEAM_COMPAT_DATA_PATH="$ROOT/prefix" STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$STEAM}"
+        mkdir -p "$STEAM_COMPAT_DATA_PATH"
+        "$P/proton" run "$LEXE" || true
+    else
+        command -v wine >/dev/null || { echo "Neither Proton (install it from Steam) nor Wine was found." >&2; exit 1; }
+        export WINEPREFIX="${WINEPREFIX:-$ROOT/prefix/wine}"; mkdir -p "$WINEPREFIX"
+        wine "$LEXE" || true
+    fi
+    # Proton returns as soon as the launcher window closes; a game started from it keeps running
+    # under the helper, so wait for that before tearing the helper down.
+    while compgen -G "$IPC/run-*.txt" >/dev/null; do sleep 1; done
+    exit 0
+fi
+
 EXE="$ROOT/build/MotorStormPR.exe"
 [ -f "$EXE" ] || { echo "The game is not built yet: run $0 --rebuild" >&2; exit 1; }
 [ -f "$ROOT/game/disc_tree.txt" ] || { echo "No disc set: run $0 --rebuild" >&2; exit 1; }
@@ -37,12 +109,10 @@ TREE="$(head -n1 "$ROOT/game/disc_tree.txt")"
 bash "$ROOT/installer/linux/join_split.sh" "$TREE/PS3_GAME" || { echo "Could not join the split files in $TREE (is the drive full?)." >&2; exit 1; }
 
 # launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen, language (the Windows launcher's settings).
-ini() { sed -n "s/^$1=//p" "$ROOT/launcher.ini" 2>/dev/null | tail -n1 | tr -d '\r'; }
+ini() { [ -f "$ROOT/launcher.ini" ] || return 0; sed -n "s/^$1=//p" "$ROOT/launcher.ini" 2>/dev/null | tail -n1 | tr -d '\r' || true; }
 FPS=$(ini fps); VOL=$(ini volume); RES=$(ini res_scale); O3=$(ini fxc_o3); LOGO=$(ini recomp_logo); FS=$(ini fullscreen)
 LOGS="$ROOT/analysis/play60/$(date +%Y%m%d_%H%M%S)"; mkdir -p "$LOGS" "$ROOT/hdd0" "$ROOT/hdd1"
 
-# Wine wants Windows paths; Z: maps the Linux root.
-w() { echo "Z:${1//\//\\}"; }
 export PS3_VFS_ROOT="$(w "$TREE")" PS3_HDD0_ROOT="$(w "$ROOT/hdd0")" PS3_HDD1_ROOT="$(w "$ROOT/hdd1")"
 export PS3_TITLE=MotorStormPR PS3_VOLUME="${VOL:-100}" PS3_VERBOSE=0 PS3_WINDOW_NOACTIVATE=0
 export MOTORSTORM_FPS="${FPS:-30}" SPU_FLOAT_RZ=1 D3D12_VSYNC=1
@@ -58,6 +128,16 @@ export VTX_STAGE=1 SRV_USED=0 VP_CB_USED=0 VTX_GPU_NORMAL=1
 export RSX_RES_SCALE="${RES:-1}" FXC_O3="${O3:-1}"
 export USLEEP_LOCKREADY=0 USLEEP_LOCKWAKE=1 MOTORSTORM_JOB_POLL_US=30
 export MS_RECOMP_LOGO="${LOGO:-1}"
+# Steering wheel (the launcher's Steering wheel window; on Windows the launcher sets these itself).
+if [ "$(ini wheel)" = 1 ]; then
+    export MS_WHEEL=1 MS_WHEEL_DEGREES="$(ini wheel_degrees)" MS_WHEEL_RANGE="$(ini wheel_range)" MS_WHEEL_DEADZONE="$(ini wheel_deadzone)"
+    export MS_WHEEL_PEDAL_CURVE="$(ini wheel_pedal_curve)" MS_WHEEL_FF="$(ini wheel_ff)"
+    : "${MS_WHEEL_DEGREES:=360}" "${MS_WHEEL_RANGE:=900}" "${MS_WHEEL_DEADZONE:=2}" "${MS_WHEEL_PEDAL_CURVE:=1.0}" "${MS_WHEEL_FF:=60}"
+    [ "$(ini wheel_log)" != 0 ] && export MS_WHEEL_LOG="$(w "$ROOT/wheel_log.txt")"
+    for k in axes buttons device steer_sign clutch padaxes; do
+        v="$(ini wheel_$k)"; [ -n "$v" ] && export "MS_WHEEL_${k^^}=$v"
+    done
+fi
 # RecompLauncher's Big Picture mode is played from the couch: full screen.
 [ "${RECOMPLAUNCHER_MODE:-}" = bigpicture ] && FS=1
 if [ "${FS:-0}" = 1 ]; then export PS3_FULLSCREEN=1; else unset PS3_FULLSCREEN; fi
@@ -73,26 +153,37 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export PAD_ALLOW_STEAM="${PAD_ALLOW_STEAM:-1}"
 cd "$ROOT"
 
-# Proton: $PROTON, else the newest one Steam has (official or GE in compatibilitytools.d).
-find_proton() {
-    [ -n "${PROTON:-}" ] && [ -x "$PROTON/proton" ] && { echo "$PROTON"; return; }
-    local d
-    for d in "$HOME/.steam/steam" "$HOME/.local/share/Steam" "$HOME/.var/app/com.valvesoftware.Steam/data/Steam"; do
-        # A missing Steam folder makes ls fail; under pipefail that must not end the launcher.
-        ls -d "$d"/compatibilitytools.d/*/ "$d"/steamapps/common/Proton*/ 2>/dev/null || true
-    done | while read -r p; do [ -x "$p/proton" ] && echo "${p%/}"; done | sort -V | tail -n1
-    return 0
+# Game Mode (gamescope) shows a window only when it carries STEAM_GAME = the app id. Our Steam
+# shortcut's game runs outside Steam's usual launch path and nothing sets it: the game ran, but
+# Game Mode kept showing the launch spinner (or a blank screen). Tag the game's windows (class
+# steam_app_<id>) while the game runs. Needs xwininfo and xprop (SteamOS has both); without, nothing.
+tag_steam_windows() {
+    local id="${SteamAppId:-}" me=$$ w
+    [ -n "$id" ] && [ "$id" != 0 ] && [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] || return 0
+    command -v xwininfo >/dev/null 2>&1 && command -v xprop >/dev/null 2>&1 || return 0
+    local n=0
+    while kill -0 "$me" 2>/dev/null; do
+        # The game's own window only (title "MotorStormPR | ..."); Wine's helper windows stay untagged.
+        for w in $(xwininfo -root -tree 2>/dev/null | awk -v c="\"steam_app_$id\"" '$0 ~ c && /"MotorStormPR \|/ {print $1}'); do
+            xprop -id "$w" STEAM_GAME 2>/dev/null | grep -q '= ' \
+                || xprop -id "$w" -f STEAM_GAME 32c -set STEAM_GAME "$id" 2>/dev/null || true
+        done
+        n=$((n + 1)); if [ $n -lt 300 ]; then sleep 0.2; else sleep 2; fi
+    done
 }
+
 P=""; [ "$USE_WINE" = 0 ] && P=$(find_proton || true)
 if [ -n "$P" ]; then
     STEAM=$(cd "$P/../.." 2>/dev/null && pwd); [ -d "$STEAM/steamapps" ] || STEAM=$(cd "$P/../.." && cd .. && pwd)
     export STEAM_COMPAT_DATA_PATH="$ROOT/prefix" STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$STEAM}"
     mkdir -p "$STEAM_COMPAT_DATA_PATH"
     echo "Proton: $P"
+    tag_steam_windows &
     exec "$P/proton" run "$EXE" "$(w "$ROOT/game/EBOOT.elf")" >"$LOGS/stdout.txt" 2>&1
 fi
 command -v wine >/dev/null || { echo "Neither Proton (install it from Steam) nor Wine was found." >&2; exit 1; }
 # Plain Wine needs vkd3d for D3D12 (Wine 9+ ships it) and d3dcompiler_47 (winetricks d3dcompiler_47).
 export WINEPREFIX="${WINEPREFIX:-$ROOT/prefix/wine}"
 mkdir -p "$WINEPREFIX"
+tag_steam_windows &
 exec wine "$EXE" "$(w "$ROOT/game/EBOOT.elf")" >"$LOGS/stdout.txt" 2>&1

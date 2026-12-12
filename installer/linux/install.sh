@@ -328,11 +328,26 @@ Path=$DEST
 Icon=$ICON
 Terminal=false
 Categories=Game;
-Actions=Rebuild;
+Actions=Launcher;Rebuild;
+[Desktop Action Launcher]
+Name=Launcher (mods, cheats, settings)
+Exec=$EXEC --launcher
 [Desktop Action Rebuild]
 Name=Rebuild game
 Exec=bash -c 'bash "$DEST/installer/linux/build_game.sh"; read -p "Done. Enter to close"'
 Terminal=true
+DESK
+# The launcher (mods, cheats, settings, Build game, Play) as its own menu entry.
+cat > "$APPS/motorstorm-pr-launcher.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=MotorStorm PCific Rift Launcher
+Comment=Mods, cheats and settings, then Play
+Exec=$EXEC --launcher
+Path=$DEST
+Icon=$ICON
+Terminal=false
+Categories=Game;
 DESK
 have update-desktop-database && update-desktop-database "$APPS" >/dev/null 2>&1 || true
 
