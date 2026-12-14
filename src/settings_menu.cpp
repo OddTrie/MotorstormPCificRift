@@ -52,6 +52,9 @@ void rsx_host_set_fullscreen(int on);
 void rsx_host_hud_scale(float* sx, float* sy);
 }
 
+#include "keybinds.h"
+#include "pad_glyphs.h"
+
 #define SLOG(...) do { fprintf(stderr, "[settings] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 /* ---- settings ---- */
@@ -78,7 +81,7 @@ static Setting g_set[S_COUNT] = {
     { "fxc_o3", "Faster shaders", "Takes longer to prepare shaders the first time they are used.", 0, 1, 1, 1, false, 0, 0 },
     { "recomp_logo", "PCific logo", "Shows the PCific logo when the game starts.", 0, 1, 1, 1, false, 0, 0 },
 };
-enum { R_NAME = S_COUNT, R_COUNT };          /* the last row: the online name */
+enum { R_NAME = S_COUNT, R_KEYS, R_PAD, R_COUNT };  /* the last rows: the online name, the keys and controller pages */
 static std::mutex g_lock;
 static char g_ini[MAX_PATH];
 static std::atomic<bool> g_open{false};
@@ -193,6 +196,197 @@ static std::string name_text()
     return s;
 }
 
+/* Port 0's digital buttons as cellPad hands them to menu_input. */
+enum { B_UP = 0x10, B_RIGHT = 0x20, B_DOWN = 0x40, B_LEFT = 0x80, B_START = 0x08, B_CIRCLE = 0x2000, B_CROSS = 0x4000, B_SQUARE = 0x8000 };
+
+/* ---- keyboard controls (GitHub #22): launcher.ini [keys], src/keybinds.h ---- */
+enum { K_RESET = CELLPAD_KB_COUNT, K_COUNT };   /* the last row: back to the defaults */
+static int g_keys[CELLPAD_KB_COUNT][2];
+static bool g_kpage, g_capture, g_kwait, g_keys_dirty, g_kprime;
+static int g_ksel, g_kslot, g_kfirst;
+static std::string g_kmsg;
+
+static void keys_apply()
+{
+    for (int a = 0; a < CELLPAD_KB_COUNT; a++)
+        for (int j = 0; j < 2; j++) cellPad_kb_bind[a][j] = g_keys[a][j];
+}
+
+static void keys_load()
+{
+    for (int a = 0; a < CELLPAD_KB_COUNT; a++) {
+        g_keys[a][0] = kKbActions[a].def[0]; g_keys[a][1] = kKbActions[a].def[1];
+        char v[64] = "";
+        GetPrivateProfileStringA("keys", kKbActions[a].ini, "", v, sizeof v, g_ini);
+        if (v[0] && !kb_parse_pair(v, g_keys[a])) SLOG("launcher.ini [keys] %s=%s: not a key, the default stays", kKbActions[a].ini, v);
+    }
+    keys_apply();
+}
+
+static void keys_save()
+{
+    for (int a = 0; a < CELLPAD_KB_COUNT; a++) {
+        char v[64]; kb_format_pair(g_keys[a], v, sizeof v);
+        if (!WritePrivateProfileStringA("keys", kKbActions[a].ini, v, g_ini))
+            SLOG("could not write [keys] %s to %s (%lu)", kKbActions[a].ini, g_ini, GetLastError());
+    }
+}
+
+static std::string key_text(int vk)
+{
+    char b[16]; const char* n = vk ? kb_display(vk, b, sizeof b) : nullptr;
+    return n ? n : "-";
+}
+
+/* Keys that count as pressed while a new key is awaited: not mouse buttons, not
+ * the left/right forms of Shift, Ctrl and Alt (their plain codes are read). */
+static bool key_scannable(int vk) { return vk >= 8 && !(vk >= VK_LSHIFT && vk <= VK_RMENU); }
+static bool game_focused()
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    return fg && GetWindowThreadProcessId(fg, &pid) && pid == GetCurrentProcessId();
+}
+static bool any_key_down()
+{
+    for (int vk = 8; vk < 256; vk++) if (key_scannable(vk) && (GetAsyncKeyState(vk) & 0x8000)) return true;
+    return false;
+}
+
+/* The keys page's input. Keyboard keys are pad buttons too, so after a key is
+ * taken every button is ignored until all keys are up. */
+static int keys_input(unsigned btn, unsigned edge)
+{
+    if (g_kwait) {
+        if (any_key_down()) return 1;
+        g_kwait = false;
+        return 1;
+    }
+    if (g_capture) {
+        static bool was[256];
+        if (g_kprime) { g_kprime = false; for (int vk = 0; vk < 256; vk++) was[vk] = key_down(vk); return 1; }
+        int got = 0;
+        const bool focus = game_focused();
+        for (int vk = 8; vk < 256; vk++) {
+            if (!key_scannable(vk)) continue;
+            const bool d = focus && key_down(vk);
+            if (d && !was[vk] && !got) got = vk;
+            was[vk] = d;
+        }
+        if (got) {
+            g_capture = false; g_kwait = true; g_version++;
+            char nb[16];
+            if (got == VK_ESCAPE) g_kmsg = "Not changed.";
+            else if (kb_reserved(got)) g_kmsg = "F10 opens the mod menu, so it can't be used.";
+            else if (!kb_name(got, nb, sizeof nb)) g_kmsg = "That key can't be used.";
+            else {
+                int was_on;
+                kb_assign(g_keys, g_ksel, g_kslot, got, &was_on);
+                keys_apply(); g_keys_dirty = true;
+                g_kmsg = was_on >= 0 ? key_text(got) + " was on " + kKbActions[was_on].label + ": removed there." : "";
+            }
+            return 1;
+        }
+        if ((edge & B_CIRCLE) && !any_key_down()) { g_capture = false; g_kmsg = "Not changed."; g_version++; }
+        return 1;
+    }
+    if (edge & B_UP)   { g_ksel = (g_ksel + K_COUNT - 1) % K_COUNT; g_kmsg.clear(); g_version++; }
+    if (edge & B_DOWN) { g_ksel = (g_ksel + 1) % K_COUNT; g_kmsg.clear(); g_version++; }
+    if (edge & (B_LEFT | B_RIGHT)) { g_kslot ^= 1; g_version++; }
+    if (g_ksel == K_RESET) {
+        if (edge & B_CROSS) {
+            for (int a = 0; a < CELLPAD_KB_COUNT; a++) { g_keys[a][0] = kKbActions[a].def[0]; g_keys[a][1] = kKbActions[a].def[1]; }
+            keys_apply(); g_keys_dirty = true; g_kmsg = "All keys are back to the defaults."; g_version++;
+        }
+    } else if (edge & B_CROSS) {
+        g_capture = true; g_kprime = true; g_kmsg.clear(); g_version++;
+    } else if (edge & B_SQUARE) {
+        int was_on; kb_assign(g_keys, g_ksel, g_kslot, 0, &was_on);
+        keys_apply(); g_keys_dirty = true; g_version++;
+    }
+    if (edge & (B_CIRCLE | B_START)) { g_kpage = false; g_kmsg.clear(); g_version++; }
+    (void)btn;
+    return 1;
+}
+
+/* ---- controller buttons (GitHub #22): launcher.ini [pad], src/keybinds.h ---- */
+enum { P_RESET = CELLPAD_PB_COUNT, P_COUNT };   /* the last row: back to the defaults */
+static int g_pad[CELLPAD_PB_COUNT];             /* game button -> physical button */
+static bool g_ppage, g_pcap, g_pwait, g_pad_dirty;
+static int g_psel, g_pfirst;
+static unsigned g_pcap_at;
+static std::string g_pmsg;
+
+static void pad_apply() { for (int i = 0; i < CELLPAD_PB_COUNT; i++) cellPad_pad_bind[i] = g_pad[i]; }
+static void pad_load()
+{
+    int b[CELLPAD_PB_COUNT]; pb_defaults(b);
+    bool any = false;
+    for (const PbAction& a : kPbActions) {
+        char v[32] = "";
+        GetPrivateProfileStringA("pad", a.ini, "", v, sizeof v, g_ini);
+        if (!v[0]) continue;
+        const int p = pb_parse(v);
+        if (p < 0) { SLOG("launcher.ini [pad] %s=%s: not a button, the default stays", a.ini, v); continue; }
+        b[a.bit] = p; any = true;
+    }
+    if (any && !pb_valid(b)) { SLOG("launcher.ini [pad]: two actions share a button, using the defaults"); pb_defaults(b); }
+    memcpy(g_pad, b, sizeof g_pad);
+    pad_apply();
+}
+static void pad_save()
+{
+    for (const PbAction& a : kPbActions)
+        if (!WritePrivateProfileStringA("pad", a.ini, kPbIni[g_pad[a.bit]], g_ini))
+            SLOG("could not write [pad] %s to %s (%lu)", a.ini, g_ini, GetLastError());
+}
+/* Names follow the pad in use: 0 Xbox, 1 PlayStation, 2 Nintendo. */
+static int pb_kind()
+{
+    const int k = pad_glyph_kind();
+    return k == GK_PS ? 1 : k == GK_SWITCH ? 2 : 0;
+}
+
+/* The controller page's input. The page moves with the game's buttons (so with
+ * the bindings as they are); a new button is read from the pad as it is. */
+static int pad_page_input(unsigned btn, unsigned edge)
+{
+    const unsigned raw = cellPad_host_pad_raw;
+    if (g_pwait) {                             /* until the pad is let go */
+        if (raw || btn) return 1;
+        g_pwait = false;
+        return 1;
+    }
+    if (g_pcap) {
+        static unsigned held;
+        if (g_pcap_at == 0) { g_pcap_at = GetTickCount(); held = raw; }
+        held &= raw;                           /* down when asked: counts once let go */
+        const unsigned fresh = raw & ~held;
+        const bool esc = game_focused() && key_down(VK_ESCAPE);
+        if (fresh) {
+            int phys = 0; while (!(fresh >> phys & 1)) phys++;
+            const int game = kPbActions[g_psel].bit;
+            const int other = pb_assign(g_pad, game, phys);
+            pad_apply(); g_pad_dirty = true;
+            g_pmsg = other >= 0 ? std::string(kPbName[pb_kind()][phys]) + " was on " + kPbActions[pb_row(other)].label + ": swapped." : "";
+            g_pcap = false; g_pwait = true; g_version++;
+        } else if (esc || GetTickCount() - g_pcap_at > 6000) {
+            g_pcap = false; g_pwait = esc; g_pmsg = "Not changed."; g_version++;
+        }
+        return 1;
+    }
+    if (edge & B_UP)   { g_psel = (g_psel + P_COUNT - 1) % P_COUNT; g_pmsg.clear(); g_version++; }
+    if (edge & B_DOWN) { g_psel = (g_psel + 1) % P_COUNT; g_pmsg.clear(); g_version++; }
+    if (edge & B_CROSS) {
+        if (g_psel == P_RESET) { pb_defaults(g_pad); pad_apply(); g_pad_dirty = true; g_pmsg = "All buttons are back to the defaults."; }
+        else { g_pcap = true; g_pcap_at = 0; g_pmsg.clear(); }
+        g_version++;
+        return 1;
+    }
+    if (edge & (B_CIRCLE | B_START)) { g_ppage = false; g_pmsg.clear(); g_version++; }
+    return 1;
+}
+
 static std::string value_text(const Setting& s)
 {
     char b[32];
@@ -246,7 +440,6 @@ static void change(int dir)
 }
 
 /* ---- input (guest pad thread) ---- */
-enum { B_UP = 0x10, B_RIGHT = 0x20, B_DOWN = 0x40, B_LEFT = 0x80, B_START = 0x08, B_CIRCLE = 0x2000, B_CROSS = 0x4000, B_SQUARE = 0x8000 };
 static int menu_input(unsigned btn)
 {
     std::lock_guard<std::mutex> lk(g_lock);
@@ -266,6 +459,8 @@ static int menu_input(unsigned btn)
         if (!btn) g_deaf = false;
         return 1;
     }
+    if (g_kpage) return keys_input(btn, edge);
+    if (g_ppage) return pad_page_input(btn, edge);
     if (g_editing) {
         static bool kb_was;
         const bool kb = edit_keyboard();
@@ -287,12 +482,24 @@ static int menu_input(unsigned btn)
     if (edge & B_DOWN) { g_sel = (g_sel + 1) % R_COUNT; g_version++; }
     if (g_sel == R_NAME) {
         if (edge & (B_CROSS | B_RIGHT | B_LEFT)) { edit_start(); return 1; }
+    } else if (g_sel == R_KEYS) {
+        if (edge & (B_CROSS | B_RIGHT)) {
+            g_kpage = true; g_ksel = 0; g_kslot = 0; g_kfirst = 0; g_kmsg.clear(); g_version++;
+            return 1;
+        }
+    } else if (g_sel == R_PAD) {
+        if (edge & (B_CROSS | B_RIGHT)) {
+            g_ppage = true; g_psel = 0; g_pfirst = 0; g_pmsg.clear(); g_version++;
+            return 1;
+        }
     } else {
         if (edge & B_LEFT) change(-1);
         if (edge & (B_RIGHT | B_CROSS)) change(+1);
     }
     if (edge & (B_CIRCLE | B_START)) {
         g_open = false; g_deaf = true; g_version++;
+        if (g_keys_dirty) { g_keys_dirty = false; keys_save(); SLOG("keys saved to %s", g_ini); }
+        if (g_pad_dirty) { g_pad_dirty = false; pad_save(); SLOG("controller buttons saved to %s", g_ini); }
         save_changed();
         SLOG("closed");
     }
@@ -303,6 +510,10 @@ static char g_game_version[40];   /* "Version 0.1.10", from version.txt next to 
 
 /* ---- drawing (render thread) ---- */
 static HDC g_dc; static HBITMAP g_bmp; static uint32_t* g_px; static int g_w, g_h; static unsigned g_drawn;
+/* One footer hint: a button (PG_*) and what it does. On the keyboard the
+ * button is drawn as the key bound to it (cap), else as the pad's own glyph. */
+struct Hint { int g; int act; const char* label; int vk = 0; };   /* keycap: act (CELLPAD_KB_*), else vk */
+static int g_painted_kind = -1;
 static void paint(int w, int h)
 {
     const int u = std::max(1, h / 100);        /* sizes follow the page height */
@@ -314,11 +525,132 @@ static void paint(int w, int h)
         RECT x = { l, t, r, b }; HBRUSH br = CreateSolidBrush(c); FillRect(g_dc, &x, br); DeleteObject(br); };
     auto text = [&](int l, int t, int r, int b, COLORREF c, const char* s, UINT f) {
         RECT x = { l, t, r, b }; SetTextColor(g_dc, c);
-        DrawTextA(g_dc, s, -1, &x, f | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX); };
+        DrawTextW(g_dc, kb_wide(s).c_str(), -1, &x, f | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX); };
     const COLORREF lava = RGB(255, 190, 0), white = RGB(240, 240, 240), dim = RGB(165, 165, 165);
     SetBkMode(g_dc, TRANSPARENT);
+    const int kind = pad_glyph_kind();
+    g_painted_kind = kind;
+    /* the button hints along the bottom, for the device used last */
+    auto hints = [&](const char* lead, std::initializer_list<Hint> hs) {
+        const int yc = 96 * u, gh = 5 * u;
+        int x = 5 * u;
+        SelectObject(g_dc, small_);
+        auto label = [&](const char* s, COLORREF c) {
+            SIZE sz; GetTextExtentPoint32A(g_dc, s, (int)strlen(s), &sz);
+            text(x, yc - 3 * u, x + sz.cx + 2, yc + 3 * u, c, s, DT_LEFT);
+            x += sz.cx;
+        };
+        if (lead) { label(lead, white); x += 4 * u; }
+        for (const Hint& hn : hs) {
+            if (kind == GK_KBM && hn.vk) {
+                x += pad_glyph_draw(g_dc, x, yc, gh, PG_KEY, kind, RGB(14, 14, 14), key_text(hn.vk).c_str());
+            } else if (kind == GK_KBM && hn.act >= 0) {
+                int vk = g_keys[hn.act][0] ? g_keys[hn.act][0] : g_keys[hn.act][1];
+                if (hn.g == PG_DPAD_UD || hn.g == PG_DPAD_LR) {   /* two keys: up/down or left/right */
+                    const int a2 = hn.act + 1;
+                    const int vk2 = g_keys[a2][0] ? g_keys[a2][0] : g_keys[a2][1];
+                    x += pad_glyph_draw(g_dc, x, yc, gh, PG_KEY, kind, RGB(14, 14, 14), key_text(vk).c_str()) + u / 2;
+                    vk = vk2;
+                }
+                x += pad_glyph_draw(g_dc, x, yc, gh, PG_KEY, kind, RGB(14, 14, 14), key_text(vk).c_str());
+            } else {
+                x += pad_glyph_draw(g_dc, x, yc, gh, hn.g, kind, RGB(14, 14, 14));
+            }
+            x += u + u / 2;
+            label(hn.label, dim);
+            x += 4 * u;
+        }
+    };
     fill(0, 0, w, h, RGB(14, 14, 14));
     fill(0, 0, w, u, lava);
+    if (g_ppage) {                             /* the controller page: action, the button that does it */
+        text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "CONTROLLER BUTTONS", DT_LEFT);
+        const int top = 15 * u, rh = 7 * u, shown = 9, pk = pb_kind();
+        if (g_psel < g_pfirst) g_pfirst = g_psel;
+        if (g_psel >= g_pfirst + shown) g_pfirst = g_psel - shown + 1;
+        g_pfirst = std::clamp(g_pfirst, 0, std::max(0, P_COUNT - shown));
+        const int c1 = w * 62 / 100, cr = w - 4 * u;
+        SelectObject(g_dc, row);
+        for (int i = g_pfirst; i < P_COUNT && i < g_pfirst + shown; i++) {
+            const int y = top + (i - g_pfirst) * rh, yb = y + rh - u;
+            const bool sel = i == g_psel;
+            if (i == P_RESET) {
+                fill(4 * u, y, cr, yb, sel ? lava : RGB(44, 44, 44));
+                text(7 * u, y, cr, yb, sel ? RGB(0, 0, 0) : white, "Back to the default buttons", DT_LEFT);
+                continue;
+            }
+            fill(4 * u, y, c1 - u / 2, yb, sel ? RGB(70, 60, 20) : RGB(44, 44, 44));
+            text(7 * u, y, c1 - u, yb, white, kPbActions[i].label, DT_LEFT);
+            const COLORREF cb = sel ? (g_pcap ? RGB(255, 225, 120) : lava) : RGB(44, 44, 44);
+            fill(c1, y, cr, yb, cb);
+            if (sel && g_pcap) { text(c1, y, cr, yb, RGB(0, 0, 0), "press a button", DT_CENTER); continue; }
+            const int phys = g_pad[kPbActions[i].bit];
+            const int face = phys == 14 ? PG_SOUTH : phys == 13 ? PG_EAST : phys == 15 ? PG_WEST : phys == 12 ? PG_NORTH : -1;
+            const int gh = rh - u - u / 2, cx = (c1 + cr) / 2, yc = (y + yb) / 2;
+            if (face >= 0) pad_glyph_draw(g_dc, cx - gh / 2, yc, gh, face, pk == 1 ? GK_PS : pk == 2 ? GK_SWITCH : GK_XBOX, cb);
+            else text(c1, y, cr, yb, sel ? RGB(0, 0, 0) : white, kPbName[pk][phys], DT_CENTER);
+        }
+        SelectObject(g_dc, small_);
+        char pos[32]; snprintf(pos, sizeof pos, "%d / %d", g_psel + 1, P_COUNT);
+        text(w / 2, 3 * u, w - 5 * u, 13 * u, dim, pos, DT_RIGHT);
+        const char* help = !g_pmsg.empty() ? g_pmsg.c_str()
+            : g_psel == P_RESET ? "Puts every button back to how the pad came."
+            : "Picking a button that is in use swaps the two.";
+        text(5 * u, 82 * u, w - 5 * u, 88 * u, white, help, DT_LEFT);
+        text(5 * u, 88 * u, w - 5 * u, 93 * u, dim, "Controllers only: the keyboard has its own page. Sticks stay as they are.", DT_LEFT);
+        if (g_pcap) hints("Press the new button on the controller    (Esc: cancel)", {});
+        else if (g_psel == P_RESET) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "reset" }, { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+        else hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "change" }, { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+        SelectObject(g_dc, old);
+        DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+        GdiFlush();
+        return;
+    }
+    if (g_kpage) {                             /* the keys page: action, first key, second key */
+        text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "KEYBOARD CONTROLS", DT_LEFT);
+        const int top = 15 * u, rh = 7 * u, shown = 9;
+        if (g_ksel < g_kfirst) g_kfirst = g_ksel;
+        if (g_ksel >= g_kfirst + shown) g_kfirst = g_ksel - shown + 1;
+        g_kfirst = std::clamp(g_kfirst, 0, std::max(0, K_COUNT - shown));
+        const int c1 = w * 55 / 100, c2 = w * 77 / 100, cr = w - 4 * u;
+        SelectObject(g_dc, row);
+        for (int i = g_kfirst; i < K_COUNT && i < g_kfirst + shown; i++) {
+            const int y = top + (i - g_kfirst) * rh, yb = y + rh - u;
+            const bool sel = i == g_ksel;
+            if (i == K_RESET) {
+                fill(4 * u, y, cr, yb, sel ? lava : RGB(44, 44, 44));
+                text(7 * u, y, cr, yb, sel ? RGB(0, 0, 0) : white, "Back to the default keys", DT_LEFT);
+                continue;
+            }
+            fill(4 * u, y, c1 - u / 2, yb, sel ? RGB(70, 60, 20) : RGB(44, 44, 44));
+            text(7 * u, y, c1 - u, yb, white, kKbActions[i].label, DT_LEFT);
+            for (int j = 0; j < 2; j++) {
+                const int l = j ? c2 : c1, r = j ? cr : c2 - u / 2;
+                const bool cell = sel && g_kslot == j;
+                fill(l, y, r, yb, cell ? (g_capture ? RGB(255, 225, 120) : lava) : RGB(44, 44, 44));
+                const std::string v = cell && g_capture ? "press a key" : key_text(g_keys[i][j]);
+                text(l, y, r, yb, cell ? RGB(0, 0, 0) : white, v.c_str(), DT_CENTER);
+            }
+        }
+        SelectObject(g_dc, small_);
+        char pos[32]; snprintf(pos, sizeof pos, "%d / %d", g_ksel + 1, K_COUNT);
+        text(w / 2, 3 * u, w - 5 * u, 13 * u, dim, pos, DT_RIGHT);
+        const char* help = !g_kmsg.empty() ? g_kmsg.c_str()
+            : g_ksel == K_RESET ? "Puts every key back to how the game came."
+            : g_ksel <= CELLPAD_KB_BRAKE || g_ksel == CELLPAD_KB_PAUSE
+                ? "The first key also works in menus; the second only in races."
+                : "Changes apply right away and are saved when you leave the page.";
+        text(5 * u, 82 * u, w - 5 * u, 88 * u, white, help, DT_LEFT);
+        text(5 * u, 88 * u, w - 5 * u, 93 * u, dim, "Keyboard only: controllers have their own page.", DT_LEFT);
+        if (g_capture) hints("Press the new key", { { PG_EAST, CELLPAD_KB_PAUSE, "cancel" } });
+        else if (g_ksel == K_RESET) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "reset" }, { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+        else hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "change" }, { PG_WEST, CELLPAD_KB_SQUARE, "remove" },
+                              { PG_DPAD_LR, CELLPAD_KB_LEFT, "column" }, { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+        SelectObject(g_dc, old);
+        DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+        GdiFlush();
+        return;
+    }
     text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "PCIFIC SETTINGS", DT_LEFT);
     const int top = 15 * u, rh = 9 * u, shown = 7;   /* rows on the page; the list scrolls */
     if (g_sel < g_first) g_first = g_sel;
@@ -327,6 +659,16 @@ static void paint(int w, int h)
     bool restart = false;
     for (int i = 0; i < R_COUNT; i++) {
         const bool is_name = i == R_NAME;
+        if (i == R_KEYS || i == R_PAD) {       /* open the keys / controller pages; nothing to restart for */
+            if (i < g_first || i >= g_first + shown) continue;
+            const int y = top + (i - g_first) * rh;
+            const bool sel = i == g_sel;
+            fill(4 * u, y, w - 4 * u, y + rh - u, sel ? lava : RGB(44, 44, 44));
+            SelectObject(g_dc, row);
+            text(7 * u, y, w / 2, y + rh - u, sel ? RGB(0, 0, 0) : white, i == R_KEYS ? "Keyboard controls" : "Controller buttons", DT_LEFT);
+            text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, sel ? "Change  >" : "Change", DT_RIGHT);
+            continue;
+        }
         const Setting* s = is_name ? nullptr : &g_set[i];
         const bool changed_ = is_name ? g_name != g_name_booted : !s->live && s->value != s->booted;
         if (i < g_first || i >= g_first + shown) { restart |= changed_; continue; }
@@ -335,7 +677,7 @@ static void paint(int w, int h)
         restart |= changed;
         fill(4 * u, y, w - 4 * u, y + rh - u, sel ? (is_name && g_editing ? RGB(255, 225, 120) : lava) : RGB(44, 44, 44));
         SelectObject(g_dc, row);
-        text(7 * u, y, w / 2, y + rh - u, sel ? RGB(0, 0, 0) : white, is_name ? "Online name" : s->label, DT_LEFT);
+        text(7 * u, y, w / 2, y + rh - u, sel ? RGB(0, 0, 0) : white, is_name ? "Player name" : s->label, DT_LEFT);
         std::string v = is_name ? name_text() : value_text(*s);
         if (changed && !(is_name && g_editing)) v += " *";
         if (sel && !(is_name && g_editing)) v = "<  " + v + "  >";
@@ -348,15 +690,22 @@ static void paint(int w, int h)
     SelectObject(g_dc, small_);
     const char* help = g_sel == R_NAME
         ? (g_name_bad ? "A name needs 3 to 16 letters, digits, - or _, and must start with a letter."
-                      : "Your name in online games. Others see it in lobbies and races.")
+                      : "Your name in the game, as on Choose Your Driver, and in online lobbies and races.")
+        : g_sel == R_KEYS ? "Choose the keys for driving and menus. They change right away."
+        : g_sel == R_PAD ? "Choose which controller button does what. They change right away."
         : g_set[g_sel].help;
     text(5 * u, 82 * u, w - 5 * u, 88 * u, g_name_bad && g_sel == R_NAME ? RGB(255, 110, 80) : white, help, DT_LEFT);
     text(5 * u, 88 * u, w - 5 * u, 93 * u, restart ? lava : dim,
          restart ? "* Restart the game to use this setting." : "Volume and Fullscreen change right away. The others need a restart.", DT_LEFT);
-    text(5 * u, 93 * u, w - 5 * u, 99 * u, dim,
-         g_editing ? "Up/Down: letter  Left/Right: move  Square: delete  Cross: done  Circle: cancel"
-         : g_sel == R_NAME ? "Cross: edit     Circle / Esc: save and go back"
-                           : "Left / Right: change     Circle / Esc: save and go back", DT_LEFT);
+    if (g_editing && kind == GK_KBM)
+        hints("Type your name", { { PG_KEY, -1, "done", VK_RETURN }, { PG_KEY, -1, "delete", VK_BACK },
+                                  { PG_KEY, -1, "cancel", VK_ESCAPE } });
+    else if (g_editing)
+        hints(nullptr, { { PG_DPAD_UD, -1, "letter" }, { PG_DPAD_LR, -1, "move" }, { PG_WEST, -1, "delete" },
+                         { PG_SOUTH, -1, "done" }, { PG_EAST, -1, "cancel" } });
+    else if (g_sel == R_NAME) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "edit" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
+    else if (g_sel == R_KEYS || g_sel == R_PAD) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "open" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
+    else hints(nullptr, { { PG_DPAD_LR, CELLPAD_KB_LEFT, "change" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
     SelectObject(g_dc, old);
     DeleteObject(big); DeleteObject(row); DeleteObject(small_);
     GdiFlush();
@@ -388,6 +737,7 @@ static int overlay(unsigned bw, unsigned bh, unsigned* pw, unsigned* ph,
         SelectObject(g_dc, g_bmp);
         g_px = (uint32_t*)bits; g_w = w; g_h = h; g_drawn = 0;
     }
+    if (pad_glyph_kind() != g_painted_kind) g_version++;   /* hints follow the device used last */
     if (g_drawn != g_version) {
         SetGraphicsMode(g_dc, GM_ADVANCED);
         const XFORM xf = { (float)w / lw, 0, 0, (float)h / lh, 0, 0 };
@@ -617,7 +967,7 @@ static void guest_hide(ppu_context* ctx)
 static void guest_open(ppu_context*)
 {
     std::lock_guard<std::mutex> lk(g_lock);
-    g_open = true; g_deaf = true; g_sel = 0; g_first = 0; g_version++;
+    g_open = true; g_deaf = true; g_sel = 0; g_first = 0; g_kpage = g_capture = g_kwait = false; g_ppage = g_pcap = g_pwait = false; g_version++;
     SLOG("opened");
 }
 
@@ -625,9 +975,11 @@ extern "C" int settings_menu_is_open() { return g_open; }
 
 extern "C" void settings_menu_init()
 {
+    if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
+    keys_load();             /* the keyboard's keys, with or without this page */
+    pad_load();              /* and the controller's buttons */
     const char* off = getenv("MS_SETTINGS_MENU");
     if (off && *off == '0') return;
-    if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
     if (FILE* vf = fopen("version.txt", "r")) {
         char v[32] = "";
         if (fgets(v, sizeof v, vf)) {

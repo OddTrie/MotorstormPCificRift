@@ -1,6 +1,6 @@
 # Mods
 
-Each folder in `mods/` is one mod. Press **F10** in game (or **L3 + R3**, both sticks, on a controller) to open the mod menu and turn mods and cheats on or off. On a controller the d-pad moves, Cross / A toggles and Circle / B closes; the button hints at the bottom follow whichever device you used last. Outside the game, `MotorStormLauncher.exe` in the project root does the same, and also builds mods that ship a `build.py`.
+Each folder in `mods/` is one mod. Press **F10** in game (or hold **View / Select** and press **Start** on a controller) to open the mod menu and turn mods and cheats on or off. On a controller the d-pad moves, Cross / A toggles and Circle / B closes; the button hints at the bottom follow whichever device you used last. Outside the game, `MotorStormLauncher.exe` in the project root does the same, and also builds mods that ship a `build.py`.
 
 Folders whose names start with `_` or `.` are not mods. `_sdk` holds the plugin header and examples, and `_cache` is the game's scratch space for modded archives.
 
@@ -24,6 +24,8 @@ These ship switched off. Turn them on with F10 or in `mods/mods.toml`. Each fold
 | `example_tall_palms` | Editing meshes in an `.rpk`: Kanaloa Bay's palm trees 2.5× taller | Run `python mods/example_tall_palms/build.py` first, then race at Kanaloa Bay. Don't combine with `example_autumn_jungle` (same `.rpk`) |
 | `example_stopwatch` | Lua: hotkeys, per-frame state, `require` | F7 starts and stops it, F8 logs a split; times appear in the game log |
 | `example_collision_check` | Lua memory reads: proves in game that a geometry mod's collision was loaded (checks `example_tall_palms` by default) | Build `example_tall_palms`, run `python mods/example_collision_check/build.py`, enable both, race at Kanaloa Bay, look for `PASS` in the game log |
+| `example_trainer` | Lua cheats: a `patches.txt` switch (shows in F10 and the launcher) driven by a script with a sanity check. Infinite boost, super speed, hold-to-turbo, an on-screen speedometer (`ms.gauge`) | Enable it, then in a race press F4 (speedometer), F6 (boost) / F7 (speed) or hold F8 (turbo). F10 and the launcher list the same switches |
+| `example_custom_track` | A new track with its own terrain: Kanaloa Bay copied to `track_custom01` with a 2.5 m bank across the first straight, a new Festival ticket that races on it, and a Lua check that the new collision is loaded and driven over. Mod `files/` can add new files to an archive, not only replace them | Run `python mods/example_custom_track/build.py` first (writes about 88 MB; `--flat` skips the bank), then Festival -> Earth Zone -> Custom Track 01, the first ticket, and look for `PASS` in the game log |
 
 ## Layout
 
@@ -109,7 +111,8 @@ The hard part is the MOPP, Havok's compiled search tree over the triangles: a tr
 tree holds for it is never found, so cars fall through it. `--mopp widen` stretches the existing tree's bounds (small
 edits only), `--mopp rebuild` compiles a new tree for the whole body and writes it over the old code, and the
 default `auto` widens when it can and rebuilds otherwise. The pack is only written if every triangle that was
-reachable before still is. Untested so far:
+reachable before still is. `example_custom_track` shows the whole thing on a new track slot, with an in-game check, and
+its `--terrain-obj` option runs `--from-render` on terrain sculpted in Blender (passed in game). Untested so far:
 edits to water collision in game.
 
 File changes take effect on the next start. Each set of modded files gets its own game cache under `mods/_cache/`, because the game trusts its cache over the archive. You can delete that folder at any time.
@@ -172,4 +175,4 @@ Define a global `on_frame(frame)` to run every frame, and `on_shutdown()` to run
 
 - `MODS=0` turns the whole loader off.
 - `MODS_DIR=<path>` uses another mods folder. The default is `mods/` next to the exe, or one folder up.
-- `MODS_MENU_PAD=0` keeps the controller out of the mod menu (no L3 + R3).
+- `MODS_MENU_PAD=0` keeps the controller out of the mod menu (no View + Start).

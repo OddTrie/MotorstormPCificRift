@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include "../keybinds.h"
+
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "uxtheme.lib")
@@ -320,7 +322,7 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS,
     TIMER_WATCH = 1,
     WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
 };
@@ -789,7 +791,7 @@ static void play()
     wchar_t nb[64] = L""; GetWindowTextW(g_name, nb, 64);
     wstring name = nb;
     if (!name_ok(name)) {
-        MessageBoxW(g_wnd, L"The online name needs 3 to 16 letters, digits, - or _, and must start with a letter.\n\nLeave it empty to use your Windows user name.",
+        MessageBoxW(g_wnd, L"The player name needs 3 to 16 letters, digits, - or _, and must start with a letter.\n\nLeave it empty to use your Windows user name.",
                     L"PCific Rift Recomp", MB_OK | MB_ICONWARNING);
         SetFocus(g_name); return;
     }
@@ -924,9 +926,10 @@ static void create_controls()
 
     g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 706, 200, 22, ID_STATUS);
     ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 218, 701, 80, 28, ID_GFX);
-    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 304, 701, 80, 28, ID_WHEEL);
-    ctl(L"STATIC", L"Online name", SS_LEFT, 392, 707, 76, 20, 0);
-    g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 470, 703, 160, 26, ID_NAME);
+    ctl(L"BUTTON", L"Controls...", BS_PUSHBUTTON | WS_TABSTOP, 304, 701, 80, 28, ID_KEYS);
+    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 390, 701, 70, 28, ID_WHEEL);
+    ctl(L"STATIC", L"Player name", SS_LEFT, 466, 707, 72, 20, 0);
+    g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 538, 703, 96, 26, ID_NAME);
     SendMessageW(g_name, EM_SETLIMITTEXT, 16, 0);
     SendMessageW(g_name, EM_SETCUEBANNER, TRUE, (LPARAM)L"your user name");
     g_play = ctl(L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, 640, 698, 130, 38, ID_PLAY);
@@ -1133,6 +1136,372 @@ static void wheel_settings()
     ShowWindow(p, SW_SHOW);
 }
 
+/* ---------------------------------------------------------------- keyboard controls */
+/* launcher.ini [keys] (src/keybinds.h): the game reads them at boot, and the
+   PCific settings page in the game edits the same keys. Click a key, then
+   press the new one. A thread keyboard hook takes that press (and its release)
+   before any control sees it, so Space, Enter, Tab and Esc can be bound too. */
+enum { ID_K_OK = 600, ID_K_CANCEL, ID_K_DEFAULTS, ID_K_REMOVE, ID_K_FIRST };
+static HWND g_keys_wnd, g_k_btn[CELLPAD_KB_COUNT][2], g_k_status, g_k_remove;
+static int g_k_bind[CELLPAD_KB_COUNT][2];
+static int g_k_cap = -1;                     /* the slot waiting for a key: action * 2 + slot */
+static int g_k_cap_vk;                       /* the key taken, swallowed until it is released */
+static HHOOK g_k_hook;
+enum { WM_APP_KEY = WM_APP + 50 };
+
+static wstring widen(const char* s) { wstring w; while (s && *s) w += (wchar_t)(unsigned char)*s++; return w; }
+
+static wstring key_label(int vk)
+{
+    char b[16]; const char* n = vk ? kb_display(vk, b, sizeof b) : nullptr;
+    return n ? kb_wide(n) : L"-";
+}
+
+static void keys_status(const wstring& s) { SetWindowTextW(g_k_status, s.c_str()); }
+
+static void keys_refresh()
+{
+    for (int a = 0; a < CELLPAD_KB_COUNT; a++)
+        for (int j = 0; j < 2; j++)
+            SetWindowTextW(g_k_btn[a][j], g_k_cap == a * 2 + j ? L"press a key..." : key_label(g_k_bind[a][j]).c_str());
+    EnableWindow(g_k_remove, g_k_cap >= 0);
+}
+
+static void keys_unhook()
+{
+    if (g_k_hook) { UnhookWindowsHookEx(g_k_hook); g_k_hook = nullptr; }
+    g_k_cap_vk = 0;
+}
+
+static LRESULT CALLBACK keys_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && g_keys_wnd) {
+        const bool up = (lp & 0x80000000) != 0;
+        const int vk = kb_generic((int)wp);
+        if (g_k_cap_vk) {                    /* the bound key: swallow until it is up */
+            if (up && vk == g_k_cap_vk) keys_unhook();
+            return 1;
+        }
+        if (!up && g_k_cap >= 0) { g_k_cap_vk = vk; PostMessageW(g_keys_wnd, WM_APP_KEY, (WPARAM)vk, 0); return 1; }
+    }
+    return CallNextHookEx(g_k_hook, code, wp, lp);
+}
+
+static void keys_capture(int slot)
+{
+    if (g_k_cap == slot) {                   /* the same key again: cancel */
+        g_k_cap = -1; keys_unhook(); keys_refresh(); keys_status(L"Not changed.");
+        return;
+    }
+    g_k_cap = slot;
+    keys_unhook();
+    g_k_hook = SetWindowsHookExW(WH_KEYBOARD, keys_hook, nullptr, GetCurrentThreadId());
+    keys_refresh();
+    keys_status(L"Press the new key. Click it again to cancel, or Remove to leave it empty.");
+}
+
+static void keys_take(int vk)
+{
+    if (g_k_cap < 0) return;
+    const int a = g_k_cap / 2, j = g_k_cap % 2;
+    char b[16];
+    if (kb_reserved(vk)) keys_status(L"F10 opens the mod menu in the game, so it can't be used.");
+    else if (!kb_name(vk, b, sizeof b)) keys_status(L"That key can't be used.");
+    else {
+        int was;
+        kb_assign(g_k_bind, a, j, vk, &was);
+        keys_status(was >= 0 ? key_label(vk) + L" was on " + widen(kKbActions[was].label) + L": removed there." : L"");
+    }
+    g_k_cap = -1;
+    keys_refresh();
+}
+
+static void keys_close(bool save)
+{
+    keys_unhook(); g_k_cap = -1;
+    if (save) {
+        for (int a = 0; a < CELLPAD_KB_COUNT; a++) {
+            char v[64]; kb_format_pair(g_k_bind[a], v, sizeof v);
+            WritePrivateProfileStringW(L"keys", widen(kKbActions[a].ini).c_str(), widen(v).c_str(), ini().c_str());
+        }
+        set_status(L"Keyboard controls saved: they apply from the next Play.");
+    }
+    EnableWindow(g_wnd, TRUE);
+    SetForegroundWindow(g_wnd);
+    DestroyWindow(g_keys_wnd);
+    g_keys_wnd = nullptr;
+}
+
+static LRESULT CALLBACK keys_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_APP_KEY: keys_take((int)wp); return 0;
+    case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        if (id == ID_K_OK) { keys_close(true); return 0; }
+        if (id == ID_K_CANCEL) { keys_close(false); return 0; }
+        if (id == ID_K_DEFAULTS) {
+            g_k_cap = -1; keys_unhook();
+            for (int a = 0; a < CELLPAD_KB_COUNT; a++) { g_k_bind[a][0] = kKbActions[a].def[0]; g_k_bind[a][1] = kKbActions[a].def[1]; }
+            keys_refresh(); keys_status(L"All keys are back to the defaults. OK saves them.");
+            return 0;
+        }
+        if (id == ID_K_REMOVE && g_k_cap >= 0) {
+            int was; kb_assign(g_k_bind, g_k_cap / 2, g_k_cap % 2, 0, &was);
+            g_k_cap = -1; keys_unhook(); keys_refresh(); keys_status(L"");
+            return 0;
+        }
+        if (id >= ID_K_FIRST && id < ID_K_FIRST + CELLPAD_KB_COUNT * 2) { keys_capture(id - ID_K_FIRST); return 0; }
+        break;
+    }
+    case WM_CLOSE: keys_close(false); return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, (GetWindowLongW((HWND)lp, GWL_STYLE) & SS_NOPREFIX) ? C_DIM : C_TEXT);
+        SetBkColor(dc, C_BG); SetBkMode(dc, TRANSPARENT);
+        return (LRESULT)g_bg_brush;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void keys_settings()
+{
+    if (g_keys_wnd) { SetForegroundWindow(g_keys_wnd); return; }
+    static bool reg;
+    if (!reg) {
+        WNDCLASSEXW wc = {sizeof wc};
+        wc.lpfnWndProc = keys_proc; wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = g_bg_brush;
+        wc.lpszClassName = L"PCificKeySettings";
+        RegisterClassExW(&wc); reg = true;
+    }
+    for (int a = 0; a < CELLPAD_KB_COUNT; a++) {
+        g_k_bind[a][0] = kKbActions[a].def[0]; g_k_bind[a][1] = kKbActions[a].def[1];
+        wchar_t v[64];
+        GetPrivateProfileStringW(L"keys", widen(kKbActions[a].ini).c_str(), L"", v, 64, ini().c_str());
+        char n[64]; int i = 0;
+        for (; v[i] && i < 63; i++) n[i] = v[i] < 128 ? (char)v[i] : '?';
+        n[i] = 0;
+        if (n[0]) kb_parse_pair(n, g_k_bind[a]);
+    }
+    g_k_cap = -1;
+    const int half = (CELLPAD_KB_COUNT + 1) / 2, rh = 30, top = 52, colw = 380;
+    const int W = 16 + 2 * colw, H = top + half * rh + 92;
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = {0, 0, S(W), S(H)};
+    AdjustWindowRectEx(&r, style, FALSE, 0);
+    RECT o; GetWindowRect(g_wnd, &o);
+    const int w = r.right - r.left, hh = r.bottom - r.top;
+    g_keys_wnd = CreateWindowExW(0, L"PCificKeySettings", L"Keyboard controls", style,
+                                 o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - hh) / 2, w, hh,
+                                 g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND p = g_keys_wnd;
+    wctl(p, L"STATIC", L"Click a key, then press the new one. Each action can have two keys. For accelerate, brake and "
+                       L"pause the first key also moves through menus (Up, Down, Back). Controllers have their own page.",
+         SS_LEFT | SS_NOPREFIX, 16, 10, W - 32, 38, 0);
+    for (int a = 0; a < CELLPAD_KB_COUNT; a++) {
+        const int x = 16 + (a / half) * colw, y = top + (a % half) * rh;
+        wctl(p, L"STATIC", widen(kKbActions[a].label).c_str(), SS_LEFT, x, y + 5, 190, 20, 0);
+        for (int j = 0; j < 2; j++)
+            g_k_btn[a][j] = wctl(p, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, x + 196 + j * 84, y, 78, 26, ID_K_FIRST + a * 2 + j);
+    }
+    const int yb = top + half * rh + 8;
+    g_k_status = wctl(p, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 16, yb, W - 32, 20, 0);
+    g_k_remove = wctl(p, L"BUTTON", L"Remove", BS_PUSHBUTTON | WS_TABSTOP, 16, yb + 34, 78, 28, ID_K_REMOVE);
+    wctl(p, L"BUTTON", L"Defaults", BS_PUSHBUTTON | WS_TABSTOP, 100, yb + 34, 78, 28, ID_K_DEFAULTS);
+    wctl(p, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, W - 16 - 162, yb + 34, 78, 28, ID_K_OK);
+    wctl(p, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, W - 16 - 78, yb + 34, 78, 28, ID_K_CANCEL);
+    keys_refresh();
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(p, SW_SHOW);
+}
+
+/* ------------------------------------------------- controller buttons (#22) */
+/* launcher.ini [pad]: which physical button does each game button (keybinds.h).
+   One list per action; picking a button another action has swaps the two. */
+enum { ID_P_OK = 700, ID_P_CANCEL, ID_P_DEFAULTS, ID_P_FIRST };
+static HWND g_pad_wnd, g_p_status, g_p_which, g_p_cb[CELLPAD_PB_COUNT];
+static int g_p_bind[CELLPAD_PB_COUNT];
+static int g_p_kind = -2;                       /* kPbName row of the pad shown; -1 none found */
+
+/* The controller that is plugged in: 1 PlayStation, 2 Nintendo, 0 Xbox (or
+   any XInput pad), -1 none. Raw input lists HID pads by vendor, which is how
+   the game tells them apart too (ps3recomp pad_host_win.inc); Steam's virtual
+   pad (Valve) is skipped, the real one behind it counts. */
+static int pad_detect()
+{
+    int kind = -1;
+    UINT n = 0;
+    if (GetRawInputDeviceList(nullptr, &n, sizeof(RAWINPUTDEVICELIST)) == 0 && n) {
+        std::vector<RAWINPUTDEVICELIST> list(n);
+        n = GetRawInputDeviceList(list.data(), &n, sizeof(RAWINPUTDEVICELIST));
+        for (UINT i = 0; i < n && n != (UINT)-1; i++) {
+            if (list[i].dwType != RIM_TYPEHID) continue;
+            RID_DEVICE_INFO di = {}; di.cbSize = sizeof di; UINT sz = sizeof di;
+            if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &di, &sz) == (UINT)-1) continue;
+            const RID_DEVICE_INFO_HID& h = di.hid;
+            if (h.usUsagePage != 1 || (h.usUsage != 4 && h.usUsage != 5)) continue;   /* joystick, gamepad */
+            if (h.dwVendorId == 0x054C) return 1;
+            if (h.dwVendorId == 0x057E) return 2;
+            if (h.dwVendorId != 0x28DE) kind = 0;
+        }
+    }
+    typedef DWORD (WINAPI *XGetState)(DWORD, void*);
+    static XGetState xget = [] {
+        HMODULE m = LoadLibraryW(L"xinput1_4.dll");
+        if (!m) m = LoadLibraryW(L"xinput9_1_0.dll");
+        return m ? (XGetState)GetProcAddress(m, "XInputGetState") : (XGetState)nullptr;
+    }();
+    if (xget) for (DWORD u = 0; u < 4; u++) { BYTE st[16]; if (xget(u, st) == 0) return 0; }
+    return kind;
+}
+
+/* Names in the lists for the pad found (both, "A / Cross", when none is). */
+static void pad_names(int kind)
+{
+    if (kind == g_p_kind) return;
+    g_p_kind = kind;
+    static const wchar_t* const which[3] = { L"Xbox controller", L"PlayStation controller", L"Nintendo controller" };
+    SetWindowTextW(g_p_which, kind >= 0 ? (std::wstring(L"Buttons named for the ") + which[kind] + L" that is plugged in.").c_str()
+                                        : L"No controller found: names are Xbox / PlayStation. Plug one in to see its own.");
+    for (int r = 0; r < CELLPAD_PB_COUNT; r++) {
+        SendMessageW(g_p_cb[r], CB_RESETCONTENT, 0, 0);
+        for (int k = 0; k < CELLPAD_PB_COUNT; k++) {
+            char nb[48];
+            if (kind >= 0) snprintf(nb, sizeof nb, "%s", kPbName[kind][k]); else pb_both_name(k, nb, sizeof nb);
+            SendMessageW(g_p_cb[r], CB_ADDSTRING, 0, (LPARAM)widen(nb).c_str());
+        }
+    }
+}
+static void pad_btn_name(int phys, char* b, size_t n)
+{
+    if (g_p_kind >= 0) snprintf(b, n, "%s", kPbName[g_p_kind][phys & 15]); else pb_both_name(phys, b, n);
+}
+
+static void pad_refresh()
+{
+    for (int r = 0; r < CELLPAD_PB_COUNT; r++) SendMessageW(g_p_cb[r], CB_SETCURSEL, g_p_bind[kPbActions[r].bit], 0);
+}
+static void pad_close(bool save)
+{
+    if (save) {
+        for (const PbAction& a : kPbActions)
+            WritePrivateProfileStringW(L"pad", widen(a.ini).c_str(), widen(kPbIni[g_p_bind[a.bit]]).c_str(), ini().c_str());
+        set_status(L"Controller buttons saved: they apply from the next Play.");
+    }
+    KillTimer(g_pad_wnd, 1);
+    EnableWindow(g_wnd, TRUE);
+    SetForegroundWindow(g_wnd);
+    DestroyWindow(g_pad_wnd);
+    g_pad_wnd = nullptr;
+}
+static LRESULT CALLBACK pad_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        if (id == ID_P_OK) { pad_close(true); return 0; }
+        if (id == ID_P_CANCEL) { pad_close(false); return 0; }
+        if (id == ID_P_DEFAULTS) { pb_defaults(g_p_bind); pad_refresh(); SetWindowTextW(g_p_status, L"All buttons are back to the defaults. OK saves them."); return 0; }
+        if (id >= ID_P_FIRST && id < ID_P_FIRST + CELLPAD_PB_COUNT && HIWORD(wp) == CBN_SELCHANGE) {
+            const int r = id - ID_P_FIRST, phys = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+            if (phys < 0) return 0;
+            const int other = pb_assign(g_p_bind, kPbActions[r].bit, phys);
+            pad_refresh();
+            char b[48]; pad_btn_name(phys, b, sizeof b);
+            SetWindowTextW(g_p_status, other >= 0 ? (widen(b) + L" was on " + widen(kPbActions[pb_row(other)].label) + L": swapped.").c_str() : L"");
+            return 0;
+        }
+        break;
+    }
+    case WM_TIMER: {                           /* a pad plugged in or out: rename */
+        bool open = false;
+        for (HWND cb : g_p_cb) open |= SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0) != 0;
+        const int k = pad_detect();
+        if (!open && k != g_p_kind) { pad_names(k); pad_refresh(); }
+        return 0;
+    }
+    case WM_CLOSE: pad_close(false); return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, (GetWindowLongW((HWND)lp, GWL_STYLE) & SS_NOPREFIX) ? C_DIM : C_TEXT);
+        SetBkColor(dc, C_BG); SetBkMode(dc, TRANSPARENT);
+        return (LRESULT)g_bg_brush;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+static void pad_settings()
+{
+    if (g_pad_wnd) { SetForegroundWindow(g_pad_wnd); return; }
+    static bool reg;
+    if (!reg) {
+        WNDCLASSEXW wc = {sizeof wc};
+        wc.lpfnWndProc = pad_proc; wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = g_bg_brush;
+        wc.lpszClassName = L"PCificPadSettings";
+        RegisterClassExW(&wc); reg = true;
+    }
+    pb_defaults(g_p_bind);
+    int b[CELLPAD_PB_COUNT]; pb_defaults(b);
+    for (const PbAction& a : kPbActions) {
+        wchar_t v[32];
+        GetPrivateProfileStringW(L"pad", widen(a.ini).c_str(), L"", v, 32, ini().c_str());
+        char n[32]; int i = 0;
+        for (; v[i] && i < 31; i++) n[i] = v[i] < 128 ? (char)v[i] : '?';
+        n[i] = 0;
+        const int phys = n[0] ? pb_parse(n) : -1;
+        if (phys >= 0) b[a.bit] = phys;
+    }
+    if (pb_valid(b)) memcpy(g_p_bind, b, sizeof b);
+    const int half = CELLPAD_PB_COUNT / 2, rh = 30, top = 52, colw = 380;
+    const int W = 16 + 2 * colw, H = top + half * rh + 92;
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = {0, 0, S(W), S(H)};
+    AdjustWindowRectEx(&r, style, FALSE, 0);
+    RECT o; GetWindowRect(g_wnd, &o);
+    const int w = r.right - r.left, hh = r.bottom - r.top;
+    g_pad_wnd = CreateWindowExW(0, L"PCificPadSettings", L"Controller buttons", style,
+                                o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - hh) / 2, w, hh,
+                                g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND p = g_pad_wnd;
+    wctl(p, L"STATIC", L"Pick a button for each action; picking one that is in use swaps the two. Sticks stay as they are.",
+         SS_LEFT | SS_NOPREFIX, 16, 6, W - 32, 20, 0);
+    g_p_which = wctl(p, L"STATIC", L"", SS_LEFT, 16, 26, W - 32, 20, 0);
+    for (int a = 0; a < CELLPAD_PB_COUNT; a++) {
+        const int x = 16 + (a / half) * colw, y = top + (a % half) * rh;
+        wctl(p, L"STATIC", widen(kPbActions[a].label).c_str(), SS_LEFT, x, y + 5, 190, 20, 0);
+        g_p_cb[a] = wctl(p, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 196, y, 162, 400, ID_P_FIRST + a);
+    }
+    g_p_kind = -2;
+    pad_names(pad_detect());
+    SetTimer(p, 1, 1000, nullptr);
+    const int yb = top + half * rh + 8;
+    g_p_status = wctl(p, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 16, yb, W - 32, 20, 0);
+    wctl(p, L"BUTTON", L"Defaults", BS_PUSHBUTTON | WS_TABSTOP, 16, yb + 34, 78, 28, ID_P_DEFAULTS);
+    wctl(p, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, W - 16 - 162, yb + 34, 78, 28, ID_P_OK);
+    wctl(p, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, W - 16 - 78, yb + 34, 78, 28, ID_P_CANCEL);
+    pad_refresh();
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(p, SW_SHOW);
+}
+
+/* Controls...: a small menu, keyboard or controller. */
+static void controls_menu(HWND btn)
+{
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Keyboard keys...");
+    AppendMenuW(m, MF_STRING, 2, L"Controller buttons...");
+    RECT r; GetWindowRect(btn, &r);
+    const int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, r.left, r.bottom, 0, g_wnd, nullptr);
+    DestroyMenu(m);
+    if (pick == 1) keys_settings();
+    else if (pick == 2) pad_settings();
+}
+
 /* ---------------------------------------------------------------- graphics */
 /* launcher.ini gfx_*: the game's mod loader edits its quality file
    (scripts/viewportquality.xml) with them at boot (src/mods/mod_loader.cpp).
@@ -1313,6 +1682,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_PLAY: play(); break;
         case ID_BUILD_GAME: build_game(); break;
         case ID_WHEEL: wheel_settings(); break;
+        case ID_KEYS: controls_menu((HWND)lp); break;
         case ID_GFX: gfx_settings(); break;
         case ID_LAST_LOG: {
             wstring d = last_run_dir();

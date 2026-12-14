@@ -18,7 +18,7 @@
  * blocks appended after the original data, which is read in place. A path the
  * game opens loose is redirected to the mod's copy directly.
  *
- * F10 (or L3 + R3 on a controller) opens the mod menu. MODS=0 turns the whole
+ * F10 (or hold Select / View + press Start on a controller) opens the mod menu. MODS=0 turns the whole
  * loader off.
  */
 #ifndef NOMINMAX
@@ -64,6 +64,8 @@ extern volatile int cellPad_host_keyboard_suppressed;
 /* cellPad.c: port 0's digital buttons on each poll (DIGITAL1 | DIGITAL2 << 8),
  * nonzero = the game sees a neutral pad; the PCific settings page sets it first. */
 extern int (*volatile cellPad_host_menu_input)(unsigned buttons);
+/* Nonzero: cellPad keeps Select from the game while it is held (the menu's chord). */
+extern volatile int cellPad_host_select_chord;
 /* What is on screen (cellPad_ui.h: 0 driving, 1 menu, 2 paused, 3 host page). */
 extern int (*volatile cellPad_host_ui_state)(void);
 /* Last device the player touched: 0 keyboard, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 generic. */
@@ -1190,7 +1192,7 @@ static void plugins_shutdown()
 }
 
 /* ------------------------------------------------------------------------
- * Menu (F10 on the keyboard, L3 + R3 on a controller): drawn by the renderer
+ * Menu (F10 on the keyboard, hold Select + press Start on a controller): drawn by the renderer
  * over the game's frame. While it is open the game sees neither the keys nor the pad. The
  * hints in the footer follow the device used last: keyboard keys, or the
  * buttons of the controller in hand (Xbox, PlayStation, Nintendo).
@@ -1485,17 +1487,19 @@ static volatile LONG g_pad_cmd = 0;               /* PC_* for the menu thread */
 static int (*g_menu_input_next)(unsigned) = NULL; /* the PCific settings page */
 static int pad_menu_input(unsigned btn)
 {
-    enum { B_L3 = 0x02, B_R3 = 0x04, B_UP = 0x10, B_DOWN = 0x40, B_L1 = 0x400, B_R1 = 0x800,
+    enum { B_SELECT = 0x01, B_START = 0x08, B_UP = 0x10, B_DOWN = 0x40, B_L1 = 0x400, B_R1 = 0x800,
            B_CIRCLE = 0x2000, B_CROSS = 0x4000 };
     static unsigned prev, rep_at;
-    static bool deaf;   /* until L3, R3 and Circle (which open and close it) are up; a held throttle does not count */
+    static bool deaf;   /* until Select, Start and Circle (which open and close it) are up; a held throttle does not count */
     static bool was_open; static unsigned held;   /* buttons down when the menu opened (a held throttle) */
     if (g_menu_open && !was_open) held = btn;
     was_open = g_menu_open;
     held &= btn;                                  /* count again once released */
     unsigned edge = btn & ~prev & ~held;
     prev = btn;
-    const bool combo = (btn & (B_L3 | B_R3)) == (B_L3 | B_R3) && (edge & (B_L3 | B_R3));
+    /* Steam's desktop layout opens its keyboard on L3 + R3, so: hold Select
+     * (View), press Start. cellPad keeps the held Select from the game. */
+    const bool combo = (btn & B_SELECT) && (edge & B_START);
     if (g_menu_open) {
         const unsigned now = GetTickCount();
         const unsigned dirs = btn & (B_UP | B_DOWN);
@@ -1513,7 +1517,7 @@ static int pad_menu_input(unsigned btn)
         deaf = true;
         return 1;
     }
-    if (deaf) { if (!(btn & (B_L3 | B_R3 | B_CIRCLE))) deaf = false; else return 1; }
+    if (deaf) { if (!(btn & (B_SELECT | B_START | B_CIRCLE))) deaf = false; else return 1; }
     const int r = g_menu_input_next ? g_menu_input_next(btn) : 0;
     if (r) return r;
     if (combo) { InterlockedOr(&g_pad_cmd, PC_OPEN); deaf = true; return 1; }
@@ -1677,8 +1681,9 @@ static DWORD WINAPI menu_thread(LPVOID)
 {
     rsx_host_layers_release = layers_release;
     rsx_host_layers = layers_cb;
-    { const char* e = getenv("MODS_MENU_PAD");   /* 0: no L3 + R3, the pad never reaches the menu */
-      if (!(e && e[0] == '0')) { g_menu_input_next = cellPad_host_menu_input; cellPad_host_menu_input = pad_menu_input; } }
+    { const char* e = getenv("MODS_MENU_PAD");   /* 0: no Select + Start, the pad never reaches the menu */
+      if (!(e && e[0] == '0')) { g_menu_input_next = cellPad_host_menu_input; cellPad_host_menu_input = pad_menu_input;
+                                 cellPad_host_select_chord = 1; } }
     const int keys[] = { VK_F10, VK_ESCAPE, VK_UP, VK_DOWN, VK_RETURN, VK_SPACE, VK_PRIOR, VK_NEXT };
     bool was[sizeof keys / sizeof keys[0]] = {};
     bool release_wait = false;

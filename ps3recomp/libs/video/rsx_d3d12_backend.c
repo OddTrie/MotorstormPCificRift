@@ -5679,11 +5679,14 @@ static u32 tex_csum(const u8* base, u32 nbytes, int dense)
  *               "RPO1" is an overlay instead: same size as the texture, alpha-
  *               blended over the game's own decoded image at upload (DXT5 and
  *               RGBA8 sources), so only the changed parts need shipping.
+ *               "RPO2" is an overlay followed by one byte per pixel: 0 blends
+ *               the pixel as RPO1 does, 1 replaces it outright (alpha too), so
+ *               an overlay can also clear parts of a see-through texture.
  *               <variant> is any | kbm | xbox | ps | switch | generic, matched
  *               against the input device in use, so prompts and the controls
  *               map follow whatever the player last touched. TEX_REPLACE=0 off.
  * ------------------------------------------------------------------------- */
-typedef struct { u32 hash, w, h, fmt; int var, ov; u32 rw, rh; u8* px; } TexRepl;
+typedef struct { u32 hash, w, h, fmt; int var, ov; u32 rw, rh; u8* px; u8* mode; } TexRepl;
 static TexRepl* s_repl = NULL;
 static int s_nrepl = -1;
 static const char* const s_repl_vars[] = { "kbm", "xbox", "ps", "switch", "generic", "any" };
@@ -5724,27 +5727,32 @@ static void tex_repl_scan(const char* dir)
         if (vi < 0) continue;
         char pn[MAX_PATH * 2]; snprintf(pn, sizeof pn, "%s\\%s", dir, fd.cFileName);
         FILE* f = fopen(pn, "rb"); if (!f) continue;
-        u32 hdr[3] = {0}; u8* px = NULL;
+        u32 hdr[3] = {0}; u8* px = NULL; u8* mode = NULL;
         int ov = 0;
         if (fread(hdr, 4, 3, f) == 3 &&
             (hdr[0] == 0x314C5052u /* "RPL1" */ ||
-             (hdr[0] == 0x314F5052u /* "RPO1" */ && hdr[1] == w && hdr[2] == h && (ov = 1))) &&
+             ((hdr[0] == 0x314F5052u /* "RPO1" */ || hdr[0] == 0x324F5052u /* "RPO2" */) &&
+              hdr[1] == w && hdr[2] == h && (ov = 1))) &&
             hdr[1] && hdr[2] && hdr[1] <= 8192 && hdr[2] <= 8192) {
             size_t nb = (size_t)hdr[1] * hdr[2] * 4;
             px = (u8*)malloc(nb);
             if (px && fread(px, 1, nb, f) != nb) { free(px); px = NULL; }
+            if (px && hdr[0] == 0x324F5052u) {
+                mode = (u8*)malloc(nb / 4);
+                if (!mode || fread(mode, 1, nb / 4, f) != nb / 4) { free(mode); mode = NULL; free(px); px = NULL; }
+            }
         }
         fclose(f);
         if (!px) continue;
         if (s_nrepl == cap) {
             cap = cap ? cap * 2 : 16;
             TexRepl* nr = (TexRepl*)realloc(s_repl, sizeof(TexRepl) * (size_t)cap);
-            if (!nr) { free(px); break; }
+            if (!nr) { free(px); free(mode); break; }
             s_repl = nr;
         }
         TexRepl* r = &s_repl[s_nrepl++];
         r->hash = hs; r->fmt = fm; r->w = w; r->h = h; r->var = vi;
-        r->rw = hdr[1]; r->rh = hdr[2]; r->px = px; r->ov = ov;
+        r->rw = hdr[1]; r->rh = hdr[2]; r->px = px; r->ov = ov; r->mode = mode;
     } while (FindNextFileA(hf, &fd));
     FindClose(hf);
     s_repl_cap = cap;
@@ -5776,6 +5784,26 @@ static int tex_repl_variant(void)
     return v;
 }
 
+/* The port's say over a per-device image (src/prompt_glyphs.cpp: button
+ * prompts that follow the player's bindings). Called with the image about to
+ * be uploaded (RGBA8, w x h, the replacement or else the game's own decoded
+ * image), which it may draw on; returns 1 if it did. With rgba NULL it only
+ * says whether it would. rsx_host_repl_gen changes whenever its answers would,
+ * so textures drawn for the old bindings are redone. */
+int (*rsx_host_repl_edit)(u32 hash, u32 w, u32 h, int variant, u8* rgba) = NULL;
+u32 (*rsx_host_repl_gen)(void) = NULL;
+
+/* What a per-device texture was uploaded for: the variant and the bindings. */
+static int tex_repl_key(void)
+{
+    static u64 at = ~0ull; static int k = 0;
+    if (at != (u64)s_d3d.frame_count) {
+        at = (u64)s_d3d.frame_count;
+        k = tex_repl_variant() | (rsx_host_repl_gen ? (int)((rsx_host_repl_gen() & 0xFFFFFFu) << 4) : 0);
+    }
+    return k;
+}
+
 /* *cand is set when some replacement exists for this w/h/fmt and hash (in any
  * variant) -- such a texture must be re-checked when the device changes. */
 static const TexRepl* tex_repl_find(const u8* src, u32 nbytes, u32 w, u32 h, u32 fmt,
@@ -5787,7 +5815,10 @@ static const TexRepl* tex_repl_find(const u8* src, u32 nbytes, u32 w, u32 h, u32
     int any = 0;
     for (int i = 0; i < s_nrepl; i++)
         if (s_repl[i].w == w && s_repl[i].h == h && s_repl[i].fmt == (fmt & 0xFF)) { any = 1; break; }
-    if (!any) return NULL;
+    /* the port also draws some prompts with no file (variant -1: "known?",
+     * hash 0: "any of this size?") */
+    const int host = rsx_host_repl_edit && rsx_host_repl_edit(0, w, h, -1, NULL);
+    if (!any && !host) return NULL;
     if (!*hash_io) *hash_io = tex_csum(src, nbytes, 1) | 1u;
     const u32 hs = *hash_io;
     const int want = tex_repl_variant();
@@ -5800,6 +5831,7 @@ static const TexRepl* tex_repl_find(const u8* src, u32 nbytes, u32 w, u32 h, u32
         else if (r->var == 1) xbox = r;
         else if (r->var == TREPL_ANY) anyv = r;
     }
+    if (host && !*cand && rsx_host_repl_edit(hs, w, h, -1, NULL)) *cand = 1;
     if (exact) return exact;
     if (want == 4 && xbox) return xbox;   /* generic pads borrow the Xbox art */
     return anyv;
@@ -5834,7 +5866,7 @@ static void bc3_block(const u8* b, u8 out[16][4])
 /* Overlay replacement: decode the guest level 0 (BC3 or RGBA8) into dst
  * (w*h RGBA8) and alpha-blend the overlay over it. 0 if unsupported. */
 static int tex_repl_compose(u8* dst, const u8* src, u32 w, u32 h, const rsx_tex_layout* tl,
-                            const u8* ov)
+                            const u8* ov, const u8* mode)
 {
     if (tl->fmt == RSX_TEXFMT_BC3) {
         const u32 bw = (w + 3) / 4, bh = (h + 3) / 4; u8 px[16][4];
@@ -5850,6 +5882,7 @@ static int tex_repl_compose(u8* dst, const u8* src, u32 w, u32 h, const rsx_tex_
         rsx_texture_decode(dst, w * 4, src, w, h, tl, 1);
     } else return 0;
     for (u64 i = 0, n = (u64)w * h; i < n; i++) {
+        if (mode && mode[i]) { memcpy(dst + i * 4, ov + i * 4, 4); continue; }   /* RPO2 replace */
         const u32 oa = ov[i * 4 + 3];
         if (!oa) continue;
         u8* d = dst + i * 4;
@@ -6203,14 +6236,14 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
               if (every < 0) { const char* e = getenv("TEX_CSUM_EVERY"); every = e ? atoi(e) : 4; if (every < 1) every = 1; }
               if (every > 1 && c->stable >= 8 && ((s_d3d.frame_count + (u32)i) % (u32)every) != 0
                   && (u64)s_d3d.frame_count - c->checked < (u64)every
-                  && !(c->rcand && c->rvar != tex_repl_variant())) {
+                  && !(c->rcand && c->rvar != tex_repl_key())) {
                   c->used = 1; return i; } }
             const double _ct = perf_on() ? perf_now() : 0.0;
             c->checked = (u64)s_d3d.frame_count;
             u32 cs = TEX_CSUM(vm_base + c->off, nb);
             if (perf_on()) { s_tx_cst += perf_now() - _ct; s_tx_ncs++; s_tx_csb += (bpp == 1 && !dxt) ? nb : 4096; }
             /* A texture with per-device art is redone when the device changes. */
-            if (cs == c->csum && !(c->rcand && c->rvar != tex_repl_variant())) {
+            if (cs == c->csum && !(c->rcand && c->rvar != tex_repl_key())) {
                 if (c->stable < 0xFFFFu) c->stable++;
                 c->used = 1; return i; }
             c->stable = 0;
@@ -6342,8 +6375,32 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     u8* _rpx = NULL;   /* composed overlay image */
     if (_rp && _rp->ov) {
         _rpx = (u8*)malloc((size_t)w * h * 4);
-        if (!_rpx || !tex_repl_compose(_rpx, vm_base + off, w, h, &tl, _rp->px)) {
+        if (!_rpx || !tex_repl_compose(_rpx, vm_base + off, w, h, &tl, _rp->px, _rp->mode)) {
             free(_rpx); _rpx = NULL; _rp = NULL;
+        }
+    }
+    /* Bindings: the port may draw this device's prompt for the button the
+     * player moved (rsx_host_repl_edit). */
+    static TexRepl s_edited;
+    if (_rcand && !cube && rsx_host_repl_edit) {
+        const u32 ew = _rp ? _rp->rw : w, eh = _rp ? _rp->rh : h;
+        const int var = tex_repl_variant();
+        if (rsx_host_repl_edit(_rhash, ew, eh, var, NULL)) {
+            u8* img = _rpx;
+            if (!img) {
+                img = (u8*)malloc((size_t)ew * eh * 4);
+                if (img && _rp) memcpy(img, _rp->px, (size_t)ew * eh * 4);
+                else if (img) {                    /* the game's own image */
+                    u8* zero = (u8*)calloc((size_t)w * h, 4);
+                    if (!zero || !tex_repl_compose(img, vm_base + off, w, h, &tl, zero, NULL)) { free(img); img = NULL; }
+                    free(zero);
+                }
+            }
+            if (img && rsx_host_repl_edit(_rhash, ew, eh, var, img)) {
+                s_edited.hash = _rhash; s_edited.w = w; s_edited.h = h; s_edited.fmt = fmt & 0xFF;
+                s_edited.var = var; s_edited.ov = 0; s_edited.rw = ew; s_edited.rh = eh; s_edited.px = img;
+                _rp = &s_edited; _rpx = img;
+            } else if (img != _rpx) free(img);
         }
     }
     if (_rp) {   /* upload the replacement instead: RGBA8, its own size, 1 level */
@@ -6426,7 +6483,7 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
         t->cube = cube; t->mips = nlv; t->used = 1;
         t->isrepl = 1; t->rw = _rp->rw; t->rh = _rp->rh;
-        t->rcand = 1; t->rvar = tex_repl_variant();
+        t->rcand = 1; t->rvar = tex_repl_key();
         { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
           t->csum = TEX_CSUM(vm_base + off, nb); t->stable = 0; t->checked = (u64)s_d3d.frame_count; }
         { static int _n = 0; if (_n++ < 32)
@@ -6956,7 +7013,7 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
 
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->mips = nlv; t->used = 1;
-    t->isrepl = 0; t->rcand = _rcand; t->rvar = _rcand ? tex_repl_variant() : 0;
+    t->isrepl = 0; t->rcand = _rcand; t->rvar = _rcand ? tex_repl_key() : 0;
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = TEX_CSUM(vm_base + off, nb); t->stable = 0; t->checked = (u64)s_d3d.frame_count; }
     #undef TEX_CSUM

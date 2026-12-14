@@ -80,7 +80,14 @@ extern "C" int ms_autopilot_axis(ppu_context* ctx, int slot)
     const uint32_t ai = vm_read32(comp + 0x1FAC);
     if (ai != comp + 0x1FC0u) return 0;
     g_player_comp = comp;   /* kept with the autopilot off too: ms_player_competitor */
-    g_drive_poll_ms = GetTickCount64();   /* the game is reading the player's driving controls */
+    /* The game is reading the player's driving controls: a race is on. Not on
+     * the first-start Choose Your Driver screen (GitHub #23), which reads them
+     * for a competitor that is not on a track: its track position (+0x2D0) is
+     * -1 there, a segment index in a race. Latched on the competitor, so a -1
+     * mid-race does not end the race. */
+    { static uint32_t raced;
+      if (vm_read32(comp + 0x2D0) != 0xFFFFFFFFu) raced = comp;
+      if (comp == raced) g_drive_poll_ms = GetTickCount64(); }
     if (!ap_on()) {
         if (!cellPad_wheel_active()) return 0;
         if (slot == 0) wheel_track_speed(comp);

@@ -3,7 +3,8 @@ decrypted EBOOT.elf. Nothing lifted from the game ships with the installer.
 
   1. Lift with ppu_lifter.py (functions/imports JSON ship; they hold addresses only).
   2. Generate the HLE NID table with gen_hle_nids.py.
-  3. Re-apply the port's four hand edits (inline helpers, 60 fps ring gate, lock diag, Options entry).
+  3. Re-apply the port's five hand edits (inline helpers, 60 fps ring gate, lock diag, Options entry,
+     driving-control getters).
   4. Check every file against ppu_hashes.json.
 
     python regen_ppu.py <root> <EBOOT.elf> <sdk tools dir> <ps3recomp tools dir>
@@ -72,6 +73,22 @@ def patch_menu(s):
                 "void func_005BF6D0(ppu_context* ctx) {\n    PPU_MM_SNAP\n"
                 "    ms_menu_layout(ctx); /* PCIFIC entry in Options (src/settings_menu.cpp) */\n")
 
+# The JoyStickControls getters (steer, yaw, weight shift, brake, accelerate,
+# handbrake) call ms_autopilot_axis (src/autopilot.cpp). With the autopilot and
+# the wheel off it only records that the game is reading the player's driving
+# controls, which tells the keyboard a race is on when the front-end mode word
+# says otherwise (GitHub #19). It also feeds the steering wheel (MS_WHEEL).
+DRIVE_GETTERS = (("007DE508", 5), ("007DE538", 4), ("007DE568", 3),
+                 ("007DE598", 2), ("007DE5C8", 1), ("007DE5F8", 0))
+
+def patch_drive(s):
+    for i, (addr, slot) in enumerate(DRIVE_GETTERS):
+        head = f"void func_{addr}(ppu_context* ctx) {{\n    PPU_MM_SNAP\n"
+        decl = "extern \"C\" int ms_autopilot_axis(ppu_context* ctx, int slot);\n" if i == 0 else ""
+        s = once(s, head, decl + head +
+                 f"    if (ms_autopilot_axis(ctx, {slot})) return; /* MS_AUTOPILOT (src/autopilot.cpp) */\n")
+    return s
+
 def patch_lock(s):
     a = s.index("void func_004B63E0(ppu_context* ctx) {")
     b = s.index("\nvoid func_004B63F0(ppu_context* ctx) {", a)
@@ -109,7 +126,8 @@ def patch_dir(out):
     # The function edits: find the chunk that holds each function (chunking is stable, but look anyway).
     for fn, patch in (("void func_0039E60C(ppu_context* ctx) {", patch_ring),
                       ("void func_005BF6D0(ppu_context* ctx) {", patch_menu),
-                      ("void func_004B63E0(ppu_context* ctx) {", patch_lock)):
+                      ("void func_004B63E0(ppu_context* ctx) {", patch_lock),
+                      ("void func_007DE508(ppu_context* ctx) {", patch_drive)):
         hit = [n for n in sorted(os.listdir(out)) if n.endswith(".cpp") and fn in open(os.path.join(out, n), encoding="latin-1").read()]
         if len(hit) != 1:
             sys.exit(f"{fn}: found in {len(hit)} files")

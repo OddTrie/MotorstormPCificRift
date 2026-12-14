@@ -10,7 +10,7 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.10](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.10)**
+**[Download v0.1.11](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.11)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -84,10 +84,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.10-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.11-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.10-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.10-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.11-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.11-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
@@ -122,6 +122,15 @@ It remembers your choices for next time.
 The same settings are in the game itself, under **Options > Settings** (also in the pause
 menu's Options). Graphics changes apply the next time the game starts.
 
+To change the controls, press **Controls...** in the launcher and pick **Keyboard keys** or
+**Controller buttons**, or use **Keyboard controls** and **Controller buttons** on the in-game
+settings page, where changes apply straight away. Each driving action can have two keys.
+On a controller, picking a button that another action uses swaps the two. The game's button
+prompts ("Press A to Skip", the pause menu's footer) show the key or button you set, with key
+names as your keyboard layout shows them (Ø, Ä...). So do the controls pictures (before your
+first race and in Options > Wireless Controller Configuration) and Photo Mode's controls list;
+on a keyboard, the picture lights the keys you use.
+
 On Linux and the Steam Deck the launcher runs through Proton: open **MotorStorm PCific Rift
 Launcher** from the app menu (or run `motorstorm-pr --launcher`). The plain MotorStorm PCific Rift
 entry, and the one Setup adds to Steam, start the game straight away.
@@ -131,7 +140,7 @@ entry, and the one Setup adds to Steam, start the game straight away.
 Mods live in the `mods` folder, one folder per mod. Your game files are never changed, so
 turning a mod off puts everything back the way it was.
 
-Press **F10** during the game (or **L3 + R3**, both sticks, on a controller) to turn mods and cheats on or off. Cheats work straight away;
+Press **F10** during the game (or hold **View / Select** and press **Start** on a controller) to turn mods and cheats on or off. Cheats work straight away;
 other mods take effect the next time you start the game. You can also pick them in the
 launcher before playing.
 

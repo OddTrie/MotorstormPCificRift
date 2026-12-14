@@ -276,7 +276,10 @@ static int s_port_slot[PAD_MAX_HOST_PORTS]; /* ...and from which XInput slot */
  *   Arrows = d-pad + left stick (menus; Left/Right also steer),
  *   Space = cross (boost / confirm), Backspace = circle (back), Esc = START,
  *   Shift = square, R = triangle, Q/E = L1/R1, Enter = START, Tab = SELECT.
- *   Z/X and 1/2 still work as cross/circle and L2/R2.
+ *   Z/X still work as cross/circle.
+ *   These are the defaults of cellPad_kb_bind (cellPad_ui.h); the port can
+ *   rebind every one of them. Where W, S and Esc are named below, read "the
+ *   first key of accelerate, brake and pause".
  * If the game sets cellPad_host_ui_state, W/S/Esc follow what is on screen:
  *   menus and results: W/A/S/D and the arrows = d-pad only (d-pad and stick
  *   together move two steps sideways), Esc = circle (back);
@@ -292,20 +295,78 @@ volatile int cellPad_host_keyboard_suppressed = 0;
 int (*volatile cellPad_host_ui_state)(void) = 0;
 int (*volatile cellPad_host_in_race)(void) = 0;
 
+/* The driving layout's keys (cellPad_ui.h): the defaults are the layout above. */
+volatile int cellPad_kb_bind[CELLPAD_KB_COUNT][2] = {
+    [CELLPAD_KB_ACCEL]   = { 'W', 0 },              [CELLPAD_KB_BRAKE]   = { 'S', 0 },
+    [CELLPAD_KB_STEER_L] = { 'A', 0 },              [CELLPAD_KB_STEER_R] = { 'D', 0 },
+    [CELLPAD_KB_CROSS]   = { VK_SPACE, 'Z' },       [CELLPAD_KB_CIRCLE]  = { VK_BACK, 'X' },
+    [CELLPAD_KB_SQUARE]  = { VK_SHIFT, 0 },         [CELLPAD_KB_TRIANGLE] = { 'R', 0 },
+    [CELLPAD_KB_L1]      = { 'Q', 0 },              [CELLPAD_KB_R1]      = { 'E', 0 },
+    [CELLPAD_KB_L3]      = { 'N', 0 },              [CELLPAD_KB_R3]      = { 'C', 0 },
+    [CELLPAD_KB_PAUSE]   = { VK_ESCAPE, VK_RETURN }, [CELLPAD_KB_SELECT] = { VK_TAB, 0 },
+    [CELLPAD_KB_UP]      = { VK_UP, 0 },            [CELLPAD_KB_DOWN]    = { VK_DOWN, 0 },
+    [CELLPAD_KB_LEFT]    = { VK_LEFT, 0 },          [CELLPAD_KB_RIGHT]   = { VK_RIGHT, 0 },
+    [CELLPAD_KB_LOOK_U]  = { 'I', 0 },              [CELLPAD_KB_LOOK_D]  = { 'K', 0 },
+    [CELLPAD_KB_LOOK_L]  = { 'J', 0 },              [CELLPAD_KB_LOOK_R]  = { 'L', 0 },
+};
+
 /* A host menu over the game: gets port 0's digital buttons (DIGITAL1 |
  * DIGITAL2 << 8) on each poll. Nonzero = the game sees a neutral pad. */
 int (*volatile cellPad_host_menu_input)(unsigned buttons) = 0;
+/* Nonzero: hold Select + press Start is a host chord (the mod menu). Select
+ * is then kept from the game while it is held and given to it on release, so
+ * the chord never reaches the game as a Select press (reset to track). */
+volatile int cellPad_host_select_chord = 0;
+
+volatile int cellPad_pad_bind[CELLPAD_PB_COUNT] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+volatile unsigned cellPad_host_pad_raw;
+
+/* A pad button's pressure: the trigger for L2/R2, the pressure byte where the
+ * pad has one, else full or nothing. */
+static u8* pad_press_slot(PadHostState* s, int bit)
+{
+    switch (bit) {
+    case 4: return &s->press_up;     case 5: return &s->press_right;
+    case 6: return &s->press_down;   case 7: return &s->press_left;
+    case 8: return &s->trigger_l2;   case 9: return &s->trigger_r2;
+    case 10: return &s->press_l1;    case 11: return &s->press_r1;
+    case 12: return &s->press_triangle; case 13: return &s->press_circle;
+    case 14: return &s->press_cross; case 15: return &s->press_square;
+    default: return 0;
+    }
+}
+
+/* cellPad_pad_bind on one polled pad. */
+static void pad_remap(PadHostState* s)
+{
+    int ident = 1;
+    for (int i = 0; i < CELLPAD_PB_COUNT; i++) if (cellPad_pad_bind[i] != i) { ident = 0; break; }
+    if (ident || !s->connected) return;
+    const PadHostState in = *s;
+    u16 out = 0;
+    for (int i = 0; i < CELLPAD_PB_COUNT; i++) {
+        const int src = cellPad_pad_bind[i] & 15;
+        const int down = (in.buttons >> src) & 1;
+        if (down) out |= (u16)(1u << i);
+        u8* to = pad_press_slot(s, i);
+        if (to) { const u8* from = pad_press_slot((PadHostState*)&in, src); *to = from ? *from : (down ? 255 : 0); }
+    }
+    s->buttons = out;
+}
 
 /* Experimental steering wheels (DirectInput), MS_WHEEL=1. */
 #include "pad_wheel_win.inc"
 
 /* PAD_KEY_TEST=<ms>:<vk hex>:<hold ms>[,...]: press keys at these times after
- * the first poll, without window focus (unattended tests). */
+ * the first poll, without window focus (unattended tests).
+ * PAD_KEY_FILE=<path>: the same, driven from outside like PAD_FILE: a line
+ * "<vk hex> <hold ms>" in the file presses that key now (the file is emptied). */
 static int pad_key_test(int vk)
 {
-    static int n = -1;
+    static int n = -1, kf = 0;
     static struct { unsigned at, vk, hold; int said; } ev[48];
-    static unsigned long long t0;
+    static unsigned long long t0, kf_last;
+    static char kf_path[512];
     if (n < 0) {
         const char* e = getenv("PAD_KEY_TEST");
         n = 0; t0 = GetTickCount64();
@@ -313,9 +374,25 @@ static int pad_key_test(int vk)
             if (sscanf(e, "%u:%x:%u", &ev[n].at, &ev[n].vk, &ev[n].hold) == 3) n++;
             e = strchr(e, ','); if (e) e++;
         }
+        const char* f = getenv("PAD_KEY_FILE");
+        if (f && *f) { kf = 1; strncpy(kf_path, f, sizeof kf_path - 1); }
     }
-    if (!vk) return n;
     const unsigned long long t = GetTickCount64() - t0;
+    if (kf && t - kf_last >= 50) {
+        kf_last = t;
+        FILE* f = fopen(kf_path, "rb");
+        if (f) {
+            char buf[64] = ""; unsigned k = 0, hold = 0;
+            const int got = fgets(buf, sizeof buf, f) && sscanf(buf, "%x %u", &k, &hold) >= 1 && k;
+            fclose(f);
+            if (got) {
+                if (n >= 48) n = 0;                    /* old presses are long over */
+                ev[n].at = (unsigned)t; ev[n].vk = k; ev[n].hold = hold ? hold : 150; ev[n].said = 0; n++;
+                FILE* w = fopen(kf_path, "wb"); if (w) fclose(w);
+            }
+        }
+    }
+    if (!vk) return n || kf;
     for (int i = 0; i < n; i++)
         if ((int)ev[i].vk == vk && t >= ev[i].at && t < (unsigned long long)ev[i].at + ev[i].hold) {
             if (!ev[i].said) { ev[i].said = 1; fprintf(stderr, "[keytest] 0x%02X at %llu ms\n", vk, t); }
@@ -326,7 +403,19 @@ static int pad_key_test(int vk)
 
 static int pad_kb_down(int vk)
 {
+    if (vk <= 0 || vk > 0xFF) return 0;   /* an unbound slot */
     return pad_key_test(0) ? pad_key_test(vk) : pad_key_down(vk);
+}
+
+static int pad_key_down_bound(int vk)
+{
+    return vk > 0 && vk <= 0xFF && pad_key_down(vk);
+}
+
+/* Either key of a driving-layout action is down. */
+static int pad_kb_act(int a)
+{
+    return pad_kb_down(cellPad_kb_bind[a][0]) || pad_kb_down(cellPad_kb_bind[a][1]);
 }
 
 static int pad_menu_keys_on(void)
@@ -346,11 +435,12 @@ static u16 pad_menu_keys(u16 btns, u16 pad_btns)
     static int was_paused, depth;      /* submenus entered since the pause */
     static int was_host;               /* the port's own page was open */
     static u16 prev_all;
-    static u16 held[3];                /* button chosen for W, S, Esc; 0 = up */
-    static const int vk[3] = { 'W', 'S', VK_ESCAPE };
+    static u16 held[3];                /* button chosen for W, S, Esc (their first keys); 0 = up */
+    static const int act[3] = { CELLPAD_KB_ACCEL, CELLPAD_KB_BRAKE, CELLPAD_KB_PAUSE };
     static const u16 drive[3] = { CELL_PAD_CTRL_R2, CELL_PAD_CTRL_L2, CELL_PAD_CTRL_START };
     static const u16 menu[3]  = { CELL_PAD_CTRL_UP, CELL_PAD_CTRL_DOWN, CELL_PAD_CTRL_CIRCLE };
-    static const int other[3] = { '2', '1', VK_RETURN };   /* keys that share drive[i] */
+    const int vk[3]    = { cellPad_kb_bind[act[0]][0], cellPad_kb_bind[act[1]][0], cellPad_kb_bind[act[2]][0] };
+    const int other[3] = { cellPad_kb_bind[act[0]][1], cellPad_kb_bind[act[1]][1], cellPad_kb_bind[act[2]][1] };   /* keys that share drive[i] */
 
     const int ui = cellPad_host_ui_state();
     const int paused = ui == CELLPAD_UI_PAUSED;
@@ -378,6 +468,13 @@ static u16 pad_menu_keys(u16 btns, u16 pad_btns)
         add |= held[i];
     }
     btns |= add;
+    if (pad_key_test(0)) {   /* scripted key test: log what W/S turn into */
+        static int last = -1;
+        const int st = pad_kb_down('W') | pad_kb_down('S') << 1 | ui << 2 | race << 4 | (btns & (CELL_PAD_CTRL_R2 | CELL_PAD_CTRL_L2 | CELL_PAD_CTRL_UP | CELL_PAD_CTRL_DOWN)) << 8;
+        if (st != last) { last = st;
+            fprintf(stderr, "[keytest] W=%d S=%d ui=%d race=%d -> R2=%d L2=%d Up=%d Down=%d\n", st & 1, (st >> 1) & 1, ui, race,
+                    !!(btns & CELL_PAD_CTRL_R2), !!(btns & CELL_PAD_CTRL_L2), !!(btns & CELL_PAD_CTRL_UP), !!(btns & CELL_PAD_CTRL_DOWN)); }
+    }
 
     /* The game does not say how deep the pause menu is, so count: Cross enters
      * a level, Circle leaves one. A Cross that opened nothing costs one extra
@@ -476,40 +573,44 @@ static int pad_poll_keyboard(PadHostState* hs)
         { '1',       CELL_PAD_CTRL_L2 },      { '2',      CELL_PAD_CTRL_R2 },
         { VK_RETURN, CELL_PAD_CTRL_START },   { VK_TAB,   CELL_PAD_CTRL_SELECT },
     };
-    /* Driving layout. A/D steer through the stick only (see below), not the
-     * d-pad, so they cannot fire d-pad actions in a race. */
-    static const KeyMap map_drive[] = {
-        { VK_UP,     CELL_PAD_CTRL_UP },      { VK_DOWN,   CELL_PAD_CTRL_DOWN },
-        { VK_LEFT,   CELL_PAD_CTRL_LEFT },    { VK_RIGHT,  CELL_PAD_CTRL_RIGHT },
-        { 'W',       CELL_PAD_CTRL_R2 },      { 'S',       CELL_PAD_CTRL_L2 },
-        { '2',       CELL_PAD_CTRL_R2 },      { '1',       CELL_PAD_CTRL_L2 },
-        { VK_SPACE,  CELL_PAD_CTRL_CROSS },   { 'Z',       CELL_PAD_CTRL_CROSS },
-        { VK_BACK,   CELL_PAD_CTRL_CIRCLE },  { VK_ESCAPE, CELL_PAD_CTRL_START },
-        { 'X',       CELL_PAD_CTRL_CIRCLE },
-        { VK_SHIFT,  CELL_PAD_CTRL_SQUARE },  { 'R',       CELL_PAD_CTRL_TRIANGLE },
-        { 'Q',       CELL_PAD_CTRL_L1 },      { 'E',       CELL_PAD_CTRL_R1 },
-        { VK_RETURN, CELL_PAD_CTRL_START },   { VK_TAB,    CELL_PAD_CTRL_SELECT },
-        { 'N',       CELL_PAD_CTRL_L3 },      { 'C',       CELL_PAD_CTRL_R3 },
+    /* Driving layout: the buttons of the actions in cellPad_kb_bind (cellPad_ui.h),
+     * whose keys the player may rebind. Steering sends no button: it goes
+     * through the stick only (see below), not the d-pad, so it cannot fire
+     * d-pad actions in a race. */
+    static const u16 act_btn[CELLPAD_KB_COUNT] = {
+        [CELLPAD_KB_ACCEL] = CELL_PAD_CTRL_R2,       [CELLPAD_KB_BRAKE] = CELL_PAD_CTRL_L2,
+        [CELLPAD_KB_CROSS] = CELL_PAD_CTRL_CROSS,    [CELLPAD_KB_CIRCLE] = CELL_PAD_CTRL_CIRCLE,
+        [CELLPAD_KB_SQUARE] = CELL_PAD_CTRL_SQUARE,  [CELLPAD_KB_TRIANGLE] = CELL_PAD_CTRL_TRIANGLE,
+        [CELLPAD_KB_L1] = CELL_PAD_CTRL_L1,          [CELLPAD_KB_R1] = CELL_PAD_CTRL_R1,
+        [CELLPAD_KB_L3] = CELL_PAD_CTRL_L3,          [CELLPAD_KB_R3] = CELL_PAD_CTRL_R3,
+        [CELLPAD_KB_PAUSE] = CELL_PAD_CTRL_START,    [CELLPAD_KB_SELECT] = CELL_PAD_CTRL_SELECT,
+        [CELLPAD_KB_UP] = CELL_PAD_CTRL_UP,          [CELLPAD_KB_DOWN] = CELL_PAD_CTRL_DOWN,
+        [CELLPAD_KB_LEFT] = CELL_PAD_CTRL_LEFT,      [CELLPAD_KB_RIGHT] = CELL_PAD_CTRL_RIGHT,
     };
     static int old_keys = -1;
     if (old_keys < 0) { const char* e = getenv("PAD_KEYS_OLD"); old_keys = (e && *e == '1') ? 1 : 0; }
-    const KeyMap* map = old_keys ? map_old : map_drive;
-    unsigned nmap = old_keys ? (unsigned)(sizeof map_old / sizeof map_old[0])
-                             : (unsigned)(sizeof map_drive / sizeof map_drive[0]);
 
     u16 btns = 0;
-    for (unsigned i = 0; i < nmap; i++)
-        if (pad_kb_down(map[i].vk)) btns |= map[i].btn;
-    if (!old_keys) btns = pad_menu_keys(btns, s_host_state[0].connected ? s_host_state[0].buttons : 0);
+    if (old_keys) {
+        for (unsigned i = 0; i < (unsigned)(sizeof map_old / sizeof map_old[0]); i++)
+            if (pad_kb_down(map_old[i].vk)) btns |= map_old[i].btn;
+    } else {
+        for (int a = 0; a < CELLPAD_KB_COUNT; a++)
+            if (act_btn[a] && pad_kb_act(a)) btns |= act_btn[a];
+        btns = pad_menu_keys(btns, s_host_state[0].connected ? s_host_state[0].buttons : 0);
+    }
 
-    /* I/J/K/L: right stick (look around), drive layout only. */
-    const int look_u = !old_keys && pad_key_down('I'), look_d = !old_keys && pad_key_down('K');
-    const int look_l = !old_keys && pad_key_down('J'), look_r = !old_keys && pad_key_down('L');
+    /* Look keys (I/J/K/L): right stick, drive layout only. Real keys even
+     * under PAD_KEY_TEST. */
+#define PAD_LOOK(a) (!old_keys && (pad_key_down_bound(cellPad_kb_bind[a][0]) || pad_key_down_bound(cellPad_kb_bind[a][1])))
+    const int look_u = PAD_LOOK(CELLPAD_KB_LOOK_U), look_d = PAD_LOOK(CELLPAD_KB_LOOK_D);
+    const int look_l = PAD_LOOK(CELLPAD_KB_LOOK_L), look_r = PAD_LOOK(CELLPAD_KB_LOOK_R);
+#undef PAD_LOOK
     int steer_l = (btns & CELL_PAD_CTRL_LEFT) != 0;
     int steer_r = (btns & CELL_PAD_CTRL_RIGHT) != 0;
     if (!old_keys) {
-        if (pad_kb_down('A')) steer_l = 1;
-        if (pad_kb_down('D')) steer_r = 1;
+        if (pad_kb_act(CELLPAD_KB_STEER_L)) steer_l = 1;
+        if (pad_kb_act(CELLPAD_KB_STEER_R)) steer_r = 1;
     }
     /* Front end and results: d-pad only. Not while paused, where photo mode
      * may use the stick. */
@@ -971,6 +1072,10 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
+#if PAD_BACKEND_XINPUT && defined(_WIN32)   /* controller bindings (cellPad_ui.h) */
+    cellPad_host_pad_raw = s_host_state[0].connected ? s_host_state[0].buttons : 0;
+    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) pad_remap(&s_host_state[_i]);
+#endif
 #ifdef _WIN32
     const u16 pad0 = s_host_state[0].connected ? s_host_state[0].buttons : 0;
     u16 kb0 = 0;
@@ -1375,6 +1480,29 @@ skip_inject: ;
     }
 
 #ifdef _WIN32
+    /* Select + Start chord: see cellPad_host_select_chord. Runs on what the
+     * game would see; the host menu below still gets the real buttons. */
+    unsigned chord_hide = 0, chord_add = 0;
+    if (port_no == 0 && cellPad_host_select_chord) {
+        enum { SEL = 0x01, STA = 0x08 };
+        static int held, chord, prev_start; static unsigned long long give_until;
+        const unsigned d1 = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF;
+        const int sel = (d1 & SEL) != 0, start = (d1 & STA) != 0;
+        const unsigned long long now = GetTickCount64();
+        if (chord) {                           /* until both are up */
+            chord_hide = SEL | STA;
+            if (!sel && !start) chord = 0;
+        } else if (sel) {
+            chord_hide = SEL;
+            if (start && !prev_start) { chord = 1; held = 0; chord_hide = SEL | STA; }
+            else held = 1;
+        } else if (held) {                     /* let go without Start: a Select tap for the game */
+            held = 0;
+            give_until = now + 120;
+        }
+        if (!chord && !sel && now < give_until) chord_add = SEL;
+        prev_start = start;
+    }
     if (port_no == 0 && cellPad_host_menu_input &&
         cellPad_host_menu_input((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) |
                                 (unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8)) {
@@ -1383,6 +1511,9 @@ skip_inject: ;
         data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 128;
         data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128;
         for (int k = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; k <= CELL_PAD_BTN_OFFSET_PRESS_R2; k++) data->button[k] = 0;
+    } else if (chord_hide | chord_add) {
+        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] =
+            (u16)((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & ~chord_hide) | chord_add);
     }
 #endif
 

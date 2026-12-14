@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MotorStormPR
-    VERSION 0.1.10
+    VERSION 0.1.11
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )
@@ -188,6 +188,7 @@ add_executable(${PROJECT_NAME}
     src/main.cpp
     src/stubs.cpp
     src/settings_menu.cpp
+    src/prompt_glyphs.cpp
     src/autopilot.cpp
     src/mods/mod_loader.cpp
     src/online/ms_lobby.cpp
