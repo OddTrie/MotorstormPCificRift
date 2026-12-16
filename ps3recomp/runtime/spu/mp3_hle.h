@@ -26,11 +26,13 @@
 #include <msacm.h>
 #include <math.h>
 #pragma comment(lib, "msacm32.lib")
+#include "mp3_dec.h"
 
 #define MP3H_SLOTS   256  /* once boosts unlock a race runs ~120 streams at once; fewer slots thrash
                              (LRU evicts every stream each frame -> reset -> silent frame -> no SFX) */
 #define MP3H_FRAME   1152
 #define MP3H_FIFO    (MP3H_FRAME * 8)
+#define MP3H_HIST    6              /* frames of history that fix the decoder state (MP3_CACHE) */
 #define MP3H_OUT_LSA 0x1A000u          /* inside the codec overlay region (0x19800-0x2C000) */
 
 typedef struct {
@@ -40,6 +42,11 @@ typedef struct {
     uint8_t  src[2048];
     int16_t  dst[MP3H_FRAME * 2 * 4];
     int16_t  fifo[2][MP3H_FIFO]; int fifo_n;
+    /* MP3_CACHE: the last MP3H_HIST frames (bytes and hashes), frames fed since the decoder
+     * opened, and whether the ACM decoder has seen every one of them (not after a cache hit). */
+    uint8_t  hist[MP3H_HIST][1448]; int hist_len[MP3H_HIST]; uint64_t hist_h[MP3H_HIST];
+    int hist_n, nsince, synced;
+    mp3d_state* nat; int nat_open, nat_off;   /* MS_MP3_NATIVE decoder; nat_off: fell back to ACM */
 } mp3h_slot;
 
 static mp3h_slot  g_mp3h[MP3H_SLOTS];
@@ -98,6 +105,7 @@ static int mp3h_open(mp3h_slot* s, int rate, int ch, int fsize) {
     s->hdr.pbDst = (LPBYTE)s->dst; s->hdr.cbDstLength = sizeof s->dst;
     if (acmStreamPrepareHeader(s->has, &s->hdr, 0)) { mp3h_close(s); return 0; }
     s->prepared = 1; s->rate = rate; s->ch = ch; s->fifo_n = 0;
+    s->hist_n = 0; s->nsince = 0; s->synced = 1;
     return 1;
 }
 
@@ -111,7 +119,7 @@ static mp3h_slot* mp3h_slot_for(uint32_t ea, int fresh) {
         if (ea == t->base) { s = t; break; }   /* one stream per ring EA (music = 5 mono streams) */
     }
     if (s && fresh) {   /* stream restart: reset this slot in place, don't evict another stream */
-        mp3h_close(s); s->fifo_n = 0; s->rate = s->ch = 0; g_mp3h_resets++;
+        mp3h_close(s); s->nat_open = s->nat_off = 0; s->fifo_n = 0; s->rate = s->ch = 0; g_mp3h_resets++;
         s->fresh = 1;
     }
     if (!s) {   /* new stream: take a free slot, else the least recently used */
@@ -120,11 +128,37 @@ static mp3h_slot* mp3h_slot_for(uint32_t ea, int fresh) {
             if (!g_mp3h[i].used) { s = &g_mp3h[i]; break; }
             if (g_mp3h[i].stamp < s->stamp) s = &g_mp3h[i];
         }
-        mp3h_close(s); s->used = 1; s->fifo_n = 0; s->rate = s->ch = 0; s->base = ea; g_mp3h_resets++;
+        mp3h_close(s); s->nat_open = s->nat_off = 0; s->used = 1; s->fifo_n = 0; s->rate = s->ch = 0; s->base = ea; g_mp3h_resets++;
         s->fresh = 1;
     }
     s->stamp = ++g_mp3h_clock;
     return s;
+}
+
+/* MP3_CACHE=1 (off by default until checked): a Layer III frame's PCM depends only on its own
+ * bytes and the decoder state, and that state comes from the last few frames (at most a
+ * 511-byte bit reservoir, one granule of IMDCT overlap, the synthesis filter history). So a
+ * frame decoded after the same MP3H_HIST frames gives the same PCM, and the many streams that
+ * replay the same sounds (engines, loops) can reuse it. Key: this frame and the last
+ * MP3H_HIST frames' bytes, how many frames the decoder has seen (below MP3H_HIST), rate and
+ * channels. After a hit the ACM decoder has skipped frames, so the next miss reopens it and
+ * replays the history first. MP3_CACHE_CHECK=1 (test): always decode, and count cached
+ * frames whose PCM differs from the decoder's. */
+#define MP3H_CACHE_N 4096
+typedef struct { uint64_t key; int n, ch; int16_t pcm[MP3H_FRAME * 2]; } mp3h_centry;
+static mp3h_centry* g_mp3c;
+static long g_mp3c_hit, g_mp3c_miss, g_mp3c_resync, g_mp3c_chk, g_mp3c_bad;
+static uint64_t mp3h_hash(const uint8_t* p, int n) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h ^ (uint64_t)n;
+}
+/* Decode one frame with ACM; PCM (interleaved) left in s->dst, returns sample frames. */
+static int mp3h_acm(mp3h_slot* s, const uint8_t* in, int fsize) {
+    memcpy(s->src, in, fsize);
+    s->hdr.cbSrcLength = fsize; s->hdr.cbDstLength = sizeof s->dst; s->hdr.cbDstLengthUsed = 0;
+    if (acmStreamConvert(s->has, &s->hdr, ACM_STREAMCONVERTF_BLOCKALIGN)) { g_mp3h_fail++; return -1; }
+    return (int)(s->hdr.cbDstLengthUsed / (2 * s->ch));
 }
 
 /* Decode one frame into the slot's FIFO. Returns bytes consumed. */
@@ -137,16 +171,100 @@ static int mp3h_feed(mp3h_slot* s, const uint8_t* in, int fsize, int rate, int c
             s->fifo[0][s->fifo_n] = s->fifo[1][s->fifo_n] = 0;
         return fsize;
     }
+    /* MS_MP3_NATIVE (default 1; 0 = ACM): decode with mp3_dec.h instead of ACM (output within 1 LSB of ACM on
+     * race captures, ~35% less time per frame on the PC). Frames it doesn't handle switch
+     * that stream to ACM until the stream restarts. */
+    static int native = -1;
+    if (native < 0) { const char* e = getenv("MS_MP3_NATIVE"); native = (e && *e) ? atoi(e) : 1; }
+    if (native && !s->nat_off) {
+        if (!s->nat) s->nat = (mp3d_state*)malloc(sizeof(mp3d_state));
+        if (s->nat) {
+            if (!s->nat_open || s->rate != rate || s->ch != ch) {
+                mp3d_reset(s->nat); s->nat_open = 1; s->rate = rate; s->ch = ch; s->fifo_n = 0;
+            }
+            int16_t npcm[MP3H_FRAME * 2]; int oc = ch;
+            const int nn = mp3d_decode(s->nat, in, fsize, npcm, &oc);
+            if (nn >= 0) {
+                s->last_pcm = nn;
+                for (int i = 0; i < nn && s->fifo_n < MP3H_FIFO; i++, s->fifo_n++)
+                    for (int c = 0; c < 2; c++)
+                        s->fifo[c][s->fifo_n] = npcm[i * oc + (c < oc ? c : 0)];
+                return fsize;
+            }
+        }
+        s->nat_off = 1; s->nat_open = 0; s->rate = s->ch = 0; s->fifo_n = 0;
+    }
+    static int cmode = -1, cchk = 0, ck = MP3H_HIST;   /* ck: frames of history in the key and the replay */
+    if (cmode < 0) {
+        const char* e = getenv("MP3_CACHE"); cmode = (e && e[0] == '1');
+        e = getenv("MP3_CACHE_CHECK"); cchk = (e && e[0] == '1');
+        e = getenv("MP3_CACHE_K"); if (e && *e) { ck = atoi(e); if (ck < 1) ck = 1; if (ck > MP3H_HIST) ck = MP3H_HIST; }
+        if (cmode && !g_mp3c) g_mp3c = (mp3h_centry*)calloc(MP3H_CACHE_N, sizeof *g_mp3c);
+        if (!g_mp3c) cmode = 0;
+    }
+    {   /* MP3_DUMP=path (test data): every fed frame as slot u16, reopen u8, size u16, bytes */
+        static FILE* df = (FILE*)-1;
+        if (df == (FILE*)-1) { const char* e = getenv("MP3_DUMP"); df = (e && *e) ? fopen(e, "wb") : NULL; }
+        if (df) {
+            const uint16_t sl = (uint16_t)(s - g_mp3h), fz = (uint16_t)fsize;
+            const uint8_t op = (!s->has || s->rate != rate || s->ch != ch) ? 1 : 0;
+            fwrite(&sl, 2, 1, df); fwrite(&op, 1, 1, df); fwrite(&fz, 2, 1, df); fwrite(in, 1, fsize, df);
+        }
+    }
     if (!s->has || s->rate != rate || s->ch != ch)
         if (!mp3h_open(s, rate, ch, fsize)) { g_mp3h_fail++; return fsize; }
-    memcpy(s->src, in, fsize);
-    s->hdr.cbSrcLength = fsize; s->hdr.cbDstLength = sizeof s->dst; s->hdr.cbDstLengthUsed = 0;
-    if (acmStreamConvert(s->has, &s->hdr, ACM_STREAMCONVERTF_BLOCKALIGN)) { g_mp3h_fail++; return fsize; }
-    int n = (int)(s->hdr.cbDstLengthUsed / (2 * ch));
+    if (fsize > (int)sizeof s->hist[0]) cmode = 0;   /* not a Layer III frame size we know; stay plain */
+    const int16_t* pcm = s->dst; int n = -1;
+    mp3h_centry* e = NULL; uint64_t key = 0;
+    const uint64_t hc = mp3h_hash(in, fsize);
+    if (cmode) {
+        const int k = s->nsince < ck ? s->nsince : ck;
+        key = hc * 0x9E3779B97F4A7C15ull ^ ((uint64_t)k << 56) ^ ((uint64_t)rate << 8) ^ (uint64_t)ch;
+        for (int j = 0; j < k; j++) {   /* hist_n counts pushes; entry (hist_n-1-j) % H is j frames back */
+            const int q = (s->hist_n - 1 - j) % MP3H_HIST;
+            key = (key ^ s->hist_h[q]) * 0xBF58476D1CE4E5B9ull + (uint64_t)j;
+        }
+        if (!key) key = 1;
+        e = &g_mp3c[key & (MP3H_CACHE_N - 1)];
+        if (e->key == key && e->ch == ch && !cchk) { pcm = e->pcm; n = e->n; s->synced = 0; g_mp3c_hit++; }
+    }
+    if (n < 0) {
+        if (!s->synced) {   /* the decoder skipped frames on cache hits: reopen and replay the history */
+            const int k = s->nsince < ck ? s->nsince : ck;
+            const int keep = s->nsince;
+            uint8_t hb[MP3H_HIST][1448]; int hl[MP3H_HIST];
+            for (int j = 0; j < k; j++) { const int q = (s->hist_n - k + j) % MP3H_HIST; hl[j] = s->hist_len[q]; memcpy(hb[j], s->hist[q], hl[j]); }
+            const int hn = s->hist_n; uint64_t hh[MP3H_HIST]; memcpy(hh, s->hist_h, sizeof hh);
+            mp3h_close(s);
+            if (!mp3h_open(s, rate, ch, fsize)) { g_mp3h_fail++; return fsize; }
+            for (int j = 0; j < k; j++) mp3h_acm(s, hb[j], hl[j]);
+            s->hist_n = hn; memcpy(s->hist_h, hh, sizeof hh);
+            for (int j = 0; j < k; j++) { const int q = (hn - k + j) % MP3H_HIST; memcpy(s->hist[q], hb[j], hl[j]); s->hist_len[q] = hl[j]; }
+            s->nsince = keep; s->synced = 1; g_mp3c_resync++;
+        }
+        n = mp3h_acm(s, in, fsize);
+        if (n < 0) return fsize;
+        pcm = s->dst;
+        if (cmode) {
+            g_mp3c_miss++;
+            if (n <= MP3H_FRAME) {
+                if (cchk && e->key == key && e->ch == ch) {
+                    g_mp3c_chk++;
+                    if (e->n != n || memcmp(e->pcm, pcm, (size_t)n * ch * 2)) g_mp3c_bad++;
+                }
+                e->key = key; e->ch = ch; e->n = n; memcpy(e->pcm, pcm, (size_t)n * ch * 2);
+            }
+        }
+    }
+    if (cmode) {
+        const int q = s->hist_n % MP3H_HIST;
+        memcpy(s->hist[q], in, fsize); s->hist_len[q] = fsize; s->hist_h[q] = hc;
+        s->hist_n++; if (s->nsince < 1000000) s->nsince++;
+    }
     s->last_pcm = n;
     for (int i = 0; i < n && s->fifo_n < MP3H_FIFO; i++, s->fifo_n++)
         for (int c = 0; c < 2; c++)
-            s->fifo[c][s->fifo_n] = s->dst[i * ch + (c < ch ? c : 0)];
+            s->fifo[c][s->fifo_n] = pcm[i * ch + (c < ch ? c : 0)];
     return fsize;
 }
 
@@ -221,9 +339,9 @@ static int mp3_hle(spu_context* ctx) {
         uint32_t r80 = ctx->gpr[80]._u32[0], r122 = ctx->gpr[122]._u32[0] & SPU_LS_MASK;
         uint32_t tb = mp3h_rd32(ls, r122 & ~3u);
         uint32_t dea = r80 * 2304u + tb;
-        fprintf(stderr, "[mp3-hle] call#%ld %s ea=%08X in=%05X hdr=%02X%02X%02X%02X used=%u out=%u pcm=%d fifo=%d slot=%d resets=%ld fail=%ld pk=%d chans=%u r80=%u tab=%08X dea=%08X prevmem_pk=%d\n",
+        fprintf(stderr, "[mp3-hle] call#%ld %s ea=%08X in=%05X hdr=%02X%02X%02X%02X used=%u out=%u pcm=%d fifo=%d slot=%d resets=%ld fail=%ld cache hit=%ld miss=%ld resync=%ld chk=%ld bad=%ld pk=%d chans=%u r80=%u tab=%08X dea=%08X prevmem_pk=%d\n",
                 k, init ? "init" : "dec ", ea, in, ls[in], ls[in+1], ls[in+2], ls[in+3],
-                consumed, out_bytes, s->last_pcm, s->fifo_n, (int)(s - g_mp3h), g_mp3h_resets, g_mp3h_fail,
+                consumed, out_bytes, s->last_pcm, s->fifo_n, (int)(s - g_mp3h), g_mp3h_resets, g_mp3h_fail, g_mp3c_hit, g_mp3c_miss, g_mp3c_resync, g_mp3c_chk, g_mp3c_bad,
                 pk, ls[0x35A21], r80, tb, dea, mpk);
         prev_dea = dea;
     }

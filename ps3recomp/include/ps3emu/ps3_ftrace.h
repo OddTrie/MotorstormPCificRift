@@ -58,6 +58,9 @@ enum ps3_ft_kind {
                               * complete; who = render passes, a = depth resolves | colour copies << 16,
                               * b = 1 present / 0 flush */
     PS3_FT_HLE         = 15, /* who = PPU tid, a = NID, b = guest lr: an HLE import call */
+    PS3_FT_SPU_CODE    = 16, /* same span as the SPU_BUSY before it: a = image of the code streamed
+                              * to LS 0x4000 (a WWS job module; 0 = none), b = lowest resident LS
+                              * address of any streamed code */
 };
 
 #if defined(_MSC_VER)

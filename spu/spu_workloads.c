@@ -11,21 +11,21 @@
 extern void spu_begin_image(int image_id);
 
 /* per-image extern decls (prefixed entry fn + recomp_register) */
-extern void spu_0001_at_00F73A00_spu_func_00003080(spu_context*);
+extern SPU_FN void spu_0001_at_00F73A00_spu_func_00003080(spu_context*);
 extern void spu_0001_at_00F73A00_spu_recomp_register(void);
-extern void spu_0002_at_00F88780_spu_func_000030B0(spu_context*);
+extern SPU_FN void spu_0002_at_00F88780_spu_func_000030B0(spu_context*);
 extern void spu_0002_at_00F88780_spu_recomp_register(void);
-extern void spu_0000_at_00F5A500_spu_func_00003078(spu_context*);
+extern SPU_FN void spu_0000_at_00F5A500_spu_func_00003078(spu_context*);
 extern void spu_0000_at_00F5A500_spu_recomp_register(void);
-extern void wws_pm_spu_func_00000A00(spu_context*);
+extern SPU_FN void wws_pm_spu_func_00000A00(spu_context*);
 extern void wws_pm_spu_recomp_register(void);
-extern void spu_task_A96C7480_spu_func_00003080(spu_context*);
+extern SPU_FN void spu_task_A96C7480_spu_func_00003080(spu_context*);
 extern void spu_task_A96C7480_spu_recomp_register(void);
-extern void spu_task_3E057CE7_spu_func_00003080(spu_context*);
+extern SPU_FN void spu_task_3E057CE7_spu_func_00003080(spu_context*);
 extern void spu_task_3E057CE7_spu_recomp_register(void);
-extern void spu_task_01A3D6AA_spu_func_00003080(spu_context*);
+extern SPU_FN void spu_task_01A3D6AA_spu_func_00003080(spu_context*);
 extern void spu_task_01A3D6AA_spu_recomp_register(void);
-extern void spu_task_A93FC5F2_spu_func_00003080(spu_context*);
+extern SPU_FN void spu_task_A93FC5F2_spu_func_00003080(spu_context*);
 extern void spu_task_A93FC5F2_spu_recomp_register(void);
 
 void spu_register_all(void)

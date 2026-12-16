@@ -64,28 +64,58 @@ static int pad_xi_steam_virtual_present(void)
 
 /* 1 if XInput slot i is to be ignored: Steam's virtual controller (unless
  * PAD_ALLOW_STEAM), or with PAD_ALLOW_STEAM, another Valve device while the
- * virtual pad is there. Asked once per connection. */
+ * virtual pad is there. The device is asked once per connection.
+ *
+ * Without PAD_ALLOW_STEAM (Windows), Steam's virtual pad is ignored only while
+ * another controller is connected: an Xbox pad (XInput) or a pad read directly
+ * (HID). Steam wraps those, and the real device is read instead. A Steam
+ * Controller (or a Steam Deck running Windows) reaches games only through the
+ * virtual pad, so with nothing else connected the virtual pad is used: before,
+ * a Steam Controller did nothing at all. Decided again on every poll, so
+ * plugging in another pad later switches back without a double input. */
+static WORD s_xi_vid[PAD_MAX_HOST_PORTS], s_xi_pid[PAD_MAX_HOST_PORTS];
+static int pad_hid_any_live(void);   /* after s_hid */
+static int pad_other_pad_present(int i)
+{
+    for (int j = 0; j < PAD_MAX_HOST_PORTS; j++)
+        if (j != i && s_xi_steam[j] >= 0 && s_xi_vid[j] != 0x28DE) return 1;
+    return pad_hid_any_live();
+}
 static int pad_xi_is_steam(int i)
 {
-    if (s_xi_steam[i] >= 0) return s_xi_steam[i];
-    s_xi_steam[i] = 0;
     const int allow = getenv("PAD_ALLOW_STEAM") != NULL;
-    PadXiCapsEx c; memset(&c, 0, sizeof c);
-    if (p_xi_caps_ex && p_xi_caps_ex(1, (DWORD)i, 0, &c) == ERROR_SUCCESS) {
-        const char* why = "";
-        if (c.vid == 0x28DE && !allow) {
-            s_xi_steam[i] = 1; why = " (Steam virtual pad: ignored)";
-        } else if (c.vid == 0x28DE && allow && c.pid != PAD_STEAM_VIRTUAL_PID &&
-                   pad_xi_steam_virtual_present()) {
-            s_xi_steam[i] = 1; why = " (raw Valve controller, Steam's virtual pad has it: ignored)";
+    if (s_xi_steam[i] < 0) {
+        s_xi_steam[i] = 0; s_xi_vid[i] = s_xi_pid[i] = 0;
+        PadXiCapsEx c; memset(&c, 0, sizeof c);
+        if (p_xi_caps_ex && p_xi_caps_ex(1, (DWORD)i, 0, &c) == ERROR_SUCCESS) {
+            s_xi_vid[i] = c.vid; s_xi_pid[i] = c.pid;
+            const char* why = "";
+            if (c.vid == 0x28DE && !allow) {
+                s_xi_steam[i] = 1; why = " (Steam virtual pad: used only with no other controller)";
+            } else if (c.vid == 0x28DE && allow && c.pid != PAD_STEAM_VIRTUAL_PID &&
+                       pad_xi_steam_virtual_present()) {
+                s_xi_steam[i] = 1; why = " (raw Valve controller, Steam's virtual pad has it: ignored)";
+            }
+            printf("[cellPad] XInput %d: VID %04X PID %04X%s\n", i, c.vid, c.pid, why);
+            fflush(stdout);
+        } else if (allow) {
+            printf("[cellPad] XInput %d connected\n", i);
+            fflush(stdout);
         }
-        printf("[cellPad] XInput %d: VID %04X PID %04X%s\n", i, c.vid, c.pid, why);
-        fflush(stdout);
-    } else if (allow) {
-        printf("[cellPad] XInput %d connected\n", i);
-        fflush(stdout);
     }
-    return s_xi_steam[i];
+    if (s_xi_steam[i] != 1 || allow) return s_xi_steam[i];
+    /* Windows, a Valve XInput device. A raw one (not the virtual 11FF) next to
+     * the virtual pad stays out, as under PAD_ALLOW_STEAM. */
+    if (s_xi_pid[i] != PAD_STEAM_VIRTUAL_PID && pad_xi_steam_virtual_present()) return 1;
+    const int skip = pad_other_pad_present(i);
+    static int last[PAD_MAX_HOST_PORTS];   /* 0 unknown, 1 used, 2 ignored */
+    if (last[i] != skip + 1) {
+        printf("[cellPad] XInput %d: Steam pad %s\n", i,
+               skip ? "ignored (another controller is read directly)" : "used (no other controller)");
+        fflush(stdout);
+        last[i] = skip + 1;
+    }
+    return skip;
 }
 
 /* ------------------------------------------------------------------ HID pads */
@@ -114,6 +144,12 @@ static PadHidDev s_hid[PAD_HID_MAX];
 static int pad_wheel_claims_hid(USHORT vid, USHORT pid);   /* pad_wheel_win.inc */
 static CRITICAL_SECTION s_hid_list_cs;
 static int s_hid_off;
+static int pad_hid_any_live(void)
+{
+    for (int k = 0; k < PAD_HID_MAX; k++)
+        if (s_hid[k].live && !pad_wheel_claims_hid(s_hid[k].vid, s_hid[k].pid)) return 1;
+    return 0;
+}
 
 static u8 pad_hat_to_dpad(int hat)
 {

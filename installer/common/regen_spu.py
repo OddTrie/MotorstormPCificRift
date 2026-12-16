@@ -8,7 +8,9 @@ decrypted EBOOT.elf. Nothing lifted from the game ships with the installer.
   4. Re-apply the port's own edits from spu_patches.json (lines to insert; needs the
      shipped spu/edgezlib_hle.h).
   5. Lift FMOD's DSP plugins with lift_fmod_dsp.py.
-  6. Check every generated file against spu_hashes.json.
+  6. Tag the lifted functions with SPU_FN (spu_fn_abi.py); make constant-target
+     indirect branches direct (spu_const_ib.py).
+  7. Check every generated file against spu_hashes.json.
 
     python regen_spu.py <root> <EBOOT.elf> <sdk tools dir>
 """
@@ -82,6 +84,18 @@ def main(root, elf, tools):
     if r.returncode:
         sys.exit("lift_fmod_dsp.py failed")
     print("STEP SPU sound modules lifted", flush=True)
+    r = subprocess.run([sys.executable, "-I", os.path.join(here, "integrate-snd-native.py"), spu])
+    if r.returncode:
+        sys.exit("integrate-snd-native.py failed")
+
+    # Lifted functions use the SysV calling convention on Win64 (spu_fn_abi.py).
+    r = subprocess.run([sys.executable, "-I", os.path.join(here, "spu_fn_abi.py"), spu])
+    if r.returncode:
+        sys.exit("spu_fn_abi.py failed")
+    # Indirect branches to a constant target become direct (spu_const_ib.py).
+    r = subprocess.run([sys.executable, "-I", os.path.join(here, "spu_const_ib.py"), spu])
+    if r.returncode:
+        sys.exit("spu_const_ib.py failed")
 
     want = json.load(open(os.path.join(here, "spu_hashes.json")))
     bad = [p for p, h in want.items()

@@ -108,10 +108,14 @@ extern "C" int ps3_systime_fast(ppu_context* ctx)
     if (!m) return 0;
     if (m == 1) ppu_gcm_pump();
     static int lrlog = -1;
-    if (lrlog < 0) { const char* e = getenv("FAST_SYSTIME_LR"); lrlog = e && e[0] == '1'; }
+    if (lrlog < 0) { const char* e = getenv("FAST_SYSTIME_LR"); lrlog = e ? atoi(e) : 0; }
     if (lrlog) {
         static uint32_t lr[32], n[32]; static uint64_t total;
-        const uint32_t a = (uint32_t)ctx->lr; int i = 0;
+        /* FAST_SYSTIME_LR=2: key on the caller's caller and the thread, for the
+         * one-instruction wrapper at 0x435EB0 that every caller goes through. */
+        uint32_t a = (uint32_t)ctx->lr; int i = 0;
+        if (lrlog == 2 && a == 0x00435EC8u)
+            a = (uint32_t)vm_read64(ctx->gpr[1] + 0xA0) ^ ((uint32_t)ctx->thread_id << 28);
         for (; i < 32 && lr[i] && lr[i] != a; ++i) {}
         if (i < 32) { lr[i] = a; ++n[i]; }
         if (!(++total & 0x3FFFFF)) {

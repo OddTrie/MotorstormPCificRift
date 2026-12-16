@@ -1296,7 +1296,17 @@ SPU__X8_INLINE __m128 spu__xq_clamp(__m128 v) {
 #else
 #define SPU__XQ_VC
 #endif
+/* Diagnostic, compiled in with -DSPU_FIXDIAG=1, then on at run time with env SPU_FIXDIAG=1:
+ * spu_drain.c counts fixes per call site and kind. */
+#if defined(SPU_FIXDIAG) && SPU_FIXDIAG
+extern int g_spu_fixdiag;
+void spu_fixdiag_note(void* ra, const char* file, unsigned op, __m128i ok, __m128i a, __m128i b, __m128i c);
+#define SPU__FIXDIAG_NOTE(op, ok, a, b, c) do { if (__builtin_expect(g_spu_fixdiag, 0)) spu_fixdiag_note(__builtin_return_address(0), __BASE_FILE__, op, ok, a, b, c); } while (0)
+#else
+#define SPU__FIXDIAG_NOTE(op, ok, a, b, c) ((void)0)
+#endif
 SPU__X8_SLOW __m128i SPU__XQ_VC spu__xq_fixv(__m128i r,__m128i ok,__m128i a,__m128i b,__m128i c,unsigned op,uint32_t negp,uint32_t negc) {
+ SPU__FIXDIAG_NOTE(op, ok, a, b, c);
  return spu__x8_ld(spu__xr_fix(spu__x8_st(r),ok,spu__x8_st(a),spu__x8_st(b),spu__x8_st(c),op,negp,negc));
 }
 #define SPU__XQ_RET(rv,ok,a,b,c,op,negp,negc) \
@@ -1933,8 +1943,39 @@ SPU__XE_INLINE __m128i spu__xe_cfl(u128 a, int i8, int is_unsigned) {
     v = _mm_blendv_epi8(v, sat, _mm_cmpgt_epi32(sh, _mm_set1_epi32(7)));
     return _mm_andnot_si128(isz, v);
 }
+/* SPU_CVT_NATIVE (2026-12-09, default on; -DSPU_CVT_NATIVE=0 restores the bit-field versions).
+ * cflts/cfltu: put the scaled exponent into the float and truncate with cvttps2dq, which does
+ * not depend on the rounding mode. Every in-range lane is a normal float below 2^31, so the
+ * truncation is exact; out-of-range and below-one lanes take the reference's saturate/zero rules. */
+#ifndef SPU_CVT_NATIVE
+#define SPU_CVT_NATIVE 0   /* measured 12-09: no gain (PC 53.6 vs 54.6, Deck 21.7/21.7 vs 22.7/22.2) */
+#endif
+#if SPU_CVT_NATIVE
+SPU__XE_INLINE __m128i spu__xe_cfl2(u128 a, int i8, int is_unsigned) {
+    const __m128i x = spu__xe_ld(a);
+    const __m128i be = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
+    const __m128i bt = _mm_add_epi32(be, _mm_set1_epi32(173 - (i8 & 0xFF)));          /* scaled biased exponent */
+    const __m128i off = _mm_or_si128(_mm_cmpeq_epi32(be, _mm_setzero_si128()),        /* zero / denormal */
+                                     _mm_cmpgt_epi32(_mm_set1_epi32(127), bt));        /* |value| < 1 */
+    const __m128i btc = _mm_min_epi32(_mm_max_epi32(bt, _mm_set1_epi32(127)), _mm_set1_epi32(157));
+    const __m128i y = _mm_or_si128(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFF)), _mm_slli_epi32(btc, 23));
+    __m128i v = _mm_cvttps_epi32(_mm_castsi128_ps(y));                                 /* |value|, < 2^31 */
+    const __m128i neg = _mm_srai_epi32(x, 31);
+    if (is_unsigned) {
+        v = _mm_blendv_epi8(v, _mm_slli_epi32(v, 1), _mm_cmpeq_epi32(bt, _mm_set1_epi32(158)));  /* [2^31, 2^32) */
+        v = _mm_or_si128(v, _mm_cmpgt_epi32(bt, _mm_set1_epi32(158)));                 /* >= 2^32: all ones */
+        return _mm_andnot_si128(_mm_or_si128(off, neg), v);
+    }
+    v = _mm_sub_epi32(_mm_xor_si128(v, neg), neg);
+    v = _mm_blendv_epi8(v, _mm_xor_si128(_mm_set1_epi32(0x7FFFFFFF), neg), _mm_cmpgt_epi32(bt, _mm_set1_epi32(157)));
+    return _mm_andnot_si128(off, v);
+}
+SPU__XE_INLINE u128 spu_cflts(u128 a, int i8) { return spu__xe_st(spu__xe_cfl2(a, i8, 0)); }
+SPU__XE_INLINE u128 spu_cfltu(u128 a, int i8) { return spu__xe_st(spu__xe_cfl2(a, i8, 1)); }
+#else
 SPU__XE_INLINE u128 spu_cflts(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 0)); }
 SPU__XE_INLINE u128 spu_cfltu(u128 a, int i8) { return spu__xe_st(spu__xe_cfl(a, i8, 1)); }
+#endif
 /* csflt/cuflt: |v| as an exact double gives top = its exponent and the next 23 bits truncated;
  * the result exponent is top + i8 - 28 (= top + 127 - (155 - i8)), saturated / flushed. */
 SPU__XE_INLINE __m128i spu__xe_cxflt(__m256d d, __m128i sign, __m128i nz, int i8) {
@@ -1948,7 +1989,39 @@ SPU__XE_INLINE __m128i spu__xe_cxflt(__m256d d, __m128i sign, __m128i nz, int i8
     const __m128i flush = _mm_cmpgt_epi32(_mm_set1_epi32(1), biased);
     return _mm_and_si128(_mm_andnot_si128(flush, r), nz);
 }
+#if SPU_CVT_NATIVE && defined(SPU__X8_RZ_ACTIVE)
+/* csflt/cuflt under the SPU run's MXCSR (RZ): cvtdq2ps truncates |v| to 24 bits exactly as the
+ * SPU does, then the scale is an exponent-field subtract (flush below 1, saturate above 255).
+ * cuflt converts v >> 1 for the lanes with the top bit set (the same top 24 bits) and adds one
+ * to the exponent. The asm keeps clang from folding the conversion under round-to-nearest. */
+SPU__XE_INLINE __m128i spu__xe_cvtrz(__m128i v) { __m128 r; __asm__("vcvtdq2ps %1, %0" : "=x"(r) : "x"(v)); return _mm_castps_si128(r); }
+SPU__XE_INLINE __m128i spu__xe_flt_scale(__m128i f, __m128i adj, __m128i nz) {
+    const __m128i sign = _mm_and_si128(f, _mm_set1_epi32((int)0x80000000u));
+    const __m128i biased = _mm_add_epi32(_mm_and_si128(_mm_srli_epi32(f, 23), _mm_set1_epi32(0xFF)), adj);
+    __m128i r = _mm_or_si128(_mm_and_si128(f, _mm_set1_epi32((int)0x807FFFFFu)), _mm_slli_epi32(biased, 23));
+    r = _mm_blendv_epi8(r, _mm_or_si128(sign, _mm_set1_epi32(0x7FFFFFFF)), _mm_cmpgt_epi32(biased, _mm_set1_epi32(255)));
+    return _mm_and_si128(_mm_andnot_si128(_mm_cmpgt_epi32(_mm_set1_epi32(1), biased), r), nz);
+}
+SPU__XE_INLINE u128 spu__xe_csflt_rz(u128 a, int i8) {
+    const __m128i v = spu__xe_ld(a);
+    const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
+    return spu__xe_st(spu__xe_flt_scale(spu__xe_cvtrz(v), _mm_set1_epi32((i8 & 0xFF) - 155), nz));
+}
+SPU__XE_INLINE u128 spu__xe_cuflt_rz(u128 a, int i8) {
+    const __m128i v = spu__xe_ld(a), hi = _mm_srai_epi32(v, 31);
+    const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
+    const __m128i w = _mm_blendv_epi8(v, _mm_srli_epi32(v, 1), hi);
+    const __m128i adj = _mm_sub_epi32(_mm_set1_epi32((i8 & 0xFF) - 155), hi);       /* hi = -1: one more */
+    return spu__xe_st(spu__xe_flt_scale(spu__xe_cvtrz(w), adj, nz));
+}
+#define SPU__XE_CVT_RZ() SPU__X8_RZ_ACTIVE()
+#else
+#define SPU__XE_CVT_RZ() 0
+#define spu__xe_csflt_rz(a, i8) (a)
+#define spu__xe_cuflt_rz(a, i8) (a)
+#endif
 SPU__XE_INLINE u128 spu_csflt(u128 a, int i8) {
+    if (SPU__XE_CVT_RZ()) return spu__xe_csflt_rz(a, i8);
     const __m128i v = spu__xe_ld(a);
     const __m256d d = _mm256_andnot_pd(_mm256_set1_pd(-0.0), _mm256_cvtepi32_pd(v));          /* |v|, exact */
     const __m128i sign = _mm_and_si128(v, _mm_set1_epi32((int)0x80000000u));
@@ -1956,6 +2029,7 @@ SPU__XE_INLINE u128 spu_csflt(u128 a, int i8) {
     return spu__xe_st(spu__xe_cxflt(d, sign, nz, i8));
 }
 SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
+    if (SPU__XE_CVT_RZ()) return spu__xe_cuflt_rz(a, i8);
     const __m128i v = spu__xe_ld(a);
     /* unsigned -> double: flip the top bit, convert as signed, add 2^31 back (all exact) */
     const __m256d d = _mm256_add_pd(_mm256_cvtepi32_pd(_mm_xor_si128(v, _mm_set1_epi32((int)0x80000000u))),
@@ -2651,7 +2725,7 @@ static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
 #ifndef SPU_DRAIN_CALL_OUTOFLINE
 static inline void spu_drain_call_fast(spu_context* ctx, uint32_t rp)
 {
-    void (*t)(spu_context*) = g_spu_trampoline_fn;
+    void (SPU_FN *t)(spu_context*) = g_spu_trampoline_fn;
     if (__builtin_expect(g_spu_direct >= 0 &&
                          !((ctx->pc ^ rp) & SPU_LS_MASK) &&
                          (!t || t == spu_indirect_branch), 1)) {
@@ -2672,11 +2746,31 @@ static inline void spu_drain_call_fast(spu_context* ctx, uint32_t rp)
  * SPU_WRCH_NOINLINE (spu_channels.c, which defines spu_wrch) opts out. */
 #if !defined(SPU_WRCH_NOINLINE) && (defined(__clang__) || defined(__GNUC__))
 void (spu_wrch)(spu_context* ctx, uint32_t channel, u128 value);
+/* SPU_MFC_DIRECT (spu_channels.c, default 1; =0 off): a DMA command and the
+ * tag wait after it go straight to their MFC handlers instead of through
+ * spu_wrch -> spu_wrch_slow -> mfc_channel_write, and a tag-status read is
+ * answered here instead of calling spu_rdch. g_spu_mfc_direct is 0 while any
+ * channel diagnostic is armed, so those still see every access. */
+extern int g_spu_mfc_direct;
+void spu_mfc_cmd_direct(spu_context* ctx, uint32_t cmd);
+void spu_mfc_tagupd_direct(spu_context* ctx, uint32_t mode);
+u128 (spu_rdch)(spu_context* ctx, uint32_t channel);
+static inline __attribute__((always_inline))
+u128 spu__rdch_inl(spu_context* ctx, uint32_t channel)
+{
+    if (__builtin_constant_p(channel) && channel == MFC_RdTagStat &&
+        __builtin_expect(g_spu_mfc_direct && !ctx->stop_request, 1))
+        return spu_make_preferred_u32(ctx->mfc_tag_status);
+    return (spu_rdch)(ctx, channel);
+}
+#define spu_rdch(ctx, ch) spu__rdch_inl((ctx), (ch))
 static inline __attribute__((always_inline))
 void spu__wrch_inl(spu_context* ctx, uint32_t channel, u128 value)
 {
     if (__builtin_constant_p(channel)) {
         const uint32_t v = value._u32[0];
+        if (channel == MFC_Cmd && __builtin_expect(g_spu_mfc_direct, 1)) { spu_mfc_cmd_direct(ctx, v); return; }
+        if (channel == MFC_WrTagUpdate && __builtin_expect(g_spu_mfc_direct, 1)) { spu_mfc_tagupd_direct(ctx, v); return; }
         switch (channel) {
         case MFC_LSA:       ctx->mfc_lsa = v; return;
         case MFC_EAH:       ctx->mfc_eah = v; return;

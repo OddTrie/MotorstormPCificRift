@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MotorStormPR
-    VERSION 0.1.11
+    VERSION 0.1.12
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )
@@ -205,6 +205,17 @@ if(PORT_HOST_MEM AND CMAKE_C_COMPILER_ID MATCHES "Clang")
     target_sources(${PROJECT_NAME} PRIVATE src/host_mem.c)
     set_source_files_properties(src/host_mem.c PROPERTIES COMPILE_OPTIONS
         "/clang:-fno-lto;/clang:-fno-builtin;/GS-;-O2")
+endif()
+
+# src/host_env.c: cached getenv for the whole exe (Wine scans the environment
+# on every call). src/host_math.c: hardware fma/fmaf for the non-FMA chunks.
+if(WIN32)
+    target_sources(${PROJECT_NAME} PRIVATE src/host_env.c)
+endif()
+if(PORT_PPU_FMA AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    target_sources(${PROJECT_NAME} PRIVATE src/host_math.c)
+    set_source_files_properties(src/host_math.c PROPERTIES COMPILE_OPTIONS
+        "/clang:-fno-lto;/clang:-fno-builtin;-O2")
 endif()
 
 # Keep profiler address attribution tied to this executable, including static
@@ -431,9 +442,24 @@ endif()
 if(MSVC)
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "/w;/bigobj")
+    # The only thread-local the lifted code touches is g_trampoline_fn, which is
+    # constant-initialised, so the on-demand TLS init guard on every access is
+    # dead weight (~20% of a chunk's code). Same reasoning as the SPU block.
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+                 "/Zc:tlsGuards-" "/GS-")
 else()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off")
+endif()
+
+# Guest loads and stores in the lifted PPU code without a range check: the
+# null page is read-only and main.cpp's commit handler drops stores into it
+# (see ppu_recomp.h). Read/store diagnostics need it off.
+if(WIN32)
+    option(PORT_PPU_FASTMEM "Lifted PPU loads/stores without range checks (needs the dev ppu_recomp.h)" OFF)
+    if(PORT_PPU_FASTMEM)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE PORT_PPU_FASTMEM=1)
+    endif()
 endif()
 
 # Optional FMA lowering for the measured hot PPU chunks. Explicit fmaf() calls
@@ -556,6 +582,14 @@ if(NOT PORT_PROFILE_MODE STREQUAL "OFF")
     endif()
     # Give helpers in identically named generated files unique profile names.
     set(_profile_opts "${_profile_flag}" "/clang:-funique-internal-linkage-names")
+    # PORT_PROFILE_WIDE: profile the whole executable -- every PPU chunk, the
+    # PPU runtime, main.cpp and the ps3recomp runtime library -- instead of the
+    # SPU code, the FMA PPU chunks and four runtime files below.
+    option(PORT_PROFILE_WIDE "Profile-guided code for the whole executable" OFF)
+    if(PORT_PROFILE_WIDE)
+    target_compile_options(${PROJECT_NAME} PRIVATE ${_profile_opts})
+    target_compile_options(ps3recomp_runtime PRIVATE ${_profile_opts})
+    else()
     set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_OPTIONS ${_profile_opts})
     foreach(_chunk IN LISTS PORT_PPU_FMA_CHUNKS)
         set_property(SOURCE "${RECOMP_DIR}/ppu_recomp_${_chunk}.cpp"
@@ -568,6 +602,7 @@ if(NOT PORT_PROFILE_MODE STREQUAL "OFF")
         "${PS3RECOMP_DIR}/runtime/spu/spu_drain.c")
     set_property(SOURCE ${_profile_runtime} TARGET_DIRECTORY ps3recomp_runtime APPEND
                  PROPERTY COMPILE_OPTIONS ${_profile_opts})
+    endif()
 endif()
 
 option(PORT_THINLTO_SPU "ThinLTO for lifted SPU jobs and the SPU runtime only" OFF)
@@ -593,6 +628,13 @@ if(PORT_THINLTO_SPU)
     option(PORT_EXT_TSP "ExtTSP block placement at ThinLTO codegen" OFF)
     if(PORT_EXT_TSP)
         target_link_options(MotorStormPR PRIVATE "/mllvm:-enable-ext-tsp-block-placement=true")
+    endif()
+    # Hot-first function layout from Deck profiles (tools/deck_order.py): the
+    # hot set otherwise spreads over ~370 MB of .text (iTLB / i-cache misses).
+    set(PORT_LINK_ORDER "" CACHE FILEPATH "lld-link /order file, hottest functions first")
+    if(PORT_LINK_ORDER)
+        target_link_options(MotorStormPR PRIVATE "/order:@${PORT_LINK_ORDER}" "/ignore:4037")
+        set_property(TARGET MotorStormPR APPEND PROPERTY LINK_DEPENDS "${PORT_LINK_ORDER}")
     endif()
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/thinlto-cache")
     target_link_options(MotorStormPR PRIVATE "/opt:lldltojobs=all"

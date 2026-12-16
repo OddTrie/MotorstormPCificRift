@@ -506,9 +506,12 @@ static s32 font_metrics_host(CellFont* font, u32 code,
         font_stb_scales(slot, &sx, &sy);
         int glyph = stbtt_FindGlyphIndex(&slot->stb_info, (int)code);
         if (glyph == 0) {
-            /* Glyph not found -- return space-like metrics */
+            /* Not in this font: libfont says CELL_FONT_ERROR_NO_SUPPORT_GLYPH,
+             * and titles fall back to their next font on it. MotorStorm PR asks
+             * kab_plain.ttf first and only tries russian.ttf after this error;
+             * a blank glyph with CELL_OK left its Russian menu text empty. */
             metrics->h_advance = slot->scale_x * 0.5f;
-            return CELL_OK;
+            return (s32)0x80540012;
         }
 
         int advanceWidth, leftSideBearing;

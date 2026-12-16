@@ -293,7 +293,67 @@ static void mp_dump(void)
 }
 #endif
 
+#ifdef _WIN32
+#define WMW_SLOTS 64
+static struct { volatile LONG used; uint64_t tid; uint32_t id, lr; ULONGLONG t0; } s_wmw[WMW_SLOTS];
+static DWORD WINAPI wmw_reporter(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        Sleep(5000);
+        ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < WMW_SLOTS; i++) {
+            if (!s_wmw[i].used || now - s_wmw[i].t0 < 5000) continue;
+            const sys_mutex_info* m = &g_sys_mutexes[s_wmw[i].id - 1];
+            fprintf(stderr, "[mutex] tid=%llu blocked %llus on mutex %u '%.8s' lr=0x%08X; owner tid=%llu "
+                    "count=%d recursive=%d\n", (unsigned long long)s_wmw[i].tid, (now - s_wmw[i].t0) / 1000,
+                    s_wmw[i].id, m->name, s_wmw[i].lr, (unsigned long long)m->owner_tid, m->lock_count, m->recursive);
+        }
+        fflush(stderr);
+    }
+}
+static int wmw_enter(uint64_t tid, uint32_t id, uint32_t lr)
+{
+    static volatile LONG started = 0;
+    if (!InterlockedExchange(&started, 1)) CloseHandle(CreateThread(NULL, 0, wmw_reporter, NULL, 0, NULL));
+    for (int i = 0; i < WMW_SLOTS; i++)
+        if (!InterlockedCompareExchange(&s_wmw[i].used, 1, 0)) {
+            s_wmw[i].tid = tid; s_wmw[i].id = id; s_wmw[i].lr = lr; s_wmw[i].t0 = GetTickCount64();
+            return i;
+        }
+    return -1;
+}
+static void wmw_leave(int slot) { if (slot >= 0) InterlockedExchange(&s_wmw[slot].used, 0); }
+#endif
+
+/* MUTEX_TRACE=<id>[,<id>]: log every lock/trylock/unlock of those mutexes. */
+static int mtrace_on(uint32_t id)
+{
+    static int ids[8], n = -1;
+    if (n < 0) { n = 0; const char* e = getenv("MUTEX_TRACE");
+        while (e && *e && n < 8) { ids[n++] = (int)strtoul(e, (char**)&e, 0); while (*e == ',') e++; } }
+    for (int i = 0; i < n; i++) if ((uint32_t)ids[i] == id) return 1;
+    return 0;
+}
+static void mtrace(const char* op, uint32_t id, uint64_t tid, uint32_t lr, int64_t rc, const sys_mutex_info* m)
+{
+    LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+    fprintf(stderr, "[mtrace] %.6f %s id=%u tid=%llu lr=0x%08X rc=%lld count=%d owner=%llu waiters=%d\n",
+            (double)q.QuadPart / (double)f.QuadPart, op, id, (unsigned long long)tid, lr, (long long)rc,
+            m->lock_count, (unsigned long long)m->owner_tid, (int)m->waiters);
+}
+
 int64_t sys_mutex_lock(ppu_context* ctx)
+{
+    int64_t sys_mutex_lock_impl(ppu_context* ctx);
+    const uint32_t id = LV2_ARG_U32(ctx, 0); const uint32_t lr = (uint32_t)ctx->lr; const uint64_t tid = ctx->thread_id;
+    const int tr = id && id <= SYS_MUTEX_MAX && mtrace_on(id);
+    if (tr) mtrace("lock-enter", id, tid, lr, (int64_t)LV2_ARG_U64(ctx, 1), &g_sys_mutexes[id - 1]);
+    int64_t rc = sys_mutex_lock_impl(ctx);
+    if (tr) mtrace("lock", id, tid, lr, rc, &g_sys_mutexes[id - 1]);
+    return rc;
+}
+int64_t sys_mutex_lock_impl(ppu_context* ctx)
 {
     uint32_t mutex_id    = LV2_ARG_U32(ctx, 0);
     uint64_t timeout_us  = LV2_ARG_U64(ctx, 1);
@@ -337,8 +397,34 @@ int64_t sys_mutex_lock(ppu_context* ctx)
             InterlockedCompareExchange64(&s_mp_last, now, last) == last && last) mp_dump();
         else if (!last) InterlockedCompareExchange64(&s_mp_last, now, 0);
     } else if (timeout_us == 0) {
-        /* Infinite wait */
-        EnterCriticalSection(&m->cs);
+        /* Infinite wait. MUTEX_WATCH=1 (Windows): poll instead, and every 5 s
+         * name the waiter, the mutex and its owner, so a guest deadlock shows
+         * its threads. */
+        static int s_wwatch = -1;
+        if (s_wwatch < 0) { const char* e = getenv("MUTEX_WATCH"); s_wwatch = e ? atoi(e) : 0; }
+        if (s_wwatch == 2 && !TryEnterCriticalSection(&m->cs)) {
+            /* MUTEX_WATCH=2: a real blocking wait; a reporter thread names
+             * every waiter older than 5 s (polling hides timing hangs). */
+            int slot = wmw_enter(caller_tid, mutex_id, (uint32_t)ctx->lr);
+            EnterCriticalSection(&m->cs);
+            wmw_leave(slot);
+        } else if (s_wwatch == 1 && !TryEnterCriticalSection(&m->cs)) {
+            ULONGLONG t0 = GetTickCount64(), next = t0 + 5000;
+            while (!TryEnterCriticalSection(&m->cs)) {
+                Sleep(1);
+                ULONGLONG now = GetTickCount64();
+                if (now >= next) {
+                    next = now + 5000;
+                    fprintf(stderr, "[mutex] tid=%llu waiting %llus on mutex %u '%.8s' owner tid=%llu "
+                            "count=%d recursive=%d lr=0x%08X\n", (unsigned long long)caller_tid,
+                            (now - t0) / 1000, mutex_id, m->name, (unsigned long long)m->owner_tid,
+                            m->lock_count, m->recursive, (uint32_t)ctx->lr);
+                    fflush(stderr);
+                }
+            }
+        } else if (!s_wwatch) {
+            EnterCriticalSection(&m->cs);
+        }
     } else {
         /* Timed lock via TryEnterCriticalSection to a QPC deadline. The old
          * GetTickCount/Sleep(1) loop measured elapsed time in ~15.6 ms ticks
@@ -415,6 +501,14 @@ int64_t sys_mutex_lock(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 int64_t sys_mutex_trylock(ppu_context* ctx)
 {
+    int64_t sys_mutex_trylock_impl(ppu_context* ctx);
+    const uint32_t id = LV2_ARG_U32(ctx, 0);
+    int64_t rc = sys_mutex_trylock_impl(ctx);
+    if (id && id <= SYS_MUTEX_MAX && mtrace_on(id)) mtrace("trylock", id, ctx->thread_id, (uint32_t)ctx->lr, rc, &g_sys_mutexes[id - 1]);
+    return rc;
+}
+int64_t sys_mutex_trylock_impl(ppu_context* ctx)
+{
     uint32_t mutex_id = LV2_ARG_U32(ctx, 0);
 
     if (mutex_id == 0 || mutex_id > SYS_MUTEX_MAX)
@@ -476,6 +570,14 @@ int64_t sys_mutex_trylock(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 int64_t sys_mutex_unlock(ppu_context* ctx)
 {
+    int64_t sys_mutex_unlock_impl(ppu_context* ctx);
+    const uint32_t id = LV2_ARG_U32(ctx, 0);
+    int64_t rc = sys_mutex_unlock_impl(ctx);
+    if (id && id <= SYS_MUTEX_MAX && mtrace_on(id)) mtrace("unlock", id, ctx->thread_id, (uint32_t)ctx->lr, rc, &g_sys_mutexes[id - 1]);
+    return rc;
+}
+int64_t sys_mutex_unlock_impl(ppu_context* ctx)
+{
     uint32_t mutex_id = LV2_ARG_U32(ctx, 0);
 
     if (mutex_id == 0 || mutex_id > SYS_MUTEX_MAX)
@@ -506,6 +608,14 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
     }
 
 #ifdef _WIN32
+    if ((DWORD)(uintptr_t)m->cs.OwningThread != GetCurrentThreadId()) {
+        static int n = 0;
+        if (n++ < 20)
+            fprintf(stderr, "[mutex] unlock of mutex %u by guest tid=%llu on host thread %lu, but the host lock "
+                    "belongs to host thread %lu (recursion %ld, guest count now %d) lr=0x%08X\n", mutex_id,
+                    (unsigned long long)caller_tid, GetCurrentThreadId(), (unsigned long)(uintptr_t)m->cs.OwningThread,
+                    m->cs.RecursionCount, m->lock_count, (uint32_t)ctx->lr);
+    }
     LeaveCriticalSection(&m->cs);
 #else
     pthread_mutex_unlock(&m->mtx);

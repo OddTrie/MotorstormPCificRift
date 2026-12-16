@@ -1,0 +1,15 @@
+# Trainer switches. These sections have no writes of their own: they are on/off
+# switches that F10 and the launcher list, and main.lua does the actual writing
+# (so it can check the address holds what we expect before touching it).
+
+[Infinite boost]
+desc = Boost never overheats, for you only (F6 toggles)
+default = off
+
+[Super boost]
+desc = Your boost pushes three times as hard (F5 toggles)
+default = off
+
+[Speedometer]
+desc = Shows a speed dial in the top-left corner and logs speed and position once a second (F4 toggles in game)
+default = off

@@ -17,11 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-typedef void (*spu_dispatch_fn)(spu_context*);
+typedef void (SPU_FN *spu_dispatch_fn)(spu_context*);
 spu_dispatch_fn spu_lookup(uint32_t addr, int image_id);  /* spu_channels.c (exported) */
-void spu_indirect_branch(spu_context* ctx);               /* full resolver in the lib */
+SPU_FN void spu_indirect_branch(spu_context* ctx);               /* full resolver in the lib */
 
-void spu_indirect_branch_mt(spu_context* ctx)
+SPU_FN void spu_indirect_branch_mt(spu_context* ctx)
 {
     uint32_t pc = ctx->pc & SPU_LS_MASK;
     /* PS3_SPU_PCWATCH: attribute silent SPU spins (a task that stops logging

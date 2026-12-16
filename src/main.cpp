@@ -1,6 +1,7 @@
 #ifdef PORT_PROFILE_GENERATE
 extern "C" int __llvm_profile_write_file(void);
 #endif
+extern "C" int host_env_install(void);   /* src/host_env.c: cached getenv */
 /*
  * ps3recomp game project -- entry point template.
  *
@@ -151,6 +152,25 @@ static int ms_in_race(void)
     if (!vm_base || settings_menu_is_open()) return 0;
     const volatile uint8_t* m = vm_base + 0x01270000u;
     return ms_race_on((uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3]);
+}
+/* MS_UI_LOG=1 (diagnostic, GitHub #19): log every change of the values above
+ * and of ms_ui_state(), polled every 20 ms. */
+static DWORD WINAPI ms_ui_log_thread(LPVOID)
+{
+    int last[4] = { -1, -1, -1, -1 };
+    const ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        Sleep(20);
+        if (!vm_base) continue;
+        const volatile uint8_t* m = vm_base + 0x01270000u;
+        const int v[4] = { (int)((uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3]),
+                           *(const volatile uint8_t*)(vm_base + 0x010D581Du),
+                           *(const volatile uint8_t*)(vm_base + 0x0123FD92u), ms_ui_state() };
+        if (!memcmp(v, last, sizeof v)) continue;
+        memcpy(last, v, sizeof v);
+        fprintf(stderr, "[ui-log] %.2fs mode %d running %d raceover %d -> ui %d\n",
+                (GetTickCount64() - t0) / 1000.0, v[0], v[1], v[2], v[3]);
+    }
 }
 #endif
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
@@ -470,11 +490,72 @@ static void derive_vfs_root(const char* eboot)
  * costs no commit, and commit each 64 KB page on first access. Every 32-bit
  * guest offset is then valid, so a garbage guest pointer reads zero instead of
  * killing the process. Faults outside the arena fall through untouched. */
+#ifdef PORT_PPU_FASTMEM
+/* PORT_PPU_FASTMEM: the lifted code stores without a range check
+ * (ppu_recomp.h), so the first guest page is kept read-only and a store into
+ * it lands here. vm_write* dropped those stores with a [null-write] note, and
+ * so does this: skip the instruction. Only the store forms the lifted code
+ * emits are decoded (mov r/m, reg and mov r/m, imm); any other instruction
+ * makes the page writable for good and says so once. */
+static volatile LONG s_null_ro;
+static int x86_store_len(const uint8_t* ip)
+{
+    const uint8_t* p = ip;
+    int o16 = 0;
+    for (;; p++) {
+        if (*p == 0x66) o16 = 1;
+        else if (*p != 0x67 && *p != 0x2E && *p != 0x3E && *p != 0x26 &&
+                 *p != 0x36 && *p != 0x64 && *p != 0x65) break;
+    }
+    if ((*p & 0xF0) == 0x40) p++;                          /* REX */
+    const uint8_t op = *p++;
+    int imm;
+    if (op == 0x88 || op == 0x89) imm = 0;
+    else if (op == 0xC6) imm = 1;
+    else if (op == 0xC7) imm = o16 ? 2 : 4;
+    else return 0;
+    const uint8_t modrm = *p++;
+    const int mod = modrm >> 6, rm = modrm & 7;
+    if (mod == 3 || (op >= 0xC6 && ((modrm >> 3) & 7))) return 0;
+    if (rm == 4) { const uint8_t sib = *p++; if (mod == 0 && (sib & 7) == 5) p += 4; }
+    else if (mod == 0 && rm == 5) p += 4;                  /* rip-relative */
+    p += mod == 1 ? 1 : mod == 2 ? 4 : 0;
+    return (int)(p + imm - ip);
+}
+static bool vm_null_store(EXCEPTION_POINTERS* ep, uintptr_t off)
+{
+    if (!s_null_ro || off >= 0x1000 || ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        return false;
+    const uintptr_t rip = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+    const int len = x86_store_len((const uint8_t*)rip);
+    if (len > 0) {
+        static volatile LONG n;
+        if (InterlockedIncrement(&n) <= 8) {
+            fprintf(stderr, "[null-write] store to guest 0x%08X DROPPED (exe+0x%llx)\n",
+                    (unsigned)off, (unsigned long long)(rip - (uintptr_t)GetModuleHandleA(NULL)));
+            fflush(stderr);
+        }
+        ep->ContextRecord->Rip += (DWORD64)len;
+        return true;
+    }
+    DWORD old;
+    if (InterlockedExchange(&s_null_ro, 0))
+        VirtualProtect(vm_base, 0x1000, PAGE_READWRITE, &old);
+    fprintf(stderr, "[null-write] unknown store form at exe+0x%llx: guest page 0 is now writable\n",
+            (unsigned long long)(rip - (uintptr_t)GetModuleHandleA(NULL)));
+    fflush(stderr);
+    return true;
+}
+#endif
 static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 {
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         ULONG_PTR fault = ep->ExceptionRecord->ExceptionInformation[1];
         uintptr_t base  = (uintptr_t)vm_base;
+#ifdef PORT_PPU_FASTMEM
+        if (vm_base && fault >= base && vm_null_store(ep, fault - base))
+            return EXCEPTION_CONTINUE_EXECUTION;
+#endif
         if (vm_base && fault >= base && fault < base + VM_SIZE) {
             void* page = (void*)(fault & ~(uintptr_t)0xFFFF);
             if (VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
@@ -514,6 +595,23 @@ static bool alloc_guest_vm(void)
      * guest pages were written each frame from GetWriteWatch. */
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
+#ifdef PORT_PPU_FASTMEM
+    {   /* PS3_NULL_WRITE=0 lets null stores land, as vm_write* does. */
+        const char* e = getenv("PS3_NULL_WRITE");
+        DWORD old;
+        if (vm_base && !(e && *e == '0') &&
+            VirtualAlloc(vm_base, 0x10000, MEM_COMMIT, PAGE_READWRITE) &&
+            VirtualProtect(vm_base, 0x1000, PAGE_READONLY, &old))
+            s_null_ro = 1;
+        static const char* const diag[] = { "PPU_RWATCH", "PPU_FORCE_READ_ADDR", "PPU_RVAL",
+            "PPU_RVAL64", "PPU_HOTMAP", "PPU_HOTREAD", "PPU_SPINBT", "PPU_WVAL", "PPU_WWATCH",
+            "PS3_WATCH", "PS3_NULL_SWEEP", 0 };
+        for (int i = 0; diag[i]; i++)
+            if (getenv(diag[i]))
+                fprintf(stderr, "[vm] %s does not see inline guest accesses in a"
+                                " PORT_PPU_FASTMEM build\n", diag[i]);
+    }
+#endif
 #else
     /* No vectored exception handlers off Windows, so the arena is mapped up
      * front and lazily backed by the OS: only pages the title touches cost
@@ -662,8 +760,42 @@ static int motorstorm_netctl_state(ppu_context* ctx)
     return 1;
 }
 
+/* MS_IDLE_YIELD (default 0): the game's task scheduler (func_005346A8) polls
+ * for work and, when an iteration found none, re-reads the clock (wrapper
+ * 0x00435EB0, called from 0x00534FE0) and polls again until ~11 ms have
+ * passed: ~2.7M polls a second on the main thread, ~23% of its samples on the
+ * PC (2026-12-10). The poll answers the same; only the host thread gives its
+ * core away between polls. 1: SwitchToThread per poll. 2: once polls arrive
+ * back to back (no work between them), a 50 us high-resolution sleep. */
+static void motorstorm_idle_yield(ppu_context* ctx)
+{
+    static int mode = -1;
+    if (mode < 0) { const char* e = getenv("MS_IDLE_YIELD"); mode = e ? atoi(e) : 0; }
+    if (!mode || (uint32_t)ctx->lr != 0x00435EC8u) return;
+    if ((uint32_t)vm_read64(ctx->gpr[1] + 0xA0u) != 0x00534FE4u) return;
+    if (mode == 1) { SwitchToThread(); return; }
+    static thread_local LARGE_INTEGER last; static thread_local unsigned run;
+    static thread_local HANDLE tmr; static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    const long long gap_us = (now.QuadPart - last.QuadPart) * 1000000 / freq.QuadPart;
+    last = now;
+    run = gap_us < 20 ? run + 1 : 0;
+    if (run < 32) return;
+    if (!tmr) tmr = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due; due.QuadPart = -10LL * 50;
+    if (tmr && SetWaitableTimer(tmr, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(tmr, INFINITE);
+    else SwitchToThread();
+    QueryPerformanceCounter(&last);
+}
+static int motorstorm_systime(ppu_context* ctx)
+{
+    motorstorm_idle_yield(ctx);
+    return ps3_systime_fast(ctx);
+}
 static int motorstorm_clock_observer(ppu_context* ctx)
 {
+    motorstorm_idle_yield(ctx);
     motorstorm_clock_observe(ctx);
     if (motorstorm_dt_snap(ctx)) return 1;
     return ps3_systime_fast(ctx);   /* 0: the original system-time handler */
@@ -680,6 +812,14 @@ static int motorstorm_clock_observe(ppu_context* ctx)
      * CLOCK_ALL=1 (diagnostic) switches every matching clock regardless. */
     static int call = -1; if (call < 0) { const char* e = getenv("CLOCK_ALL"); call = e && e[0] == '1'; }
     if (sp < 0x00010000u || sp > 0xFFFFFE00u || clock < 0x10000028u || clock >= 0x30000000u) return 0;
+    /* MS_CLOCK_LOG=1 (diagnostic): log every distinct clock reaching here once. */
+    { static int lg = -1; if (lg < 0) { const char* e = getenv("MS_CLOCK_LOG"); lg = e && e[0] == '1'; }
+      if (lg) { static uint32_t seen[64]; static int n;
+        bool f = false; for (int i = 0; i < n; i++) if (seen[i] == clock) { f = true; break; }
+        if (!f && n < 64) { seen[n++] = clock; const uint32_t st = vm_read32(clock + 0x18u);
+          fprintf(stderr, "[clocklog] clock 0x%08X settings 0x%08X step %llu hz %u scale %08X div %u mode %u sp+D0=%08llX\n",
+                  clock, st, (unsigned long long)vm_read64(st), vm_read32(st + 0x10u), vm_read32(st + 0x14u),
+                  vm_read32(st + 0x18u), vm_read32(st + 0x1Cu), (unsigned long long)vm_read64(sp + 0xD0u)); } } }
     { const uint64_t d0 = vm_read64(sp + 0xD0u);
       if (!call && d0 != 0x00082D10u && d0 != 0x001F76F8u) return 0; }
     const uint32_t settings = vm_read32(clock + 0x18u);
@@ -721,6 +861,138 @@ extern "C" int motorstorm_ring_spawn_skip(ppu_context* ctx)
     }
     return !s->allow;
 }
+
+#ifdef _WIN32
+/* ---- GitHub #11: water drag at 60 fps. MS_WATER_LOG=<file> (diagnostic):
+ * ms2Physics vtable slots 0x158/0x15C (func_008CF818 body drag + flow coeff,
+ * func_008D11F8 wheel drag) are wrapped to log their callers and values, and
+ * a host thread logs the player Competitor's position (+0x3D0) on change.
+ * MS_WATER_SCALE_B / MS_WATER_SCALE_W (with the log on) multiply the body /
+ * wheel drag the getters return, to make one of them dominate a test. */
+extern "C" uint32_t ms_player_competitor(void);
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+extern "C" void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+static FILE* g_wlog;
+static CRITICAL_SECTION g_wlog_cs;
+static float ms_f32(uint32_t ea) { const uint32_t b = vm_read32(ea); float f; memcpy(&f, &b, 4); return f; }
+static void ms_water_note(const char* tag, ppu_context* ctx, uint32_t lr, uint32_t r3, uint32_t r4, float a, float b)
+{
+    if (!g_wlog) return;
+    uint32_t chain[4] = {}; uint32_t sp = (uint32_t)ctx->gpr[1];
+    static int walk = -1; if (walk < 0) { const char* e = getenv("MS_WATER_CHAIN"); walk = e && e[0] == '1'; }
+    for (int i = 0; walk && i < 4 && sp >= 0x10000u && sp < 0xF0000000u; i++) {
+        sp = (uint32_t)vm_read64(sp); if (sp < 0x10000u || sp >= 0xF0000000u) break;
+        chain[i] = (uint32_t)vm_read64(sp + 0x10u);
+    }
+    /* Which Competitor field leads to this physics object? Search the player's
+     * Competitor and one pointer level below it, once per object seen. */
+    static uint32_t seen[256]; static unsigned nseen;
+    bool fresh = true;
+    for (unsigned i = 0; i < nseen; i++) if (seen[i] == r4) { fresh = false; break; }
+    const uint32_t comp = ms_player_competitor();
+    char path[64] = "";
+    if (fresh && comp && nseen < 256) {
+        seen[nseen++] = r4;
+        for (uint32_t o = 0; o < 0x2400u && !path[0]; o += 4) {
+            const uint32_t w = vm_read32(comp + o);
+            if (w == r4) { snprintf(path, sizeof path, "+%X", o); break; }
+            if (w < 0x10000000u || w >= 0x30000000u || (w & 3)) continue;
+            for (uint32_t q = 0; q < 0x400u; q += 4)
+                if (vm_read32(w + q) == r4) { snprintf(path, sizeof path, "+%X+%X", o, q); break; }
+        }
+    }
+    EnterCriticalSection(&g_wlog_cs);
+    if (path[0]) fprintf(g_wlog, "M\t%llu\t%s\t%08X\t%08X\n", (unsigned long long)ps3_system_time_us(), tag, r4, comp), fprintf(g_wlog, "M\tpath %s\n", path);
+    fprintf(g_wlog, "%s\t%llu\t%08X\t%08X\t%08X\t%.6g\t%.6g\t%08X\t%08X\t%08X\t%08X\n", tag,
+            (unsigned long long)ps3_system_time_us(), lr, r3, r4, a, b, chain[0], chain[1], chain[2], chain[3]);
+    LeaveCriticalSection(&g_wlog_cs);
+}
+static void ms_water_body_hook(ppu_context* ctx)
+{
+    const uint32_t lr = (uint32_t)ctx->lr, r3 = (uint32_t)ctx->gpr[3], r4 = (uint32_t)ctx->gpr[4];
+    const uint32_t r5 = (uint32_t)ctx->gpr[5], r6 = (uint32_t)ctx->gpr[6];
+    { static int n; if (n++ < 3) fprintf(stderr, "[water] body hook lr %08X r3 %08X r4 %08X r5 %08X r6 %08X\n", lr, r3, r4, r5, r6); }
+    func_008CF818(ctx);
+    while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+    { static float k = -1.0f; if (k < 0.0f) { const char* e = getenv("MS_WATER_SCALE_B"); k = e ? (float)atof(e) : 1.0f; }
+      if (k != 1.0f) { const float d = ms_f32(r5) * k; uint32_t b; memcpy(&b, &d, 4); vm_write32(r5, b); } }
+    ms_water_note("B", ctx, lr, r3, r4, ms_f32(r5), ms_f32(r6));
+}
+static void ms_water_wheel_hook(ppu_context* ctx)
+{
+    const uint32_t lr = (uint32_t)ctx->lr, r3 = (uint32_t)ctx->gpr[3], r4 = (uint32_t)ctx->gpr[4];
+    { static int n; if (n++ < 3) fprintf(stderr, "[water] wheel hook lr %08X r3 %08X r4 %08X\n", lr, r3, r4); }
+    func_008D11F8(ctx);
+    while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+    { static float k = -1.0f; if (k < 0.0f) { const char* e = getenv("MS_WATER_SCALE_W"); k = e ? (float)atof(e) : 1.0f; }
+      if (k != 1.0f) ctx->fpr[1] = (double)(float)(ctx->fpr[1] * k); }
+    ms_water_note("W", ctx, lr, r3, r4, (float)ctx->fpr[1], 0.0f);
+}
+static DWORD WINAPI ms_water_pos_thread(LPVOID)
+{
+    float last[3] = {};
+    for (unsigned n = 1;; n++) {
+        Sleep(1);
+        if (!(n % 500)) { EnterCriticalSection(&g_wlog_cs); fflush(g_wlog); LeaveCriticalSection(&g_wlog_cs); }
+        const uint32_t c = ms_player_competitor();
+        if (!c) continue;
+        const float p[3] = { ms_f32(c + 0x3D0u), ms_f32(c + 0x3D4u), ms_f32(c + 0x3D8u) };
+        if (!memcmp(p, last, sizeof p)) continue;
+        memcpy(last, p, sizeof p);
+        EnterCriticalSection(&g_wlog_cs);
+        fprintf(g_wlog, "P\t%llu\t%08X\t%.4f\t%.4f\t%.4f\n", (unsigned long long)ps3_system_time_us(), c, p[0], p[1], p[2]);
+        LeaveCriticalSection(&g_wlog_cs);
+    }
+}
+/* MS_WATER_DV=1 (with the log): around each buoyancy applyAction, log which
+ * 16-byte fields of the action's entity (*(action+0x18)) changed and how, so
+ * the per-step velocity change it makes can be summed per second. */
+static void ms_water_dv_call(ppu_context* ctx, const char* tag, void (*fn)(ppu_context*))
+{
+    const uint32_t act = (uint32_t)ctx->gpr[3], si = (uint32_t)ctx->gpr[4];
+    const uint32_t ent = vm_read32(act + 0x18u);
+    const bool ok = g_wlog && ent >= 0x10000u && ent < 0xF0000000u;
+    uint32_t before[0x100];
+    if (ok) for (uint32_t i = 0; i < 0x100u; i++) before[i] = vm_read32(ent + i * 4u);
+    fn(ctx);
+    while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+    if (!ok) return;
+    char line[1024]; int n = snprintf(line, sizeof line, "%s\t%llu\t%08X\t%08X\t%.6f", tag,
+        (unsigned long long)ps3_system_time_us(), act, ent, ms_f32(si + 0x20u));
+    int nv = 0;
+    for (uint32_t v = 0; v < 0x40u && nv < 6; v++) {
+        bool ch = false;
+        for (uint32_t k = 0; k < 4; k++) if (vm_read32(ent + (v * 4u + k) * 4u) != before[v * 4u + k]) ch = true;
+        if (!ch) continue;
+        nv++;
+        float b[3], a[3];
+        for (uint32_t k = 0; k < 3; k++) { memcpy(&b[k], &before[v * 4u + k], 4); a[k] = ms_f32(ent + (v * 4u + k) * 4u); }
+        n += snprintf(line + n, sizeof line - n, "\t%X:%.5g,%.5g,%.5g>%.5g,%.5g,%.5g", v * 16u, b[0], b[1], b[2], a[0], a[1], a[2]);
+    }
+    EnterCriticalSection(&g_wlog_cs);
+    fprintf(g_wlog, "%s\n", line);
+    LeaveCriticalSection(&g_wlog_cs);
+}
+static void ms_water_dv_body(ppu_context* ctx) { ms_water_dv_call(ctx, "DB", func_002F9DF0); }
+static void ms_water_dv_wheel(ppu_context* ctx) { ms_water_dv_call(ctx, "DW", func_002F87C8); }
+static void ms_water_log_init(void)
+{
+    const char* path = getenv("MS_WATER_LOG");
+    if (!path || !*path) return;
+    g_wlog = fopen(path, "w");
+    if (!g_wlog) return;
+    setvbuf(g_wlog, nullptr, _IOFBF, 1 << 20);
+    InitializeCriticalSection(&g_wlog_cs);
+    ppu_register_function(0x008CF818u, ms_water_body_hook);
+    ppu_register_function(0x008D11F8u, ms_water_wheel_hook);
+    if (getenv("MS_WATER_DV")) {
+        ppu_register_function(0x002F9DF0u, ms_water_dv_body);
+        ppu_register_function(0x002F87C8u, ms_water_dv_wheel);
+    }
+    CreateThread(NULL, 0, ms_water_pos_thread, NULL, 0, NULL);
+    fprintf(stderr, "[water] logging to %s\n", path);
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Running the guest
@@ -1138,6 +1410,7 @@ static DWORD WINAPI dbg_console(LPVOID param)
 
 int main(int argc, char** argv)
 {
+    host_env_install();
 #if defined(PORT_SPU_NATIVE_RZ_ASSUME)
     /* The lifted SPU modules are compiled for RZ unconditionally; ensure the
      * runtime enters that mode even when the executable is launched directly. */
@@ -1199,12 +1472,33 @@ int main(int argc, char** argv)
      * inflates every shorter wait the title makes and throttles the whole
      * thing. POSIX timers are already fine-grained. */
     timeBeginPeriod(1);
+    /* TIMER_RES_US=<n> (LOWEND test, default off): ask for an n-us system
+     * timer resolution (NtSetTimerResolution, 500 is the usual floor). Waitable
+     * timer sleeps fire on that tick: on small CPUs (SMALL_CPU) a guest
+     * usleep(250) lock back-off measured ~890 us and a 30 us JobBatchHandler
+     * poll ~750 us at the 1 ms tick (4 E-core proxy, lw4d1). */
+    if (const char* tr = getenv("TIMER_RES_US"); tr && atoi(tr) > 0) {
+        typedef LONG (NTAPI *SetTR)(ULONG, BOOLEAN, PULONG);
+        SetTR st = (SetTR)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimerResolution");
+        ULONG cur = 0;
+        LONG r = st ? st((ULONG)atoi(tr) * 10u, TRUE, &cur) : -1;
+        fprintf(stderr, "[timer] NtSetTimerResolution(%d us) -> 0x%lx, now %lu.%lu us\n", atoi(tr), (unsigned long)r,
+                cur / 10, cur % 10);
+    }
     /* Windows 11 drops that 1 ms request while the window is hidden, minimised
      * or behind another window, and every Sleep/timer wait goes back to
      * 15.6 ms. Opting out of timer-resolution power throttling keeps it.
      * Looked up by name: older SDK headers lack the constants. */
     {
         struct { ULONG Version, ControlMask, StateMask; } pt = { 1, 0x4, 0 };
+        /* PS3_QOS_HIGH=1 (LOWEND test, default off): also opt out of
+         * execution-speed throttling (EcoQoS), so an unfocused or covered
+         * game window keeps high-QoS scheduling and clocks (hybrid CPUs
+         * steer low-QoS threads to E-cores and a lower EPP). */
+        if (const char* q = getenv("PS3_QOS_HIGH"); q && atoi(q) > 0) {
+            pt.ControlMask |= 0x1;
+            fprintf(stderr, "[timer] execution-speed throttling opt-out (PS3_QOS_HIGH)\n");
+        }
         typedef BOOL (WINAPI *SetPI)(HANDLE, int, LPVOID, DWORD);
         SetPI spi = (SetPI)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessInformation");
         if (spi && !spi(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pt, sizeof pt))
@@ -1428,9 +1722,20 @@ int main(int argc, char** argv)
         const char* sc = getenv("SMALL_CPU");
         const DWORD ncpu = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
         const bool small = sc && *sc ? atoi(sc) > 0 : ncpu <= 8;
+        /* SMALL_CPU_NOBOOST=1 (LOWEND test, default off): no dynamic priority
+         * boosts on wait completion, so a woken SPU lane does not preempt the
+         * thread it shares a core with ahead of its quantum. */
+        if (const char* nb = getenv("SMALL_CPU_NOBOOST"); nb && atoi(nb) > 0) {
+            SetProcessPriorityBoost(GetCurrentProcess(), TRUE);
+            fprintf(stderr, "[small-cpu] dynamic priority boost off (SMALL_CPU_NOBOOST)\n");
+        }
         if (small) {
             fprintf(stderr, "[small-cpu] %lu logical processors: sub-ms sleeps block, hot SPU task isolation on\n", ncpu);
             if (!getenv("USLEEP_SUBMS_SLEEP")) _putenv_s("USLEEP_SUBMS_SLEEP", "1");
+            /* Lean SPU indirect-branch dispatch, as the Linux launch.sh sets it.
+             * 4 E-core proxy 2026-12-10: 27.3/26.9 vs 26.4/25.9 race; desktop
+             * (32 LPs) flat, so only here. SPU_IB_FAST=0 turns it off. */
+            if (!getenv("SPU_IB_FAST")) _putenv_s("SPU_IB_FAST", "1");
             const char* iso = getenv("SMALL_CPU_ISOLATE");
             if (!iso || atoi(iso) > 0) CreateThread(NULL, 0, [](LPVOID) -> DWORD {
                 /* Cores to give away: up to two physical cores, from the last
@@ -1569,7 +1874,9 @@ int main(int argc, char** argv)
     ppu_sysprx_register();   /* boot-critical CRT */
     { const char* fps = getenv("MOTORSTORM_FPS"); const char* mode = getenv("MOTORSTORM_CLOCK");
       if (fps && !strcmp(fps, "60") && !(mode && !strcmp(mode, "fixed")))
-          ps3_hle_register_fast(0x8461E528u, motorstorm_clock_observer); }
+          ps3_hle_register_fast(0x8461E528u, motorstorm_clock_observer);
+      else if (getenv("MS_IDLE_YIELD") && ps3_systime_fast_mode())
+          ps3_hle_register_fast(0x8461E528u, motorstorm_systime); }
     ps3_hle_register_fast(0x8B3EBA69u, motorstorm_netctl_state);   /* cellNetCtlGetState */
     { const char* e = getenv("MOTORSTORM_SYNC_FAIR");
       if (e && e[0] == '1') ps3_hle_register_fast(0xD06918C4u, motorstorm_sync_trylock_fair); }
@@ -1580,6 +1887,12 @@ int main(int argc, char** argv)
     cellPad_host_in_race = ms_in_race;     /* W/S also drive on race screens (#19) */
 #endif
     settings_menu_init();    /* PCIFIC entry in the game's Options */
+#ifdef _WIN32
+    if (getenv("MS_UI_LOG")) CreateThread(NULL, 0, ms_ui_log_thread, NULL, 0, NULL);
+#endif
+#ifdef _WIN32
+    ms_water_log_init();     /* MS_WATER_LOG diagnostic (GitHub #11) */
+#endif
     mods_init();             /* mods/: file, texture, shader overrides, cheats, plugins */
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops

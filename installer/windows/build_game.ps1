@@ -312,6 +312,20 @@ if ($built -ne $version -and (Test-Path $b)) {
     }
 }
 Remove-Item $stamp -ErrorAction SilentlyContinue
+# A build folder configured from another path (the same install built on Linux as /mnt/..., or the
+# folder moved or reached through another drive letter) makes CMake refuse to configure:
+# "CMakeCache.txt directory ... is different" (GitHub #23). Drop that configuration; the build starts over cleanly.
+$cache = Join-Path $b "CMakeCache.txt"
+if (Test-Path $cache) {
+    $was = (Select-String -LiteralPath $cache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$' | Select-Object -First 1 | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() })
+    $norm = { param($p) "$p".Replace('\', '/').TrimEnd('/') }
+    if ((& $norm $was) -ne (& $norm $Root)) {   # -ne ignores case, as Windows paths do
+        Write-Host "The build folder was set up from $(if ($was) { $was } else { 'another folder' }): setting it up again here."
+        foreach ($f in "CMakeCache.txt", "CMakeFiles", "build.ninja", ".ninja_deps", ".ninja_log", "cmake_install.cmake") {
+            Remove-Item -LiteralPath (Join-Path $b $f) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 # Files dated in the future (installed by 0.1.1 west of UTC+1, or copied from a PC with a clock
 # ahead) make ninja regenerate build.ninja forever: "still dirty after 100 tries". Date them now.
 $now = Get-Date

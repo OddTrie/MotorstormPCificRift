@@ -25,6 +25,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +46,9 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
+
+extern "C" int ms_mods_any_on(void);          /* mod_loader.cpp */
+extern "C" void ms_mods_online_refused(void);
 
 namespace {
 
@@ -237,6 +241,7 @@ std::map<int32_t, Player> g_players;
 std::string g_hub;           /* joined hub lobby */
 bool g_hub_busy;
 std::string g_cur;           /* joined game lobby (MSG or MSQ) */
+std::atomic<int> g_online_rt{0};   /* the game has a lobby connection open */
 std::map<int32_t, std::string> g_worlds;   /* world id -> lobby id */
 
 /* The game the host reports (WorldReport), pushed to the lobby when it changes. */
@@ -1700,6 +1705,12 @@ void run()
             if (!FD_ISSET(l.first, &rd)) continue;
             SOCKET s = accept(l.first, nullptr, nullptr);
             if (s == INVALID_SOCKET) continue;
+            if (ms_mods_any_on()) {   /* online play is mod-free */
+                closesocket(s);
+                static ULONGLONG told;
+                if (GetTickCount64() - told > 5000) { told = GetTickCount64(); LOG("refused: mods are on"); ms_mods_online_refused(); }
+                continue;
+            }
             u_long nb = 1;
             ioctlsocket(s, FIONBIO, &nb);
             BOOL nd = TRUE;
@@ -1756,6 +1767,7 @@ void run()
             if (c->id == g_dme.conn) { LOG("left the race session"); leave_game(); }
             it = g_conns.erase(it);
         }
+        g_online_rt = any;
         if (any) g_idle_since = 0;
         else if (g_active) {
             if (!g_idle_since) g_idle_since = now;
@@ -1765,6 +1777,9 @@ void run()
 }
 
 } /* namespace */
+
+/* Whether the game is talking to online play now (mods stay off meanwhile). */
+extern "C" int ms_online_active(void) { return g_online_rt.load(); }
 
 /* Serve the lobby when EOS is set up: the game's online menu then works with
  * no server anywhere. MS_LOBBY=0 turns it off; MS_LOBBY_IP picks the loopback

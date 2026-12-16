@@ -2,7 +2,7 @@
 # The install folder mirrors the repo root (the launcher finds it by tools\play60.ps1).
 # The player's PC rebuilds recompiled\ and spu\ from their own EBOOT (installer\common\regen_*.py).
 #
-#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.11
+#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.12
 $ErrorActionPreference = "Stop"
 
 function Copy-Tree([string]$from, [string]$to, [string[]]$xd = @(), [string[]]$xf = @()) {
@@ -25,8 +25,8 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
     $junk = "__pycache__", ".git", ".github"
     # Backups and logs from development.
     $jf = "*.bak*", "*.pre?*", "*.orig", "*.log", "*.err", "*.mixbak", "*.diff", "*.patch", "build_log.txt"
-    # Not finished, so not shipped: the trainer (its cheats do not work yet), the custom track (and the tools only it uses) and low_cpu_ai.
-    $wipMods = "example_trainer", "example_custom_track", "low_cpu_ai", "test_cam_noshake", "test_poslog"
+    # Not finished, so not shipped: the custom track (and the tools only it uses) and low_cpu_ai.
+    $wipMods = "example_custom_track", "low_cpu_ai", "test_cam_noshake", "test_poslog"
     $wipTools = "navonline.ps1", "rpk_surface.py", "rpk_props.py", "track_logic.py",
         "track_audio.py", "ppu_promote.py", "spu_promote.py", "scan_boost.py", "memscan.py", "deck_order.py"
     Copy-Tree "$repo\src" "$Stage\src" $junk $jf
@@ -42,10 +42,9 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
     # The docs must not mention mods that are not there.
     foreach ($f in "README.md", "mods\README.md") {
         $t = [IO.File]::ReadAllText("$Stage\$f")
-        $t = $t -replace '(?m)^\| `(example_trainer|example_custom_track)` \|.*\r?\n', ''
+        $t = $t -replace '(?m)^\| `example_custom_track` \|.*\r?\n', ''
         $t = $t -replace '(?s) `example_custom_track` shows the whole thing.*?\(passed in game\)\.', ''
-        $t = $t -replace '(?m)^- \*\*Trainer\*\*:.*\r?\n', ''
-        if ($t -match 'example_trainer|example_custom_track|low_cpu_ai') { throw "$f still mentions a mod that is not shipped" }
+        if ($t -match 'example_custom_track|low_cpu_ai') { throw "$f still mentions a mod that is not shipped" }
         [IO.File]::WriteAllText("$Stage\$f", $t, (New-Object Text.UTF8Encoding $false))
     }
     $mods = Get-ChildItem "$Stage\mods" -Directory | Where-Object { $_.Name -notlike "_*" } | ForEach-Object { "`"$($_.Name)`" = false" }

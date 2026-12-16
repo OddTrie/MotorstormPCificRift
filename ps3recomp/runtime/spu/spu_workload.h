@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-typedef void (*spu_lifted_entry_fn)(spu_context*);
+typedef void (SPU_FN *spu_lifted_entry_fn)(spu_context*);
 
 /* FNV-1a 64-bit over a byte range. The canonical workload fingerprint; the
  * offline extractor computes the same value so registrations and the images a

@@ -32,7 +32,7 @@
 #include <string.h>
 #include "ps3emu/log_first.h"
 
-extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+extern int spu_run_with_halt(void (SPU_FN *)(spu_context*), spu_context*);
 
 /* Counters the intercepts in spu_channels.c maintain for the CURRENT run
  * (per worker, including the exit classification used by the caller). */

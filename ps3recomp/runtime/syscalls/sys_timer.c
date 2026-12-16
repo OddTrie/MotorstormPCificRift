@@ -344,6 +344,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     if (g_ja_lw) ja_lockblock_poke();
 #endif
     uint64_t usec = motorstorm_job_poll_usec(LV2_ARG_U64(ctx, 0), ctx->lr);
+    { extern int cellSync_trywait_usleep(uint64_t usec);   /* SYNC_TRYWAIT (cellSync.c) */
+      if (cellSync_trywait_usleep(usec)) return CELL_OK; }
     int pt_slot = -1; unsigned long long pt_t0 = 0;
     ppu_thread_note_block(ctx->thread_id);   /* PS3_PRIO_START */
     { extern unsigned long long ps3_qpc_us(void);
@@ -587,10 +589,24 @@ int64_t sys_timer_usleep(ppu_context* ctx)
             LARGE_INTEGER due;
             due.QuadPart = -((LONGLONG)usec * 10); /* 100ns units, negative = relative */
             SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
-            /* USLEEP_JOBEVENT=1 (default off): the JobBatchHandler poll also
-             * wakes when an SPU commits to a tracked line (spu_coherency.c). */
-            static int s_jev = -1;
-            if (s_jev < 0) { const char* e = getenv("USLEEP_JOBEVENT"); s_jev = e ? atoi(e) : 0; }
+            /* USLEEP_JOBEVENT: the JobBatchHandler poll also wakes when an
+             * SPU commits to a tracked line (spu_coherency.c). Its 30 us timer
+             * sleep really lasts ~0.5 ms (the high-resolution timer's floor),
+             * and the main thread waits on that poll ~1.3 ms a frame. Default:
+             * on with 8+ usable logical CPUs (PC 60 fps race 58.3 -> 59.4), off
+             * below (4 threads at 30 fps: 29.5 -> 28.9, the extra wakes cost
+             * the cores the SPU workers need). =0 / =1 force it. */
+            static int s_jev = -1, s_jev_env = -2;
+            static ULONGLONG s_jev_t;
+            if (s_jev_env == -2) { const char* e = getenv("USLEEP_JOBEVENT"); s_jev_env = e ? atoi(e) : -1; }
+            if (s_jev_env >= 0) s_jev = s_jev_env;
+            else if (s_jev < 0 || GetTickCount64() - s_jev_t > 2000) {
+                /* Re-read now and then: the affinity can change after start. */
+                DWORD_PTR pm = 0, sm = 0; int nc = 0;
+                if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm))
+                    for (; pm; pm &= pm - 1) nc++;
+                s_jev = nc >= 8; s_jev_t = GetTickCount64();
+            }
             extern volatile long g_jobwake_waiting; extern void* g_jobwake_evt;
             if (s_jev && (uint32_t)ctx->lr == 0x004AF6D0u) {
                 if (!g_jobwake_evt) {
@@ -706,6 +722,25 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         const int spin = (s_sp && (lw || fw)) || (s_js && (uint32_t)ctx->lr == 0x004AF6D0u);
         int lw_early = 0;
         unsigned it = 0;
+        /* USLEEP_HYBRID=<us> (default 400; 0 = off): a plain sub-ms sleep of at
+         * least that long (no lock/fence word to watch, no spin requested)
+         * sleeps on a high-resolution timer until 250 us before the deadline
+         * and yield-spins only the rest. The yield loop alone busy-runs the
+         * whole sleep: the audio "Multistream PPU Update Thread" asks for
+         * ~800 us ~800 times a second, which kept most of a core busy and took
+         * it from main and the SPU lanes on 4-thread CPUs. */
+        {
+            static int s_hy = -1;
+            if (s_hy < 0) { const char* e = getenv("USLEEP_HYBRID"); s_hy = e ? atoi(e) : 400; }
+            if (s_hy > 0 && usec >= (uint64_t)s_hy && !lw && !fw && !spin) {
+                static __declspec(thread) HANDLE t_hy;
+                if (!t_hy) t_hy = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+                if (t_hy) {
+                    LARGE_INTEGER due; due.QuadPart = -((LONGLONG)(usec - 250) * 10);
+                    if (SetWaitableTimer(t_hy, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t_hy, INFINITE);
+                }
+            }
+        }
         if (lw && !lw_ready && ja_lockblock() && ja_lockblock_wait(lw, usec)) {
             lw = NULL; fw = NULL; /* handled: skip the spin */
             goto ja_done;

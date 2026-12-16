@@ -28,7 +28,7 @@ typedef struct spu_irq_frame {
 } spu_irq_frame;
 
 /* Pending cross-function transfer target for this host thread's SPU context. */
-SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
+SPU_THREAD_LOCAL void (SPU_FN *g_spu_trampoline_fn)(spu_context*) = 0;
 SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
 SPU_THREAD_LOCAL unsigned g_spu_pch_n;
 
@@ -97,9 +97,9 @@ SPU_DRAIN_INLINE void spu_task_launch_check_inline(spu_context* ctx, void* fn,
                                                   spu_recent_history* recent)
 {
     recent->pc[recent->n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
-    extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
+    extern void spu_check_stack_reset(spu_context*, void (SPU_FN *)(spu_context*));
     if (spu_stack_reset_needed(ctx))
-        spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
+        spu_check_stack_reset(ctx, (void (SPU_FN *)(spu_context*))fn);
     if (!spu_task_launch_diagnostics() && !g_pm_flow_ctx &&
         (!ctx->steps || (ctx->pc & SPU_LS_MASK))) {
         ctx->steps++;
@@ -164,7 +164,7 @@ static inline unsigned long long spu_region_tsc(void) { return 0; }
 /* Per-region counters (racy across lanes; only a report). Also times both
  * runs: which one goes first alternates, both start from a just-copied LS. */
 static struct { const char* name; long runs, bad; unsigned long long cr, cl; } s_rgst[32];
-void spu_region_verify(spu_context* ctx, void (*rf)(spu_context*), void (*lf)(spu_context*),
+void spu_region_verify(spu_context* ctx, void (SPU_FN *rf)(spu_context*), void (SPU_FN *lf)(spu_context*),
                        const char* name)
 {
     int si = 0;
@@ -237,6 +237,50 @@ void spu_fpn_note(const char* file)
         fprintf(stderr, "[spu-fpn] %s: %llu results out of range\n", file, n);
 }
 
+/* SPU_FIXDIAG=1: exact-float fixes (spu__xq_fixv) per call site, every 10 s. Kind per failing
+ * lane: E = an input with SPU exponent 255 (x86 inf/NaN), else O = the result overflowed. */
+#include <intrin.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+int g_spu_fixdiag = -1;
+static int spu_fixdiag_init(void) { const char* e = getenv("SPU_FIXDIAG"); g_spu_fixdiag = (e && *e == '1'); return g_spu_fixdiag; }
+void spu_fixdiag_note(void* ra, const char* file, unsigned op, __m128i ok, __m128i a, __m128i b, __m128i c)
+{
+    if (g_spu_fixdiag < 0 && !spu_fixdiag_init()) return;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    static struct { void* ra; const char* f; unsigned op; unsigned long long n, e, o; } t[256];
+    static unsigned long long t0, tot;
+    uint32_t A[4], B[4], C[4], K[4];
+    _mm_storeu_si128((__m128i*)A, a); _mm_storeu_si128((__m128i*)B, b); _mm_storeu_si128((__m128i*)C, c); _mm_storeu_si128((__m128i*)K, ok);
+    int ne = 0, no = 0;
+    for (int i = 0; i < 4; i++) {
+        if (K[i]) continue;
+        const int ex = ((A[i] >> 23) & 0xFF) == 0xFF || ((B[i] >> 23) & 0xFF) == 0xFF || (op == 2 && ((C[i] >> 23) & 0xFF) == 0xFF);
+        if (ex) ne++; else no++;
+    }
+    AcquireSRWLockExclusive(&lk);
+    int i = 0;
+    while (i < 255 && t[i].ra && t[i].ra != ra) i++;
+    t[i].ra = ra; t[i].f = file; t[i].op = op; t[i].n++; t[i].e += ne; t[i].o += no; tot++;
+    const unsigned long long now = GetTickCount64();
+    if (!t0) t0 = now;
+    if (now - t0 > 10000) {
+        HMODULE m = GetModuleHandleA(NULL);
+        fprintf(stderr, "[spu-fix] 10 s: %llu fixes\n", tot);
+        for (int k = 0; k < 12; k++) {
+            int b = -1;
+            for (int j = 0; j < 256 && t[j].ra; j++) if (t[j].n && (b < 0 || t[j].n > t[b].n)) b = j;
+            if (b < 0) break;
+            fprintf(stderr, "[spu-fix]   %8llu rva %llX op %u lanes exp255 %llu overflow %llu %s\n", t[b].n,
+                    (unsigned long long)((uintptr_t)t[b].ra - (uintptr_t)m), t[b].op, t[b].e, t[b].o, t[b].f);
+            t[b].n = 0;
+        }
+        for (int j = 0; j < 256; j++) t[j].n = t[j].e = t[j].o = 0;
+        tot = 0; t0 = now;
+    }
+    ReleaseSRWLockExclusive(&lk);
+}
+
 static void spu_job_ls0_note(const spu_context* ctx)
 {
     static int _n = 0;
@@ -251,7 +295,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
 }
 
 SPU_DRAIN_INLINE void spu_drain_hop_inline(spu_context* ctx,
-    void (*fn)(spu_context*), spu_recent_history* recent)
+    void (SPU_FN *fn)(spu_context*), spu_recent_history* recent)
 {
     /* Read the live gate each hop. -1 still takes the original initialization
      * path; a callee can enable lockstep before the next checkpoint. */
@@ -259,7 +303,7 @@ SPU_DRAIN_INLINE void spu_drain_hop_inline(spu_context* ctx,
     spu_task_launch_check_inline(ctx, (void*)fn, recent);
 }
 
-void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
+void spu_drain_hop(spu_context* ctx, void (SPU_FN *fn)(spu_context*))
 {
     spu_drain_hop_inline(ctx, fn, &t_recent);
 }
@@ -518,8 +562,8 @@ void spu_irqwait_diag(spu_context* ctx)
     fflush(stderr);
 }
 
-void (*spu_take_interrupt(spu_context* ctx,
-                          void (*tf)(spu_context*)))(spu_context*)
+void (SPU_FN *spu_take_interrupt(spu_context* ctx,
+                          void (SPU_FN *tf)(spu_context*)))(spu_context*)
 {
     /* Stall-and-notify still settling: let the SPU run on (see above). */
     if (g_sn_defer && g_sn_defer_ctx == (void*)ctx) {
@@ -635,7 +679,7 @@ int spu_tailret_enabled(void)
  * plain r0 drain with no entry, and the job ends on a garbage r0. So when the
  * callee comes back on a lifted entry, run it in this drain until the pc
  * reaches return_pc; only a pc with no lifted code behind it is unwound. */
-typedef void (*spu_drain_fn)(spu_context*);
+typedef void (SPU_FN *spu_drain_fn)(spu_context*);
 extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
 
 
@@ -661,7 +705,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
      * to a thread-local is a call to the TLV resolver. The slot's address is
      * fixed for the life of this host thread, and a drain never leaves its
      * thread, so resolve it once per drain instead of once per access. */
-    void (**const tramp)(spu_context*) = &g_spu_trampoline_fn;
+    void (SPU_FN **const tramp)(spu_context*) = &g_spu_trampoline_fn;
 
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = outer_ret_pc; } while (0)
     for (;;) {
@@ -672,12 +716,12 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
                 SPU_DRAIN_POP_IRQ();
                 return;
             }
-            void (*fn)(spu_context*) = *tramp;
+            void (SPU_FN *fn)(spu_context*) = *tramp;
             *tramp = 0;
             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
             spu_drain_hop_inline(ctx, fn, recent);
             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
-                void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
+                void (SPU_FN *vf)(spu_context*) = spu_take_interrupt(ctx, fn);
                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
                     /* Interrupt taken here: this loop is the frame the iret
                      * comes back to, however deep the handler leaves from. */

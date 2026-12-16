@@ -655,6 +655,7 @@ static uint32_t* s_samp_rva_tids;   /* host tid of each sample, written as "rva 
 static uint64_t* s_samp_rips;       /* raw RIP of an outside-exe sample, named offline from the "@" module lines */
 static uint32_t* s_samp_rva2;       /* second return address into the executable, 0 = none */
 static uint32_t  s_samp_rva_n, s_samp_rva_cap;
+static int       s_samp_caller;     /* PS3_SAMPLE_CALLER=1: also name the caller of in-exe samples */
 /* A stack word is a return address only if a call instruction ends right
  * before it; stale pointers into .text otherwise name the wrong caller. */
 static int samp_is_retaddr(uintptr_t v)
@@ -689,7 +690,8 @@ static void samp_rva_record(uintptr_t rip, DWORD tid, uintptr_t rsp)
     /* Outside the executable (a wait or yield in ntdll): record the first
      * return address into the executable on the stack, flagged with bit 31,
      * so the caller of the wait is named. */
-    if (!rva && rsp) {
+    /* Inside the executable: the first return address names the caller (memcpy, memset). */
+    if (rsp && (!rva || s_samp_caller)) {
         /* ReadProcessMemory fails instead of faulting past the stack top. */
         for (int blk = 0; blk < 8 && !s_samp_rva2[s_samp_rva_n]; blk++) {
             uintptr_t v[32]; SIZE_T got = 0;
@@ -892,6 +894,7 @@ void ps3_sampler_start(void)
     unsigned ms = (unsigned)atoi(e); if (!ms) ms = 5;
     s_samp_boot_tid = GetCurrentThreadId();
     s_samp_main = getenv("PS3_SAMPLE_MAIN") ? 1 : 0;
+    s_samp_caller = getenv("PS3_SAMPLE_CALLER") ? 1 : 0;
     { const char* n = getenv("PS3_SAMPLE_NAME"); if (n) mbstowcs(s_samp_name, n, 63); }
     s_samp_drain = getenv("PS3_SAMPLE_GTID") ? 3 : getenv("PS3_SAMPLE_WORKER") ? 2 : getenv("PS3_SAMPLE_DRAIN") ? 1 : 0;
     /* Self-check: does .pdata actually describe the lifted bodies? If not, the
@@ -3331,8 +3334,32 @@ extern "C" __attribute__((weak)) void ppu_gcm_pump(void);
 #define PS3_SC_INFLIGHT_MAX 64
 extern "C" uint32_t g_sc_inflight[PS3_SC_INFLIGHT_MAX] = { 0 };
 
+/* PPU_STATEDUMP=<s>[,<s>...] (seconds after the first syscall): print every
+ * live guest thread's name, the lv2 syscall or HLE call it is inside, the
+ * guest return address it entered from and r3-r5, so a hang names its waits. */
+extern "C" uint32_t g_sc_lr[PS3_SC_INFLIGHT_MAX] = { 0 };
+extern "C" uint32_t g_sc_r3[PS3_SC_INFLIGHT_MAX] = { 0 };
+extern "C" const char* g_hle_inflight[];
+struct ppu_thread_info;
+extern "C" void ppu_statedump_print(void);
+static DWORD WINAPI ppu_statedump_thread(LPVOID arg)
+{
+    const char* e = (const char*)arg; const ULONGLONG t0 = GetTickCount64();
+    while (*e) {
+        double at = strtod(e, (char**)&e); while (*e == ',' || *e == ' ') e++;
+        ULONGLONG due = t0 + (ULONGLONG)(at * 1000.0), now = GetTickCount64();
+        if (due > now) Sleep((DWORD)(due - now));
+        fprintf(stderr, "[statedump] t=%.0fs\n", at);
+        ppu_statedump_print();
+    }
+    return 0;
+}
+
 extern "C" void lv2_syscall(ppu_context* ctx)
 {
+    { static volatile LONG _sd = 0;
+      if (!_sd && !InterlockedExchange(&_sd, 1)) { const char* e = getenv("PPU_STATEDUMP");
+          if (e && *e) CloseHandle(CreateThread(NULL, 0, ppu_statedump_thread, (LPVOID)e, 0, NULL)); } }
     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
      * waiting for a store watch to fire. Armed here because lv2_syscall runs
      * early and unconditionally; used to measure how far a guest block clear
@@ -3374,7 +3401,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                       } }
     } _sg{ ctx, num, PS3_FT_ON() ? ps3_ft_now() : 0, (uint32_t)ctx->lr };
     { unsigned t = (unsigned)ctx->thread_id;
-      if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = (uint32_t)num; }
+      if (t < PS3_SC_INFLIGHT_MAX) { g_sc_inflight[t] = (uint32_t)num; g_sc_lr[t] = (uint32_t)ctx->lr; g_sc_r3[t] = (uint32_t)ctx->gpr[3]; } }
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it.

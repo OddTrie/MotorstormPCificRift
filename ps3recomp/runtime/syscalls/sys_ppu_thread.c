@@ -1444,3 +1444,28 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_PPU_THREAD_GET_STACK_INFORMATION, sys_ppu_thread_get_stack_information);
     lv2_syscall_register(tbl, SYS_PPU_THREAD_RENAME,              sys_ppu_thread_rename);
 }
+
+/* PPU_STATEDUMP printer (ppu_loader.cpp starts the timer). */
+#include "sys_mutex.h"
+extern uint32_t g_sc_inflight[64], g_sc_lr[64], g_sc_r3[64];
+extern const char* g_hle_inflight[64];
+void ppu_statedump_print(void)
+{
+    for (int i = 0; i < PPU_THREAD_MAX && i < 64; i++) {
+        const ppu_thread_info* t = &g_ppu_threads[i];
+        if (t->state == PPU_THREAD_STATE_FREE) continue;
+        const unsigned tid = (unsigned)(i + 1);
+        const char* h = g_hle_inflight[tid];
+        fprintf(stderr, "[statedump] tid=%u host=%lu state=%d '%s' sc=%u sc_lr=0x%08X sc_r3=0x%08X hle=%s lr=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X\n",
+                tid, (unsigned long)t->host_tid, t->state, t->name, g_sc_inflight[tid], g_sc_lr[tid], g_sc_r3[tid], h ? h : "-",
+                (uint32_t)t->ctx.lr, (uint32_t)t->ctx.gpr[3], (uint32_t)t->ctx.gpr[4], (uint32_t)t->ctx.gpr[5]);
+    }
+    for (int i = 0; i < SYS_MUTEX_MAX; i++) {
+        const sys_mutex_info* m = &g_sys_mutexes[i];
+        if (m->active && (m->lock_count > 0 || m->waiters > 0))
+            fprintf(stderr, "[statedump] mutex %d '%.8s' owner tid=%llu count=%d waiters=%d recursive=%d host_owner=%lu host_rec=%ld\n", i + 1,
+                    m->name, (unsigned long long)m->owner_tid, m->lock_count, (int)m->waiters, m->recursive,
+                    (unsigned long)(uintptr_t)m->cs.OwningThread, m->cs.RecursionCount);
+    }
+    fflush(stderr);
+}

@@ -15,7 +15,7 @@
 
 /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
  * into each generated spu_recomp.h — declared here to stay header-independent. */
-u128 spu_rdch(spu_context* ctx, uint32_t channel);
+u128 (spu_rdch)(spu_context* ctx, uint32_t channel);
 void (spu_wrch)(spu_context* ctx, uint32_t channel, u128 value);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 

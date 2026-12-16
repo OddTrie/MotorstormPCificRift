@@ -24,7 +24,7 @@ These ship switched off. Turn them on with F10 or in `mods/mods.toml`. Each fold
 | `example_tall_palms` | Editing meshes in an `.rpk`: Kanaloa Bay's palm trees 2.5× taller | Run `python mods/example_tall_palms/build.py` first, then race at Kanaloa Bay. Don't combine with `example_autumn_jungle` (same `.rpk`) |
 | `example_stopwatch` | Lua: hotkeys, per-frame state, `require` | F7 starts and stops it, F8 logs a split; times appear in the game log |
 | `example_collision_check` | Lua memory reads: proves in game that a geometry mod's collision was loaded (checks `example_tall_palms` by default) | Build `example_tall_palms`, run `python mods/example_collision_check/build.py`, enable both, race at Kanaloa Bay, look for `PASS` in the game log |
-| `example_trainer` | Lua cheats: a `patches.txt` switch (shows in F10 and the launcher) driven by a script with a sanity check. Infinite boost, super speed, hold-to-turbo, an on-screen speedometer (`ms.gauge`) | Enable it, then in a race press F4 (speedometer), F6 (boost) / F7 (speed) or hold F8 (turbo). F10 and the launcher list the same switches |
+| `example_trainer` | Lua cheats: a `patches.txt` switch (shows in F10 and the launcher) driven by a script with a sanity check. Infinite boost, super boost and an on-screen speedometer (`ms.gauge`), for your vehicle only | Enable it, then in a race press F6 (infinite boost), F5 (super boost) or F4 (speedometer). F10 and the launcher list the same switches |
 | `example_custom_track` | A new track with its own terrain: Kanaloa Bay copied to `track_custom01` with a 2.5 m bank across the first straight, a new Festival ticket that races on it, and a Lua check that the new collision is loaded and driven over. Mod `files/` can add new files to an archive, not only replace them | Run `python mods/example_custom_track/build.py` first (writes about 88 MB; `--flat` skips the bank), then Festival -> Earth Zone -> Custom Track 01, the first ticket, and look for `PASS` in the game log |
 
 ## Layout
@@ -166,6 +166,7 @@ Put a `main.lua` in a mod's folder. It runs once at boot (Lua 5.4), in its own s
 | `ms.gauge(value [, max [, unit]])` | show a round dial in the top-left corner of the game (default max 240, unit `"km/h"`). Call it every frame while it should show; `ms.gauge(nil)`, or no call for 0.3 s, hides it. Only shown while driving. Drawn into the game's own frame, so it shows in fullscreen and in recordings |
 | `ms.player_competitor()` | the local player's Competitor object (guest address), or `nil` before the first race. Its `+0x3D0` holds the vehicle position `x y z` and `1.0` (the velocity floats after it stay 0 in this copy). Works with the autopilot too |
 | `ms.time()` | seconds from a high-resolution clock, for rates such as speed |
+| `ms.alloc(size)` | zeroed guest memory for the mod's own data (up to 1 MB a call, 2 MB in all), or `nil` when it runs out. Never freed: allocate once and keep the address |
 | `ms.log(...)`, `print(...)` | write to the log, prefixed with the mod name |
 | `ms.mod_name`, `ms.mod_dir` | this mod's folder name and path |
 

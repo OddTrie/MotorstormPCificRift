@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* A lifted SPU function: void f(spu_context*). Matches the lifter's signature. */
-typedef void (*spu_lifted_fn)(spu_context*);
+typedef void (SPU_FN *spu_lifted_fn)(spu_context*);
 
 /* Resolve this LSA using runtime ownership: bounded resident code (including
  * authoritative misses), then task, overlay, and primary image. This is the

@@ -129,6 +129,93 @@ s32 cellSyncMutexLock(CellSyncMutex* mutex)
     }
 }
 
+#ifdef _WIN32
+/* SYNC_TRYSTAT=1 (diagnostic): per mutex, what cellSyncMutexTryLock callers wait on. A failed
+ * try is "held" when one ticket is out (a holder, nobody queued) and "queued" when more are; a
+ * caller's wait runs from its first failed try to its next success. Every 10 s as [sync-try]. */
+typedef struct { uint32_t ea; unsigned long long tries, ok, held, queued, lost, waits; double wait_ms, max_ms; } sync_try_row;
+static sync_try_row s_try[16]; static SRWLOCK s_try_lk = SRWLOCK_INIT; static unsigned long long s_try_t0;
+static __declspec(thread) unsigned long long t_try_since; static __declspec(thread) uint32_t t_try_ea;
+static int sync_trystat(void) { static int v = -1; if (v < 0) v = getenv("SYNC_TRYSTAT") ? 1 : 0; return v; }
+static unsigned long long sync_us(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c); return (unsigned long long)(c.QuadPart * 1000000.0 / f.QuadPart); }
+static void sync_try_note(uint32_t ea, int kind)   /* 0 ok, 1 held, 2 queued, 3 lost */
+{
+    const unsigned long long now = sync_us();
+    double waited = -1;
+    if (kind == 0) { if (t_try_since && t_try_ea == ea) waited = (now - t_try_since) / 1000.0; t_try_since = 0; }
+    else if (!t_try_since || t_try_ea != ea) { t_try_since = now; t_try_ea = ea; }
+    AcquireSRWLockExclusive(&s_try_lk);
+    sync_try_row* r = 0;
+    for (int i = 0; i < 16; i++) if (s_try[i].ea == ea || !s_try[i].ea) { r = &s_try[i]; r->ea = ea; break; }
+    if (r) {
+        r->tries++;
+        if (kind == 0) { r->ok++; if (waited >= 0) { r->waits++; r->wait_ms += waited; if (waited > r->max_ms) r->max_ms = waited; } }
+        else if (kind == 1) r->held++; else if (kind == 2) r->queued++; else r->lost++;
+    }
+    if (!s_try_t0) s_try_t0 = now;
+    if (now - s_try_t0 >= 10000000ull) {
+        const double secs = (now - s_try_t0) / 1e6; s_try_t0 = now;
+        for (int i = 0; i < 16 && s_try[i].ea; i++) {
+            sync_try_row* q = &s_try[i];
+            fprintf(stderr, "[sync-try] %.1fs mutex 0x%08X tries %.0f/s ok %.0f/s fail held %.0f/s queued %.0f/s lost %.0f/s;"
+                    " waits %.0f/s, %.1f ms/s waiting, mean %.3f ms, max %.2f ms\n", secs, q->ea, q->tries / secs, q->ok / secs,
+                    q->held / secs, q->queued / secs, q->lost / secs, q->waits / secs, q->wait_ms / secs,
+                    q->waits ? q->wait_ms / q->waits : 0.0, q->max_ms);
+        }
+        memset(s_try, 0, sizeof s_try);
+    }
+    ReleaseSRWLockExclusive(&s_try_lk);
+}
+
+
+/* SYNC_TRYWAIT=1: a PPU poll loop of { cellSyncMutexTryLock; usleep(1) } (MotorStorm's main
+ * thread on the Havok mutex shared with SPU tasks) sleeps until the mutex line is next written,
+ * at most 2 ms, instead of yielding its core. The guest re-tries as before, so this only moves
+ * when the retry happens. The line watch is armed once per mutex and stays. */
+#include "../../runtime/spu/spu_coherency.h"
+typedef struct { uint32_t ea; volatile LONG gen; spu_coh_watch w; } sync_tw;
+static sync_tw s_tw[8]; static volatile LONG s_tw_n;
+static __declspec(thread) sync_tw* t_tw_pending;
+static int sync_trywait_on(void) { static int v = -1; if (v < 0) { const char* e = getenv("SYNC_TRYWAIT"); v = e ? atoi(e) : 0; } return v; }
+static void sync_tw_wake(void* p) { sync_tw* t = (sync_tw*)p; InterlockedIncrement(&t->gen); WakeByAddressAll((PVOID)&t->gen); }
+static void sync_tw_note_fail(uint32_t ea)
+{
+    sync_tw* t = 0;
+    for (LONG i = 0; i < s_tw_n; i++) if (s_tw[i].ea == ea) { t = &s_tw[i]; break; }
+    if (!t) {
+        spu_lockline_lock();
+        for (LONG i = 0; i < s_tw_n; i++) if (s_tw[i].ea == ea) { t = &s_tw[i]; break; }
+        if (!t && s_tw_n < 8) {
+            t = &s_tw[s_tw_n]; t->ea = ea; t->gen = 0;
+            spu_coh_watch_add(&t->w, ea, sync_tw_wake, t);
+            InterlockedIncrement(&s_tw_n);
+        }
+        spu_lockline_unlock();
+    }
+    t_tw_pending = t;
+}
+/* Called by sys_timer_usleep first: 1 = this sleep was the try-lock back-off and is done. */
+int cellSync_trywait_usleep(uint64_t usec)
+{
+    sync_tw* t = t_tw_pending;
+    if (!t) return 0;
+    t_tw_pending = 0;
+    if (usec >= 20) return 0;
+    LONG seen = t->gen;
+    const uint32_t g = sync_bswap32(atomic_load(&((CellSyncMutex*)(vm_base + t->ea))->lock));
+    if ((uint16_t)(g >> 16) == (uint16_t)g) return 1;          /* already free: retry now */
+    WaitOnAddress((volatile VOID*)&t->gen, &seen, sizeof seen, 2);
+    return 1;
+}
+#else
+int cellSync_trywait_usleep(uint64_t usec) { (void)usec; return 0; }
+static int sync_trywait_on(void) { return 0; }
+static void sync_tw_note_fail(uint32_t ea) { (void)ea; }
+static int sync_trystat(void) { return 0; }
+static void sync_try_note(uint32_t ea, int kind) { (void)ea; (void)kind; }
+#endif
+
 s32 cellSyncMutexTryLock(CellSyncMutex* mutex)
 {
     unsigned int _ea = (unsigned int)(uintptr_t)mutex;
@@ -141,14 +228,20 @@ s32 cellSyncMutexTryLock(CellSyncMutex* mutex)
     uint32_t g   = sync_bswap32(raw);
     uint16_t freed = (uint16_t)(g >> 16), order = (uint16_t)g;
 
-    if (freed != order)                             /* someone holds it */
+    if (freed != order) {                           /* someone holds it */
+        if (sync_trystat()) sync_try_note(_ea, (uint16_t)(order - freed) > 1 ? 2 : 1);
+        if (sync_trywait_on()) sync_tw_note_fail(_ea);
         return CELL_SYNC_ERROR_BUSY;
+    }
 
     uint32_t ng = ((uint32_t)freed << 16) | (uint16_t)(order + 1);
     if (sync_cas(mutex, _ea, &raw, sync_bswap32(ng))) {
         if (sync_trace()) fprintf(stderr, "[SYNC] TRYLOCK ea=0x%08X tid=%lu OK\n", _ea, SYNC_TID());
+        if (sync_trystat()) sync_try_note(_ea, 0);
         return CELL_OK;
     }
+    if (sync_trystat()) sync_try_note(_ea, 3);
+    if (sync_trywait_on()) sync_tw_note_fail(_ea);
     return CELL_SYNC_ERROR_BUSY;                    /* lost the race */
 }
 

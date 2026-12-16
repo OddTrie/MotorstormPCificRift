@@ -12,7 +12,7 @@
 ; /BUILD=fast|background|none (default fast; none for /SILENT installs, which never install Visual Studio).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.11"
+  #define AppVersion "0.1.12"
 #endif
 #ifndef Stage
   #define Stage "..\out\stage\windows"
@@ -25,7 +25,7 @@
 AppId={{B3F1D7A2-6C4E-4A8B-9E15-7D2C0A9F4E61}
 AppName=MotorStorm PCific Rift
 AppVersion={#AppVersion}
-AppVerName=MotorStorm PCific Rift {#AppVersion}
+AppVerName=MotorStorm PCific Rift {#AppVersion} beta
 AppPublisher=MotorStorm PCific Rift
 DefaultDirName={autopf}\MotorStorm PCific Rift
 DefaultGroupName=MotorStorm PCific Rift

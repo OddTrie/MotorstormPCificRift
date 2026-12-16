@@ -10,11 +10,14 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.11](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.11)**
+**[Download v0.1.12](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.12)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
 ## Status
+
+> **Beta.** The game is fully playable, but this is still a beta: expect bugs and rough
+> edges. Please report what you find in [Issues](https://github.com/OddTrie/MotorstormPCificRift/issues).
 
 It boots, it loads races, and you can drive a full race at a steady 30 fps.
 
@@ -28,8 +31,9 @@ It boots, it loads races, and you can drive a full race at a steady 30 fps.
 - ✅ Performance: a steady 30 fps (the game's native cap) on all 16 tracks, with
   only a brief dip in the first seconds of a race
 - ✅ Mods and cheats, with an in-game menu
-- 🚧 Optional 60 fps mode: ~50-59 fps on average depending on the track, but not steady yet.
-  The start of a race is the weakest part, and the camera can stutter
+- 🚧 Optional 60 fps mode: close, not steady yet. On Kanaloa Bay a race averages about 59 fps
+  and holds 59-60 most of the time; other tracks may be lower. The start of a race is the
+  weakest part, and the camera can stutter
 
 Frame rates above were measured on a high-end PC: Intel Core i9-14900K, NVIDIA GeForce
 RTX 4070, 64 GB DDR4-2133, Windows 11, at 1280x720. The recomp is mostly CPU-bound (PPU and SPU
@@ -49,6 +53,8 @@ in future releases.*
   Intel or AMD with a boost speed of around 5 GHz or more (the "max turbo" or "boost"
   figure on its spec sheet), and at least 6 cores, or 4 cores with hyper-threading. A fast
   processor with fewer cores beats a slow one with lots of cores.
+- **Memory (RAM):** 8 GB or more (the game itself uses about 2.5 GB). Slow memory is fine:
+  it's developed on a PC whose RAM runs at only 2133 MHz.
 - **Graphics card:** almost anything works, as long as it supports DirectX 12 (the game
   needs only its most basic level, feature level 11_0). A better graphics card won't make
   the game run faster at the default resolution. The oldest cards that can run it:
@@ -84,10 +90,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.11-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.12-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.11-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.11-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.12-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.12-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
@@ -140,12 +146,14 @@ entry, and the one Setup adds to Steam, start the game straight away.
 Mods live in the `mods` folder, one folder per mod. Your game files are never changed, so
 turning a mod off puts everything back the way it was.
 
-Press **F10** during the game (or hold **View / Select** and press **Start** on a controller) to turn mods and cheats on or off. Cheats work straight away;
-other mods take effect the next time you start the game. You can also pick them in the
+Press **F10** during the game (or hold **View / Select** and press **Start** on a controller) to turn mods and cheats on or off. Cheats and script-only mods work straight away;
+mods that replace files, textures or shaders take effect the next time you start the game.
+Online play is mod-free: turn every mod and cheat off to play online. You can also pick them in the
 launcher before playing.
 
 Some example mods to try:
 
+- **Trainer**: infinite boost (F6) and super boost (F5), for you only
 - **Evening race**: the first Kanaloa Bay race at sunset
 - **Track remix**: that race moved to The Rift, bikes and ATVs only
 - **Autumn jungle**: the palms and plants turn orange

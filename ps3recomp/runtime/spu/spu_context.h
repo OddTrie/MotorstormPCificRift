@@ -37,6 +37,21 @@ extern "C" {
 #  define SPU_NOINLINE_COLD __attribute__((noinline, cold))
 #endif
 
+/* Calling convention of lifted SPU code: every `void f(spu_context*)` that is
+ * lifted, a tail-call target, or stored in a lifted-function pointer.
+ * On Win64 the default (ms) ABI makes xmm6-15 callee-saved, so every lifted
+ * function that touches more than six vector registers saved and restored up
+ * to ten of them on each call: ~1000 of 19000 instructions in a hot jobmod
+ * (2026-12-10). SysV makes them caller-saved, and lifted code keeps its
+ * state in ctx, so little is live across a call: -6% instructions, -7% code.
+ * Runtime functions that lifted code only calls (spu_stop, spu_rdch, ...)
+ * keep the platform ABI. -DSPU_FN_PLATFORM_ABI turns it off. */
+#if defined(_WIN64) && defined(__clang__) && !defined(SPU_FN_PLATFORM_ABI)
+#  define SPU_FN __attribute__((sysv_abi))
+#else
+#  define SPU_FN
+#endif
+
 /* Local store size: 256 KB */
 #define SPU_LS_SIZE         (256 * 1024)
 #define SPU_LS_MASK         (SPU_LS_SIZE - 1)
@@ -196,6 +211,9 @@ typedef struct spu_context {
      * spurs_policy.c memsets and calls the init immediately after; keep it so. */
     SPU_ALIGN16 uint8_t ls_store[SPU_LS_SIZE];
     uint8_t* ls;
+    /* 1 when `ls` is a job runner's buffer (spu_run_lifted_job_abi), not a raw
+     * SPU's guest window: ls != ls_store alone does not mean raw then. */
+    int ls_job;
 
     /* Program counter (local store address, 0-0x3FFFF) */
     uint32_t pc;
@@ -868,11 +886,11 @@ static inline int spu_channel_has_data(const spu_channel* ch)
 
 /* Indirect-branch dispatcher (spu_channels.c): resolves ctx->pc to a lifted
  * function in the active image and runs it. Referenced by SPU_RET/SPU_DRAIN. */
-void spu_indirect_branch(spu_context* ctx);
+SPU_FN void spu_indirect_branch(spu_context* ctx);
 
 /* Pending cross-function transfer target; NULL when none. Thread-local: each
  * spu_context is pinned to one host thread for its lifetime. */
-extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+extern SPU_THREAD_LOCAL void (SPU_FN *g_spu_trampoline_fn)(spu_context*);
 
 /* Ring of the last PCs this SPU thread executed, for the unlifted-branch
  * report. The dispatcher records indirect branches; SPU_DRAIN records every
@@ -884,7 +902,7 @@ extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
 void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */
 void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    */
 /* Complete ordered hop; the launch-only ABI above does not tick lockstep. */
-void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*));
+void spu_drain_hop(spu_context* ctx, void (SPU_FN *fn)(spu_context*));
 extern unsigned g_spu_stack_reset_count; /* read-only outside registration */
 static inline int spu_stack_reset_needed(const spu_context* ctx)
 {
@@ -916,8 +934,8 @@ int  spu_tailret_enabled(void);
  * decode the guest-planted branch at LS 0 into ctx->pc, and return the
  * dispatcher to run instead of the interrupted transfer. Returns `tf`
  * unchanged (interrupt not taken) if LS 0 holds no branch instruction. */
-void (*spu_take_interrupt(spu_context* ctx,
-                          void (*tf)(spu_context*)))(spu_context*);
+void (SPU_FN *spu_take_interrupt(spu_context* ctx,
+                          void (SPU_FN *tf)(spu_context*)))(spu_context*);
 /* SPU_IRQWAIT_DIAG=1 (spu_drain.c): interrupts enabled with nothing pending to
  * take. A guest that enables interrupts and spins until its handler runs (a
  * job manager waiting on an event) reports what it is waiting on every 2^22
@@ -993,7 +1011,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
                 g_spu_trampoline_fn = 0;                                   \
                 break;                                                     \
             }                                                              \
-            void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
+            void (SPU_FN *_tf)(spu_context*) = g_spu_trampoline_fn;    \
             g_spu_trampoline_fn = 0;                            \
             spu_drain_hop((ctx), _tf);                          \
             if ((ctx)->int_enable &&                            \
@@ -1057,7 +1075,7 @@ void spu_direct_init(void);
  * 2 both on the same state, compared (SPU_REGION=2, spu_region_verify). */
 extern int g_spu_region;
 int spu_region_init(void);
-void spu_region_verify(spu_context* ctx, void (*rf)(spu_context*), void (*lf)(spu_context*),
+void spu_region_verify(spu_context* ctx, void (SPU_FN *rf)(spu_context*), void (SPU_FN *lf)(spu_context*),
                        const char* name);
 static inline int spu_region_stay(const spu_context* ctx, uint32_t t)
 {

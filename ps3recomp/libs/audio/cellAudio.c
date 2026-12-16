@@ -75,6 +75,7 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   DEFINE_AUDIO_GUID(ps3r_IID_IMMDeviceEnumerator,  0xA95664D2,0x9614,0x4F35,0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioClient,         0x1CB9AD4C,0xDBFA,0x4c32,0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioRenderClient,   0xF294ACFC,0x3146,0x4483,0xA7,0xBF,0xAD,0xDC,0xA7,0xC2,0x60,0xE2);
+  DEFINE_AUDIO_GUID(ps3r_IID_ISimpleAudioVolume,   0x87CE5498,0x68D6,0x44E5,0x92,0x15,0x6D,0xA4,0x7E,0xF8,0x83,0xD8);
 
   /* Map to the names used in the code */
   #define IID_IMMDeviceEnumerator  ps3r_IID_IMMDeviceEnumerator
@@ -336,6 +337,21 @@ static int audio_backend_init(void)
         s_wasapi_client = NULL;
         return -1;
     }
+
+    /* PS3_SESSION_VOLUME=<percent>: start this run's Windows mixer level (the app's slider in
+     * the Volume Mixer) there instead of where Windows last left it. For test runs, which
+     * should start quiet; on top of PS3_VOLUME, which scales the samples. Unset: untouched. */
+    { const char* sv = getenv("PS3_SESSION_VOLUME");
+      ISimpleAudioVolume* simple = NULL;
+      if (sv && *sv && SUCCEEDED(s_wasapi_client->lpVtbl->GetService(
+              s_wasapi_client, &ps3r_IID_ISimpleAudioVolume, (void**)&simple)) && simple) {
+          float lv = (float)atof(sv) / 100.0f;
+          if (lv < 0.0f) lv = 0.0f;
+          if (lv > 1.0f) lv = 1.0f;
+          simple->lpVtbl->SetMasterVolume(simple, lv, NULL);
+          simple->lpVtbl->Release(simple);
+          fprintf(stderr, "[cellAudio] Windows mixer level for this run: %s%%\n", sv);
+      } }
 
     s_wasapi_client->lpVtbl->Start(s_wasapi_client);
     return 0;

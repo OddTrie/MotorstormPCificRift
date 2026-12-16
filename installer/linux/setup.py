@@ -106,7 +106,7 @@ class Setup:
         self.license_cb.configure(state="normal" if building else "disabled")
         self.clean_cb.configure(state="normal" if building else "disabled")
         upd = self.update_mode()
-        self.head.configure(text=f"MotorStorm PCific Rift: update from {upd} to {VERSION}" if upd else f"MotorStorm PCific Rift {VERSION}")
+        self.head.configure(text=f"MotorStorm PCific Rift: update from {upd} to {VERSION} beta" if upd else f"MotorStorm PCific Rift {VERSION} beta")
         self.intro.configure(text=(
             "Found an install in this folder. Saves, settings and mods are kept, and the game is rebuilt from the disc "
             "used last time (no disc needed). The rebuild takes about 20-60 minutes and needs the build tools; "

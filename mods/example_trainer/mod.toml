@@ -1,0 +1,4 @@
+name = "Example: trainer"
+version = "1.0"
+author = "examples"
+description = "Cheats for your vehicle: infinite boost (F6), super boost (F5) and an on-screen speedometer (F4). Toggle with hotkeys, F10 or the launcher."

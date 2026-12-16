@@ -70,7 +70,6 @@ mods/_cache/
 mods/test/
 mods/mods.toml
 mods/**/expect.lua
-mods/example_trainer/
 mods/example_custom_track/
 mods/low_cpu_ai/
 tools/lobby/

@@ -46,7 +46,7 @@
 #include "ps3emu/log_first.h"
 
 extern uint8_t* vm_base;
-extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+extern int spu_run_with_halt(void (SPU_FN *)(spu_context*), spu_context*);
 
 /* ---- guest reads (big-endian) ------------------------------------------ */
 static uint32_t g32(uint32_t ea)

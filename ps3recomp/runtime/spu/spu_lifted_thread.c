@@ -15,7 +15,7 @@ extern uint8_t* vm_base;
  * table, all in spu_channels.c. */
 int  spu_have_function(uint32_t addr);
 int  spu_image_of_function(uint32_t addr);
-void spu_indirect_branch(struct spu_context* ctx);
+SPU_FN void spu_indirect_branch(struct spu_context* ctx);
 int  spu_run_with_halt(void (*entry)(struct spu_context*), struct spu_context* ctx);
 
 /* Guest memory is big-endian and this file reads descriptors out of it. lv2 has

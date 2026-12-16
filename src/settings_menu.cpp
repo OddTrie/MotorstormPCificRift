@@ -86,6 +86,12 @@ static std::mutex g_lock;
 static char g_ini[MAX_PATH];
 static std::atomic<bool> g_open{false};
 static bool g_deaf, g_dirty;
+/* Exit Game, the main menu's last entry (where MOTORSTORE was: the PlayStation
+ * Store, which a PC cannot reach). It opens this page as a Yes / No question;
+ * Yes quits the way closing the window does (ps3_host_quit: the game gets
+ * REQUEST_EXITGAME and a save in flight is waited for). */
+static bool g_qpage;
+extern "C" void ps3_host_quit(const char* why);   /* cellSysutil.c */
 static int g_sel, g_first;                     /* selected row, first row shown */
 static unsigned g_prev, g_version = 1;
 
@@ -459,6 +465,11 @@ static int menu_input(unsigned btn)
         if (!btn) g_deaf = false;
         return 1;
     }
+    if (g_qpage) {                             /* Exit Game: Cross quits, Circle goes back */
+        if (edge & B_CROSS) { SLOG("exit game"); ps3_host_quit("main menu: Exit Game"); }
+        else if (edge & (B_CIRCLE | B_START)) { g_open = false; g_qpage = false; g_deaf = true; g_version++; }
+        return 1;
+    }
     if (g_kpage) return keys_input(btn, edge);
     if (g_ppage) return pad_page_input(btn, edge);
     if (g_editing) {
@@ -563,6 +574,18 @@ static void paint(int w, int h)
     };
     fill(0, 0, w, h, RGB(14, 14, 14));
     fill(0, 0, w, u, lava);
+    if (g_qpage) {
+        text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "EXIT GAME", DT_LEFT);
+        SelectObject(g_dc, row);
+        text(5 * u, 40 * u, w - 5 * u, 48 * u, white, "Close the game and go back to the desktop?", DT_CENTER);
+        SelectObject(g_dc, small_);
+        text(5 * u, 50 * u, w - 5 * u, 56 * u, dim, "A race that is not finished is not saved.", DT_CENTER);
+        hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "exit" }, { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+        SelectObject(g_dc, old);
+        DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+        GdiFlush();
+        return;
+    }
     if (g_ppage) {                             /* the controller page: action, the button that does it */
         text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "CONTROLLER BUTTONS", DT_LEFT);
         const int top = 15 * u, rh = 7 * u, shown = 9, pk = pb_kind();
@@ -760,14 +783,18 @@ static int overlay(unsigned bw, unsigned bh, unsigned* pw, unsigned* ph,
 /* ---- the game's side ---- */
 /* Unused guest code addresses (the segment ends at 0x1028AC8) for the host functions. */
 enum : uint32_t { EA_SHOW = 0x0102F000u, EA_OPEN = 0x0102F010u, EA_HIDE = 0x0102F020u,
-                  EA_OURS = 0x0102F030u, EA_OTHER = 0x0102F040u };
+                  EA_OURS = 0x0102F030u, EA_OTHER = 0x0102F040u, EA_QUIT = 0x0102F050u };
+/* Same gap, after the pause menu row's data: the main menu's five rows and Exit Game's data. */
+enum : uint32_t { EA_MAIN = 0x0102E800u };
 /* Same gap: the data of the pause menu's extra row. */
 enum : uint32_t { EA_ROWS = 0x0102E000u };
 enum : uint32_t { OPD_SHOW = 0x0107C390u, FN_SHOW = 0x0076E4C8u,    /* DisplayLanguageSelection */
                   OPD_OPEN = 0x0107C3D8u, FN_OPEN = 0x0076E870u,    /* GameTypeSetDemo */
                   OPD_HIDE = 0x0107C778u, FN_HIDE = 0x00771790u,    /* WidgetHasFocus */
                   OPD_OURS = 0x0107C3E0u, FN_OURS = 0x0076E8D8u,    /* GameTypeSetDemoSplitScreen */
-                  OPD_OTHER = 0x0107C3F0u, FN_OTHER = 0x0076E9A8u };/* GameTypeSetGui */
+                  OPD_OTHER = 0x0107C3F0u, FN_OTHER = 0x0076E9A8u,  /* GameTypeSetGui */
+                  /* no page of the game calls it; it returns nothing */
+                  OPD_QUIT = 0x0107C2F0u, FN_QUIT = 0x0076DC08u };  /* SetJustRacedMotorstorm */
 
 static uint32_t rd32(uint32_t a)
 {
@@ -918,6 +945,103 @@ static bool add_pause_row(uint32_t base, uint32_t end)
     return false;
 }
 
+/* The main menu (mainmenu.lyt) gets a fifth row under OPTIONS: Exit Game.
+ * Main_menu is a widget with four children (THE FESTIVAL, WRECKREATION,
+ * GARAGE, OPTIONS; records as in add_pause_row, +44 = unhighlight event).
+ * The five rows go to EA_MAIN: the four as they are and a copy of OPTIONS
+ * one row lower, with the game's own "Exit Game" text (3246, in every
+ * language) and its own events:
+ *   Cross:     OPTIONS' select sound, ExecuteFunction(SetJustRacedMotorstorm),
+ *              which is ours (guest_quit: the Yes / No page). No game script
+ *              calls that function, and it returns nothing (one that returns a
+ *              string, like GetSpinnerItemAtNegativeOffset, crashes the menu);
+ *   highlight: OPTIONS' highlight sound, ScrollTextReset and SetTranslatedText
+ *              of the info bar, with 3246;
+ *   unhighlight: none (OPTIONS' hides OPTIONS' pictures, which this row never shows).
+ * MOTORSTORE, the PlayStation Store, is a separate widget the game keeps hidden.
+ * Everything is checked before the first write. */
+static int add_main_row(uint32_t base, uint32_t end)   /* 1 added, 0 not the main menu, -1 unexpected */
+{
+    enum : uint32_t { REC = 0x8C, ROWS = EA_MAIN, XF = ROWS + 5 * REC, TEXT = XF + 0x30,
+                      CEV = TEXT + 0x40, CACT = CEV + 0x10, CARG = CACT + 2 * 0x14, CNEXT = CARG + 4,
+                      HEV = CNEXT + 8, HACT = HEV + 0x10, HARG = HACT + 3 * 0x14, HNEXT = HARG + 8,
+                      STR = HNEXT + 12 };
+    static_assert(STR + 0x60 <= 0x0102F000u, "main menu data runs into the host functions");
+    auto in = [&](uint32_t a, uint32_t n) { return a >= base && a < end && n <= end - a; };
+    auto is = [&](uint32_t a, const char* s) {
+        const uint32_t n = (uint32_t)strlen(s) + 1;
+        return in(a, n) && !memcmp(vm_base + a, s, n); };
+    if (!in(base, 8)) return 0;
+    const uint32_t n = rd32(base), top = rd32(base + 4);
+    if (!n || n > 64 || !in(top, n * REC)) return 0;
+    for (uint32_t w = top; w < top + n * REC; w += REC) {
+        if (!is(rd32(w + 0x88), "Main_menu")) continue;
+        const uint32_t rows = rd32(w + 0x30);
+        if (rd32(w + 0x2C) == 5 && rows == ROWS) return 1;          /* done already */
+        if (rd32(w + 0x2C) != 4 || !in(rows, 4 * REC)) return -1;
+        const uint32_t o = rows + 3 * REC;                             /* OPTIONS */
+        const uint32_t xf = rd32(o), text = rd32(o + 0x84), cev = rd32(o + 0x3C), hev = rd32(o + 0x40);
+        if (!is(rd32(o + 0x88), "OPTIONS") || !in(xf, 0x30) || !in(text, 0x40) || rd32(text) != 2647) return -1;
+        if (!in(rows + 2 * REC, REC) || !in(rd32(rows + 2 * REC), 8)) return -1;
+        /* Cross: { TransitionPage options, PlaySoundEvent optionselect, ... } */
+        if (!in(cev, 0x10) || rd32(cev + 4) < 2) return -1;
+        const uint32_t ca = rd32(cev + 12);
+        if (!in(ca, 2 * 0x14) || !is(rd32(ca), "TransitionPage") || !is(rd32(ca + 0x14), "PlaySoundEvent") ||
+            rd32(ca + 0x14 + 4) != 1) return -1;
+        /* highlight: { SetVisible, SetVisible, PlaySoundEvent, ScrollTextReset, SetTranslatedText } */
+        if (!in(hev, 0x10) || rd32(hev + 4) != 5) return -1;
+        const uint32_t ha = rd32(hev + 12);
+        if (!in(ha, 5 * 0x14) || !is(rd32(ha + 2 * 0x14), "PlaySoundEvent") ||
+            !is(rd32(ha + 3 * 0x14), "ScrollTextReset") || !is(rd32(ha + 4 * 0x14), "SetTranslatedText") ||
+            rd32(ha + 4 * 0x14 + 4) != 2) return -1;
+        const uint32_t targ = rd32(ha + 4 * 0x14 + 8);
+        if (!in(targ, 8)) return -1;
+
+        uint8_t* const m = vm_base;
+        memcpy(m + ROWS, m + rows, 4 * REC);
+        const uint32_t r = ROWS + 4 * REC;
+        memcpy(m + r, m + o, REC);
+        memcpy(m + XF, m + xf, 0x30);
+        memcpy(m + TEXT, m + text, 0x40);
+        {   /* one row below OPTIONS, as GARAGE -> OPTIONS */
+            const uint32_t gxf = rd32(rows + 2 * REC);
+            float gx, gy, ox, oy;
+            uint32_t v;
+            v = rd32(gxf); memcpy(&gx, &v, 4); v = rd32(gxf + 4); memcpy(&gy, &v, 4);
+            v = rd32(xf);  memcpy(&ox, &v, 4); v = rd32(xf + 4);  memcpy(&oy, &v, 4);
+            const float nx = ox + (ox - gx), ny = oy + (oy - gy);
+            memcpy(&v, &nx, 4); wr32(XF, v); memcpy(&v, &ny, 4); wr32(XF + 4, v);
+        }
+        wr32(TEXT, 3246);                                              /* "Exit Game" */
+        static const char kAct[] = "ExecuteFunction", kFn[] = "SetJustRacedMotorstorm",
+                          kName[] = "EXITGAME", kId[] = "3246";
+        memcpy(m + STR, kAct, sizeof kAct);
+        memcpy(m + STR + 0x10, kFn, sizeof kFn);
+        memcpy(m + STR + 0x30, kName, sizeof kName);
+        memcpy(m + STR + 0x40, kId, sizeof kId);
+        /* Cross: 0 the sound -> 1 ExecuteFunction */
+        memcpy(m + CACT, m + ca + 0x14, 0x14);
+        wr32(CACT + 12, 1); wr32(CACT + 16, CNEXT);
+        wr32(CACT + 0x14, STR); wr32(CACT + 0x18, 1); wr32(CACT + 0x1C, CARG); wr32(CACT + 0x20, 1); wr32(CACT + 0x24, CNEXT + 4);
+        wr32(CARG, STR + 0x10);
+        wr32(CNEXT, 1); wr32(CNEXT + 4, 0xFFFFFFFFu);
+        wr32(CEV, 0); wr32(CEV + 4, 2); wr32(CEV + 8, 0); wr32(CEV + 12, CACT);
+        /* highlight: 0 the sound -> 1 ScrollTextReset -> 2 SetTranslatedText 3246 */
+        memcpy(m + HACT, m + ha + 2 * 0x14, 3 * 0x14);
+        wr32(HACT + 12, 1); wr32(HACT + 16, HNEXT);
+        wr32(HACT + 0x14 + 12, 1); wr32(HACT + 0x14 + 16, HNEXT + 4);
+        wr32(HACT + 0x28 + 8, HARG); wr32(HACT + 0x28 + 12, 1); wr32(HACT + 0x28 + 16, HNEXT + 8);
+        wr32(HARG, rd32(targ)); wr32(HARG + 4, STR + 0x40);
+        wr32(HNEXT, 1); wr32(HNEXT + 4, 2); wr32(HNEXT + 8, 0xFFFFFFFFu);
+        wr32(HEV, 0); wr32(HEV + 4, 3); wr32(HEV + 8, 0); wr32(HEV + 12, HACT);
+        wr32(r, XF); wr32(r + 0x3C, CEV); wr32(r + 0x40, HEV); wr32(r + 0x44, 0);
+        wr32(r + 0x84, TEXT); wr32(r + 0x88, STR + 0x30);
+        wr32(w + 0x30, ROWS); wr32(w + 0x2C, 5);
+        return 1;
+    }
+    return 0;
+}
+
 /* Called at the start of func_005BF6D0 (hand edit in the lifted code, see
  * installer/common/regen_ppu.py), which builds a page's widgets from its
  * layout (r4). It copies the texts and looks the actions up by name, so this
@@ -937,6 +1061,16 @@ extern "C" void ms_menu_layout(ppu_context* ctx)
         static int said_row;
         if (said_row++ < 3) SLOG("pause menu entry added (layout 0x%08X)", (unsigned)at);
         return;
+    }
+    {   /* the main menu's layout runs past 0x4000 bytes */
+        uint8_t* const e2 = std::min(b + 0x8000, (uint8_t*)mi.BaseAddress + mi.RegionSize);
+        static const char kMain[] = "Main_menu";
+        if (std::search(b, e2, kMain, kMain + sizeof kMain) != e2) {
+            const int r = add_main_row(at, (uint32_t)(e2 - vm_base));
+            static int said_main;
+            if (r && said_main++ < 3) SLOG("main menu Exit Game: %s", r > 0 ? "added" : "not as expected");
+            if (r) return;
+        }
     }
     uint8_t* p = std::search(b, e, pat, pat + sizeof pat);
     if (p == e) return;
@@ -964,10 +1098,18 @@ static void guest_hide(ppu_context* ctx)
     if (said++ < 8) SLOG("hide the pause menu's Options: %s", ctx->gpr[3] ? "yes" : "no");
 }
 
+/* SetJustRacedMotorstorm: the main menu's Exit Game. */
+static void guest_quit(ppu_context*)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    g_open = true; g_qpage = true; g_deaf = true; g_version++;
+    SLOG("Exit Game asked");
+}
+
 static void guest_open(ppu_context*)
 {
     std::lock_guard<std::mutex> lk(g_lock);
-    g_open = true; g_deaf = true; g_sel = 0; g_first = 0; g_kpage = g_capture = g_kwait = false; g_ppage = g_pcap = g_pwait = false; g_version++;
+    g_open = true; g_deaf = true; g_qpage = false; g_sel = 0; g_first = 0; g_kpage = g_capture = g_kwait = false; g_ppage = g_pcap = g_pwait = false; g_version++;
     SLOG("opened");
 }
 
@@ -1007,7 +1149,7 @@ extern "C" void settings_menu_init()
         g_os_name = os ? os : "";
     }
     if (rd32(OPD_SHOW) != FN_SHOW || rd32(OPD_OPEN) != FN_OPEN || rd32(OPD_HIDE) != FN_HIDE ||
-        rd32(OPD_OURS) != FN_OURS || rd32(OPD_OTHER) != FN_OTHER) {
+        rd32(OPD_OURS) != FN_OURS || rd32(OPD_OTHER) != FN_OTHER || rd32(OPD_QUIT) != FN_QUIT) {
         SLOG("unexpected game executable: no Options entry");
         return;
     }
@@ -1016,11 +1158,13 @@ extern "C" void settings_menu_init()
     ppu_register_function(EA_HIDE, guest_hide);
     ppu_register_function(EA_OURS, guest_ours);
     ppu_register_function(EA_OTHER, guest_other);
+    ppu_register_function(EA_QUIT, guest_quit);
     wr32(OPD_SHOW, EA_SHOW);
     wr32(OPD_OPEN, EA_OPEN);
     wr32(OPD_HIDE, EA_HIDE);
     wr32(OPD_OURS, EA_OURS);
     wr32(OPD_OTHER, EA_OTHER);
+    wr32(OPD_QUIT, EA_QUIT);
     cellPad_host_menu_input = menu_input;
     rsx_host_overlay = overlay;
     g_ready = true;

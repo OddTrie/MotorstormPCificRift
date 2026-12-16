@@ -310,6 +310,16 @@ if [ -d "$B" ] && [ "$( [ -f "$STAMP" ] && head -n1 "$STAMP")" != "$VERSION" ]; 
         -o -name '*.hlsl' \) -exec touch {} + 2>/dev/null || true
 fi
 rm -f "$STAMP"
+# A build folder configured from another path (the same install built on Windows as W:\..., or the
+# folder moved or reached through another mount) makes CMake refuse to configure: "CMakeCache.txt
+# directory ... is different" (GitHub #23). Drop that configuration; the build starts over cleanly.
+if [ -f "$B/CMakeCache.txt" ]; then
+    WAS=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$B/CMakeCache.txt" | tr -d '\r')
+    if [ "$WAS" != "$ROOT" ]; then
+        echo "The build folder was set up from ${WAS:-another folder}: setting it up again here."
+        rm -rf "$B/CMakeCache.txt" "$B/CMakeFiles" "$B/build.ninja" "$B/.ninja_deps" "$B/.ninja_log" "$B/cmake_install.cmake"
+    fi
+fi
 CFG=(-S "$ROOT" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Port
     "-DCMAKE_TOOLCHAIN_FILE=$ROOT/installer/linux/xwin-toolchain.cmake" "-DPython3_EXECUTABLE=$PY"
     -DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$AVX -DPORT_PPU_FMA=$AVX -DPORT_PPU_VMX_FMA4=$AVX -DPORT_THINLTO_SPU=ON

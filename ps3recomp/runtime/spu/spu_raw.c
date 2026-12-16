@@ -45,7 +45,7 @@
 
 extern uint8_t* vm_base;
 extern int g_spu_force_ch_block;              /* spu_channels.c */
-extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+extern int spu_run_with_halt(void (SPU_FN *)(spu_context*), spu_context*);
 /* For attributing an MMIO store to the guest code that made it. */
 #include "../ppu/ppu_context.h"
 #include "ps3emu/thread_name.h"
@@ -646,6 +646,16 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
 static int64_t sc_raw_spu_create(ppu_context* ctx)
 {
     uint32_t id_ea = (uint32_t)ctx->gpr[3];
+#ifdef PORT_PPU_FASTMEM
+    /* The lifted code's inline loads and stores no longer leave the problem
+     * state registers to vm_read32/vm_write32 (ppu_recomp.h): a raw SPU would
+     * not see its mailbox and run-control writes. */
+    fprintf(stderr, "[spu-raw] create refused: this build has PORT_PPU_FASTMEM on,"
+                    " which raw SPUs need off\n");
+    fflush(stderr);
+    (void)id_ea;
+    return CELL_ENOMEM;
+#endif
     for (uint32_t n = 0; n < SPU_RAW_COUNT; n++) {
         if (s_spu[n].used) continue;
         s_spu[n].used = 1;

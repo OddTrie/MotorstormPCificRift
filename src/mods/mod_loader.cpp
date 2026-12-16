@@ -107,6 +107,8 @@ struct Mod {
     msmod_api api{};
     lua_State* L = nullptr;       /* main.lua, if any */
     bool lua_frame = false;       /* script defines on_frame and hasn't errored */
+    bool lua_tried = false;       /* load_script ran (scripts start when the mod is first enabled) */
+    int wind_down = 0;            /* frames of on_frame left after the menu disabled the mod */
 };
 
 static bool g_active = false;
@@ -965,17 +967,59 @@ static int api_cheat_get(const char* name)
 {
     const int mi = t_cur_mod; if (mi < 0 || !name) return -1;
     std::lock_guard<std::mutex> lk(g_lock);
-    for (auto& c : g_mods[mi].cheats) if (!_stricmp(c.name.c_str(), name)) return c.on ? 1 : 0;
+    for (auto& c : g_mods[mi].cheats) if (!_stricmp(c.name.c_str(), name)) return c.on && g_mods[mi].enabled ? 1 : 0;
     return -1;
+}
+/* A short notice at the top of the screen when a script flips a cheat (its
+ * hotkeys), so the player sees what the key did. Drawn by toast_tick. */
+static std::mutex g_toast_lock;
+static char g_toast_text[96];
+static unsigned g_toast_gen;
+static void toast(const char* text)
+{
+    std::lock_guard<std::mutex> lk(g_toast_lock);
+    snprintf(g_toast_text, sizeof g_toast_text, "%s", text);
+    g_toast_gen++;
 }
 static int api_cheat_set(const char* name, int on)
 {
     const int mi = t_cur_mod; if (mi < 0 || !name) return -1;
     std::lock_guard<std::mutex> lk(g_lock);
     for (auto& c : g_mods[mi].cheats)
-        if (!_stricmp(c.name.c_str(), name)) { cheat_set_locked(g_mods[mi], c, on != 0); return 1; }
+        if (!_stricmp(c.name.c_str(), name)) {
+            if (c.on != (on != 0) && g_mods[mi].enabled) {
+                cheat_set_locked(g_mods[mi], c, on != 0);
+                save_config_locked();
+                char t[96]; snprintf(t, sizeof t, "%s: %s", c.name.c_str(), on ? "ON" : "OFF");
+                toast(t);
+            }
+            return 1;
+        }
     return -1;
 }
+
+/* Whether enabling or disabling this mod only takes effect on restart: it has
+ * replacement files, textures, shaders or DLL plugins. Scripts and cheats
+ * start and stop right away. */
+static bool needs_restart(const Mod& m)
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((m.dir + "\\*.dll").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) { FindClose(h); return true; }
+    return is_dir(m.dir + "\\files") || is_dir(m.dir + "\\textures") || is_dir(m.dir + "\\shaders");
+}
+
+/* Online play is mod-free. The lobby (ms_lobby.cpp) asks ms_mods_any_on before the
+ * game may connect, and while the game is online nothing can be switched on. A mod
+ * that was switched off but still has its files loaded counts until a restart. */
+extern "C" int ms_online_active(void);
+extern "C" int ms_mods_any_on(void)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    for (auto& m : g_mods) if (m.enabled || (m.booted && needs_restart(m))) return 1;
+    return 0;
+}
+extern "C" void ms_mods_online_refused(void) { toast("Online: turn mods off (F10)"); }
 
 static void load_plugins(int mi)
 {
@@ -1056,6 +1100,23 @@ static int l_time(lua_State* L)
     static LARGE_INTEGER f, t0; if (!f.QuadPart) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); }
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
     lua_pushnumber(L, (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart); return 1;
+}
+/* alloc(size): zeroed guest memory for a mod's own data, 16-byte aligned, never
+ * freed (call it once and keep the address). It comes from a 2 MB arena at
+ * 0x0FA00000, between the GCM scratch structs (0x0F800000, a few KB) and the
+ * main thread's stack (0x0FE00000-0x0FF00000), which the game never uses.
+ * nil when the arena is full. */
+static int l_alloc(lua_State* L)
+{
+    static std::mutex m; static uint32_t next = 0x0FA00000u;
+    const uint32_t end = 0x0FC00000u;
+    const lua_Integer n = luaL_checkinteger(L, 1);
+    luaL_argcheck(L, n > 0 && n <= 0x100000, 1, "1..1048576 bytes");
+    std::lock_guard<std::mutex> lk(m);
+    const uint32_t a = next, sz = ((uint32_t)n + 15u) & ~15u;
+    if (!vm_base || sz > end - a || !VirtualAlloc(vm_base + a, sz, MEM_COMMIT, PAGE_READWRITE)) { lua_pushnil(L); return 1; }
+    next = a + sz;
+    lua_pushinteger(L, a); return 1;
 }
 /* player_competitor(): the local player's Competitor object (guest address), or nil. */
 static int l_player_comp(lua_State* L) { const uint32_t c = ms_player_competitor(); if (c) lua_pushinteger(L, c); else lua_pushnil(L); return 1; }
@@ -1152,7 +1213,7 @@ static void load_script(int mi)
         {"read8", l_r8}, {"read16", l_r16}, {"read32", l_r32}, {"readf", l_rf},
         {"write8", l_w8}, {"write16", l_w16}, {"write32", l_w32}, {"writef", l_wf},
         {"read_bytes", l_rbytes}, {"write_bytes", l_wbytes},
-        {"frame", l_frame}, {"key", l_key}, {"cheat", l_cheat}, {"set_cheat", l_set_cheat}, {"gauge", l_gauge}, {"player_competitor", l_player_comp}, {"time", l_time},
+        {"frame", l_frame}, {"key", l_key}, {"cheat", l_cheat}, {"set_cheat", l_set_cheat}, {"gauge", l_gauge}, {"player_competitor", l_player_comp}, {"time", l_time}, {"alloc", l_alloc},
         {NULL, NULL} };
     lua_newtable(L);
     lua_pushinteger(L, mi);
@@ -1210,14 +1271,14 @@ extern void (*volatile rsx_host_layers_release)(void);
 }
 struct Layer { std::vector<uint32_t> px; int w = 0, h = 0, x = 0, y = 0; unsigned gen = 0; bool on = false; };
 static std::mutex g_layer_lock;
-static Layer g_l_hud, g_l_menu;                    /* slots 0 and 1, always in that order */
+static Layer g_l_hud, g_l_menu, g_l_toast;        /* slots 0, 1 and 2, always in that order */
 static volatile LONG g_bb_w = 1280, g_bb_h = 720;  /* backbuffer size, from the render thread */
 static int layers_cb(unsigned bw, unsigned bh, rsx_host_layer* out, int max)
 {
     g_layer_lock.lock();
     InterlockedExchange(&g_bb_w, (LONG)bw); InterlockedExchange(&g_bb_h, (LONG)bh);
     int n = 0;
-    for (Layer* l : { &g_l_hud, &g_l_menu }) {
+    for (Layer* l : { &g_l_hud, &g_l_menu, &g_l_toast }) {
         if (n >= max) break;
         rsx_host_layer& o = out[n++];
         const bool vis = l->on && l->w > 0 && !l->px.empty();
@@ -1379,7 +1440,7 @@ static void menu_paint(HDC dc, int w, int h)
         DrawTextA(dc, label.c_str(), -1, &tr, DT_SINGLELINE | DT_END_ELLIPSIS);
         std::string info;
         if (rw.cheat < 0) {
-            if (m.enabled != m.booted) info = "restart to apply";
+            if (m.enabled != m.booted && needs_restart(m)) info = "restart to apply";
             else {
                 char b[128]; b[0] = 0;
                 auto add = [&](int n, const char* one, const char* many) {
@@ -1466,13 +1527,17 @@ static void menu_toggle_row()
     if (g_sel >= (int)rows.size()) return;
     const Row rw = rows[g_sel];
     Mod& m = g_mods[rw.mod];
+    const bool turning_on = rw.cheat < 0 ? !m.enabled : !m.cheats[rw.cheat].on;
+    if (turning_on && ms_online_active()) { toast("No mods in online play"); return; }
     if (rw.cheat < 0) {
         m.enabled = !m.enabled;
         for (auto& c : m.cheats) {
             if (!c.on) continue;
             if (m.enabled) cheat_write(c); else cheat_restore(c);
         }
-        MLOG("%s %s (files, textures and plugins change on restart)", m.id.c_str(), m.enabled ? "enabled" : "disabled");
+        if (!m.enabled) m.wind_down = 30;   /* a few more on_frame calls, with its cheats reading off */
+        MLOG("%s %s (%s)", m.id.c_str(), m.enabled ? "enabled" : "disabled",
+             needs_restart(m) ? "files, textures and plugins change on restart" : "applies now");
     } else {
         if (!m.enabled) return;
         Cheat& c = m.cheats[rw.cheat];
@@ -1677,6 +1742,48 @@ static void hud_tick()
     last_v = key; last_d = d;
 }
 
+/* The cheat notice: top centre, 1.8 s, hidden while the menu is open. */
+static void toast_tick()
+{
+    static unsigned shown_gen; static ULONGLONG until; static bool on;
+    char text[96]; unsigned gen;
+    { std::lock_guard<std::mutex> lk(g_toast_lock); gen = g_toast_gen; memcpy(text, g_toast_text, sizeof text); }
+    const ULONGLONG now = GetTickCount64();
+    if (gen != shown_gen && !g_menu_open) {
+        shown_gen = gen;
+        const float s = std::max(0.67f, std::min(4.0f, (int)g_bb_h / 1080.0f));
+        const int w = (int)(420 * s) & ~1, h = (int)(52 * s) & ~1;
+        static HDC dc; static HBITMAP bm; static uint32_t* px; static int cw, ch; static HFONT f; static int fh;
+        if (!dc) dc = CreateCompatibleDC(NULL);
+        if (w != cw || h != ch) {
+            if (bm) { DeleteObject(bm); bm = NULL; px = NULL; }
+            BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+            bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+            void* bits = NULL;
+            bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+            if (!bm) { cw = ch = 0; return; }
+            SelectObject(dc, bm); px = (uint32_t*)bits; cw = w; ch = h;
+        }
+        if (!f || fh != h) { if (f) DeleteObject(f); fh = h;
+            f = CreateFontA(-(int)(24 * s), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); }
+        RECT all = { 0, 0, w, h }; FillRect(dc, &all, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextA(dc, text, -1, &all, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        GdiFlush();
+        /* white text over a 75% dark panel, premultiplied */
+        for (size_t i = 0, e = (size_t)w * h; i < e; i++) {
+            const uint32_t t = px[i] & 255;                  /* text coverage (grey AA) */
+            const uint32_t a = 191 + (255 - 191) * t / 255;
+            const uint32_t bg = 18 * (255 - t) / 255 * 191 / 255, c = t + bg;
+            px[i] = a << 24 | c << 16 | c << 8 | c;
+        }
+        layer_set(g_l_toast, px, w, h, ((int)g_bb_w - w) / 2, (int)(40 * s));
+        until = now + 1800; on = true;
+    }
+    if (on && (now >= until || g_menu_open)) { layer_hide(g_l_toast); on = false; }
+}
+
 static DWORD WINAPI menu_thread(LPVOID)
 {
     rsx_host_layers_release = layers_release;
@@ -1753,6 +1860,7 @@ static DWORD WINAPI menu_thread(LPVOID)
         }
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) was[i] = down[i];
         hud_tick();
+        toast_tick();
         Sleep(g_menu_open ? 15 : 30);
     }
 }
@@ -1872,7 +1980,7 @@ extern "C" void mods_init(void)
         for (auto& m : g_mods) if (m.enabled) for (auto& c : m.cheats) if (c.on) cheat_write(c);
         save_config_locked();
     }
-    for (int i = 0; i < (int)g_mods.size(); i++) if (g_mods[i].booted) { load_plugins(i); load_script(i); }
+    for (int i = 0; i < (int)g_mods.size(); i++) if (g_mods[i].booted) { load_plugins(i); g_mods[i].lua_tried = true; load_script(i); }
     atexit(plugins_shutdown);
 
     { const char* e = getenv("MODS_MENU"); if (!(e && e[0] == '0')) CreateThread(NULL, 0, menu_thread, NULL, 0, NULL); }
@@ -1894,7 +2002,15 @@ extern "C" void mods_on_frame(void)
         Mod& m = g_mods[i];
         t_cur_mod = i;
         for (auto fn : m.frame_fns) fn(f);
-        if (m.lua_frame) {
+        /* A mod turned on in the menu starts its script now, not on restart. */
+        if (m.enabled && !m.lua_tried) {
+            std::lock_guard<std::mutex> lk(g_lua_lock);
+            m.lua_tried = true;
+            load_script(i);
+        }
+        if (m.enabled) m.wind_down = 0;
+        else if (m.wind_down > 0) m.wind_down--;
+        if (m.lua_frame && (m.enabled || m.wind_down > 0)) {
             std::lock_guard<std::mutex> lk(g_lua_lock);
             if (m.L && m.lua_frame && !lua_call_global(m, i, "on_frame", 1, f)) {
                 m.lua_frame = false;

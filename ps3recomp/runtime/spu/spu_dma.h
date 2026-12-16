@@ -984,6 +984,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         if (mfc_is_get(cmd)) {
             if (size != 368) {
                 extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+                extern int g_spu_dma_stats; extern void spu_dma_stat_get(spu_context*, uint32_t, const uint8_t*, const uint8_t*, uint32_t);
+                if (__builtin_expect(g_spu_dma_stats, 0)) spu_dma_stat_get(spu, e, ls_ptr, ea_ptr, size);
                 SPU_DMA_MEMCPY(ls_ptr, ea_ptr, size);
                 spu_overlay_note_get(spu, e, (const uint8_t*)ls_ptr, size);
                 return 0;

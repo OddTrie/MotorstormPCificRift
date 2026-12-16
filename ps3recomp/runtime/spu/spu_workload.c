@@ -273,32 +273,85 @@ static uint64_t spu_workload_content_hash(const uint8_t* p, size_t n)
 }
 static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
 {
-    enum { SLOTS = 8 };
-    static struct { const uint8_t* image; size_t n; uint64_t content, fp; } s_fp[SLOTS];
+    /* A hit needs the same address, size and bytes. The bytes were checked
+     * with a word-wise content hash; the slot now keeps a copy of the image
+     * and compares it with memcmp, which is exact and several times faster
+     * (~108 KB per task start, ~11 starts a frame on the main thread).
+     * SPU_FP_MEMCMP=0 restores the hash check. SPU_FP_SLOTS (default 8, max
+     * 64): cache size. SPU_FP_STATS=1 prints calls / misses (diagnostic). */
+    enum { SLOTS_MAX = 64 };
+    static struct { const uint8_t* image; size_t n; uint64_t content, fp; uint8_t* copy; } s_fp[SLOTS_MAX];
     static unsigned s_next;
+    static int s_slots = -1, s_stats = -1, s_cmp = -1;
+    static volatile long long st_calls, st_miss, st_bytes;
+    if (s_slots < 0) {
+        const char* e = getenv("SPU_FP_SLOTS"); int v = e ? atoi(e) : 8;
+        if (v < 1) v = 1;
+        if (v > SLOTS_MAX) v = SLOTS_MAX;
+        const char* m = getenv("SPU_FP_MEMCMP");
+        s_cmp = (m && m[0] == '0') ? 0 : 1;
+        s_stats = getenv("SPU_FP_STATS") ? 1 : 0; s_slots = v;
+    }
+    const unsigned SLOTS = (unsigned)s_slots;
+    if (s_stats) {
+        const long long c = ++st_calls; st_bytes += (long long)n;
+        if ((c & 4095) == 0)
+            fprintf(stderr, "[spu_fp] calls=%lld miss=%lld avg_bytes=%lld slots=%u memcmp=%d\n",
+                    c, st_miss, st_bytes / c, SLOTS, s_cmp);
+    }
 #ifdef _WIN32
     static SRWLOCK s_fp_lock = SRWLOCK_INIT;
-#define FP_LOCK()   AcquireSRWLockExclusive(&s_fp_lock)
-#define FP_UNLOCK() ReleaseSRWLockExclusive(&s_fp_lock)
+#define FP_RLOCK()   AcquireSRWLockShared(&s_fp_lock)
+#define FP_RUNLOCK() ReleaseSRWLockShared(&s_fp_lock)
+#define FP_LOCK()    AcquireSRWLockExclusive(&s_fp_lock)
+#define FP_UNLOCK()  ReleaseSRWLockExclusive(&s_fp_lock)
 #else
-    static pthread_mutex_t s_fp_lock = PTHREAD_MUTEX_INITIALIZER;
-#define FP_LOCK()   pthread_mutex_lock(&s_fp_lock)
-#define FP_UNLOCK() pthread_mutex_unlock(&s_fp_lock)
+    static pthread_rwlock_t s_fp_lock = PTHREAD_RWLOCK_INITIALIZER;
+#define FP_RLOCK()   pthread_rwlock_rdlock(&s_fp_lock)
+#define FP_RUNLOCK() pthread_rwlock_unlock(&s_fp_lock)
+#define FP_LOCK()    pthread_rwlock_wrlock(&s_fp_lock)
+#define FP_UNLOCK()  pthread_rwlock_unlock(&s_fp_lock)
 #endif
-    const uint64_t content = spu_workload_content_hash(image, n);
-    FP_LOCK();
-    for (unsigned i = 0; i < SLOTS; ++i)
-        if (s_fp[i].image == image && s_fp[i].n == n && s_fp[i].content == content) {
-            const uint64_t fp = s_fp[i].fp;
-            FP_UNLOCK();
-            return fp;
-        }
-    FP_UNLOCK();
-    const uint64_t fp = spu_workload_fingerprint(image, n);
+    uint64_t content = 0;
+    if (s_cmp) {
+        /* Copies are only replaced under the exclusive lock, so a shared
+         * holder can compare against them while other lookups run too. */
+        FP_RLOCK();
+        for (unsigned i = 0; i < SLOTS; ++i)
+            if (s_fp[i].image == image && s_fp[i].n == n && s_fp[i].copy &&
+                memcmp(s_fp[i].copy, image, n) == 0) {
+                const uint64_t fp = s_fp[i].fp;
+                FP_RUNLOCK();
+                return fp;
+            }
+        FP_RUNLOCK();
+    } else {
+        content = spu_workload_content_hash(image, n);
+        FP_RLOCK();
+        for (unsigned i = 0; i < SLOTS; ++i)
+            if (s_fp[i].image == image && s_fp[i].n == n && !s_fp[i].copy && s_fp[i].content == content) {
+                const uint64_t fp = s_fp[i].fp;
+                FP_RUNLOCK();
+                return fp;
+            }
+        FP_RUNLOCK();
+    }
+    if (s_stats) ++st_miss;
+    /* Copy first: the fingerprint and the stored copy then describe the same
+     * bytes even if the guest rewrites the image meanwhile. */
+    uint8_t* copy = s_cmp ? (uint8_t*)malloc(n) : NULL;
+    if (copy) memcpy(copy, image, n);
+    const uint64_t fp = spu_workload_fingerprint(copy ? copy : image, n);
+    if (s_cmp && !copy) return fp;   /* out of memory: just do not cache it */
     FP_LOCK();
     const unsigned slot = s_next++ % SLOTS;
+    uint8_t* old = s_fp[slot].copy;
     s_fp[slot].image = image; s_fp[slot].n = n; s_fp[slot].content = content; s_fp[slot].fp = fp;
+    s_fp[slot].copy = copy;
     FP_UNLOCK();
+    free(old);
+#undef FP_RLOCK
+#undef FP_RUNLOCK
 #undef FP_LOCK
 #undef FP_UNLOCK
     return fp;
@@ -1097,6 +1150,12 @@ static void spu_async_run(spu_async_job* j)
             if (ps3_log_verbose()) fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
                     "(job ran to completion, did not loop)\n", j->image_id, rc);
             spu_serial_release();
+            /* SPU_TEST_EXIT_DELAY=<image>:<ms> (test only): a slow CPU's late task
+             * exit, on demand, to reproduce the reused-taskset race (#8). */
+            { static int img = -2, ms = 0;
+              if (img == -2) { const char* e = getenv("SPU_TEST_EXIT_DELAY"); img = -1;
+                  if (e) { img = atoi(e); const char* c = strchr(e, ':'); ms = c ? atoi(c + 1) : 0; } }
+              if (img >= 0 && j->image_id == img && ms > 0) Sleep((DWORD)ms); }
             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
         }
         /* Persistent LS is retained in its taskset slot for the next task; a

@@ -354,7 +354,6 @@ static const LangRow kLang[] = {
     { L"fr", L"Français" }, { L"de", L"Deutsch" }, { L"es", L"Español" }, { L"it", L"Italiano" },
     { L"nl", L"Nederlands" }, { L"pt", L"Português" }, { L"sv", L"Svenska" }, { L"no", L"Norsk" },
     { L"da", L"Dansk" }, { L"fi", L"Suomi" }, { L"ru", L"Русский" },
-    { L"ja", L"日本語" },
 };
 static int g_top = 0;                     /* y offset ctl() adds while laying out */
 static HBITMAP g_banner;
@@ -1936,7 +1935,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     if (fit < 1) { wx = wa.left + ((wa.right - wa.left) - (r.right - r.left)) / 2; wy = wa.top + ((wa.bottom - wa.top) - (r.bottom - r.top)) / 2; }
     /* The version in the title (version.txt, written by the installer), so a player can tell which one they have. */
     wstring title = L"PCific Rift Recomp";
-    { auto v = read_lines(g_root + L"\\version.txt"); if (!v.empty() && !trim(v[0]).empty()) title += L"  " + W(trim(v[0])); }
+    { auto v = read_lines(g_root + L"\\version.txt"); if (!v.empty() && !trim(v[0]).empty()) title += L"  " + W(trim(v[0])) + L" beta"; }
     HWND h = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, wx, wy,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, show);

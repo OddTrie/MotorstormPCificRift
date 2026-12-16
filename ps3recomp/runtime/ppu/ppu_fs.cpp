@@ -25,6 +25,16 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <mutex>
+#include <chrono>
+#include <thread>
+#include <memory>
+#include <vector>
+#include <string>
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
+#include <deque>
+#include <condition_variable>
 #include <atomic>
 #include <sys/stat.h>
 #include "../platform/win32_dirent.h"   /* <dirent.h>, or a Win32 stand-in */
@@ -276,6 +286,281 @@ static FILE* fd_file(int fd)
 {
     return fd >= 0 && fd < FS_MAX ? __atomic_load_n(&g_files[fd], __ATOMIC_ACQUIRE) : nullptr;
 }
+
+/* ---- slow-drive diagnostics (GitHub #23: game data and install on a NAS) ----
+ * PS3_FS_LATENCY=<ms>[,<MB/s>]: dev knob, every read and write waits <ms> plus its
+ * size at <MB/s> while it holds the file, as a network share does.
+ * PS3_FS_STATS=1: every 5 s, reads and writes per device (disc, hdd1 cache = FIOS,
+ * other), time spent in them and the longest wait for another thread on the file. */
+static std::vector<std::string> g_bc_paths;
+static int fs_cat(int fd)
+{
+    if (fd <= -2) {   /* a read-ahead worker: -2 - file id */
+        const size_t fid = (size_t)(-2 - fd);
+        if (fid < g_bc_paths.size()) return strstr(g_bc_paths[fid].c_str(), "hdd1") ? 1 : 0;
+        return 2;
+    }
+    if (fd < 0 || fd >= FS_MAX) return 2;
+    return strncmp(g_fd_path[fd], "/dev_bdvd", 9) == 0 ? 0
+         : strncmp(g_fd_path[fd], "/dev_hdd1", 9) == 0 ? 1 : 2;
+}
+static double fs_now_ms(void)
+{
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+static void fs_sim_latency(int fd, size_t n)
+{
+    (void)fd;
+    static double ms = -1, mbs = 0;
+    if (ms < 0) { const char* e = getenv("PS3_FS_LATENCY"); ms = 0;
+        if (e) { ms = atof(e); const char* c = strchr(e, ','); mbs = c ? atof(c + 1) : 0; } }
+    if (ms <= 0 && mbs <= 0) return;
+    const double t = ms + (mbs > 0 ? (double)n / (mbs * 1048576.0) * 1000.0 : 0);
+    std::this_thread::sleep_for(std::chrono::microseconds((long long)(t * 1000.0)));
+}
+static uint32_t g_fd_fid[FS_MAX];
+static uint64_t g_bc_hits, g_bc_miss, g_bc_ahead_used;
+/* kind: 0 read, 1 aio read, 2 write, 3 cache block fill (bytes from the drive) */
+static void fs_stat_io(int fd, int kind, size_t n, double wait_ms, double total_ms)
+{
+    static int on = -1; if (on < 0) on = getenv("PS3_FS_STATS") ? 1 : 0;
+    if (!on) return;
+    static std::mutex m; std::lock_guard<std::mutex> g(m);
+    static double t0 = 0, busy[3], tmax[3], wmax[3]; static unsigned cnt[3][4]; static uint64_t bytes[3];
+    const double now = fs_now_ms(); if (t0 == 0) t0 = now;
+    const int c = fs_cat(fd);
+    cnt[c][kind]++; busy[c] += total_ms;
+    if (kind >= 2) bytes[c] += n;   /* drive traffic: writes and block fills (plain reads may be cache hits) */
+    else if (!(fd >= 0 && fd < FS_MAX && g_fd_fid[fd])) bytes[c] += n;
+    if (wait_ms > wmax[c]) wmax[c] = wait_ms;
+    if (total_ms > tmax[c]) tmax[c] = total_ms;
+    if (now - t0 >= 5000) {
+        static const char* nm[3] = { "disc", "hdd1", "other" };
+        fprintf(stderr, "[fs-stats] %.1f s:", (now - t0) / 1000.0);
+        for (int k = 0; k < 3; k++) if (cnt[k][0] + cnt[k][1] + cnt[k][2] + cnt[k][3])
+            fprintf(stderr, " %s r%u a%u w%u fill%u %.1f MB busy %.0f ms max %.1f wait %.1f;", nm[k],
+                    cnt[k][0], cnt[k][1], cnt[k][2], cnt[k][3], bytes[k] / 1048576.0, busy[k], tmax[k], wmax[k]);
+        fprintf(stderr, " cache hits %llu misses %llu ahead used %llu\n", (unsigned long long)g_bc_hits, (unsigned long long)g_bc_miss, (unsigned long long)g_bc_ahead_used);
+        memset(cnt, 0, sizeof cnt); memset(bytes, 0, sizeof bytes);
+        memset(busy, 0, sizeof busy); memset(tmax, 0, sizeof tmax); memset(wmax, 0, sizeof wmax); t0 = now;
+    }
+}
+/* ---- block cache for the disc and the FIOS cache (GitHub #23) ----
+ * FIOS reads its cache file (/dev_hdd1/.../cache.dat) in ~20 KB pieces: about 5000
+ * reads a second while a race loads and 500 a second while driving. On a local
+ * drive each is a few microseconds; with the game data and the install on a NAS each
+ * is a network round trip, and the race's streamed sound starved whenever the car
+ * moved into new track (sound fine when standing still).
+ * Reads of /dev_bdvd and /dev_hdd1 now go through a shared cache of 256 KB blocks:
+ * a miss reads the whole block in one request, the neighbouring small reads are then
+ * memory copies. Writes go to the file as before and drop the blocks they touch; a
+ * read that raced a write is not kept (per-file generation). Reads of 1 MB or more
+ * bypass it. PS3_FS_CACHE_MB=<n> sets the size (default 256), 0 turns it off. */
+static const uint64_t BC_BLOCK  = 256 * 1024;
+static const uint64_t BC_BYPASS = 1024 * 1024;
+struct bc_ent {
+    std::shared_ptr<std::vector<uint8_t>> data;
+    uint32_t len;
+    std::list<uint64_t>::iterator lru;
+    bool ahead;                                         /* read ahead, not used yet */
+};
+static std::mutex g_bc_lock;
+static std::unordered_map<uint64_t, bc_ent> g_bc_map;
+static std::list<uint64_t> g_bc_lru;                    /* front = most recent */
+static std::unordered_map<std::string, uint32_t> g_bc_ids;
+static std::vector<uint32_t> g_bc_gen;                  /* per file id */
+/* g_bc_paths (per file id: host path) is declared with fs_cat. */
+/* Read-ahead: a miss on block b queues the next blocks, and the first use of a
+ * read-ahead block queues the one after the window, so a streaming reader stays
+ * ahead. Workers read with their own handles, so their requests overlap each other
+ * and the game's (a NAS answers several at once). g_bc_busy: blocks being read; a
+ * reader that needs one waits for it instead of reading it again.
+ * PS3_FS_READAHEAD=<blocks> (default 8 = 2 MB, 0 off). */
+static std::unordered_set<uint64_t> g_bc_busy;
+static std::condition_variable g_bc_done;
+static std::condition_variable g_bc_work;
+struct bc_job { uint64_t key; uint32_t gen; };
+static std::deque<bc_job> g_bc_queue;
+static uint64_t bc_max_blocks(void)
+{
+    static int64_t n = -1;
+    if (n < 0) { const char* e = getenv("PS3_FS_CACHE_MB"); const int64_t mb = e ? atoll(e) : 256;
+                 n = mb > 0 ? (mb * 1024 * 1024) / (int64_t)BC_BLOCK : 0; }
+    return (uint64_t)n;
+}
+static inline uint64_t bc_key(uint32_t fid, uint64_t blk) { return ((uint64_t)fid << 40) | blk; }
+/* Drop the file's blocks in [off, off+n), or all of them when n == 0. Caller holds g_bc_lock. */
+static void bc_drop_locked(uint32_t fid, uint64_t off, uint64_t n)
+{
+    if (fid < g_bc_gen.size()) g_bc_gen[fid]++;
+    if (n == 0) {
+        for (auto it = g_bc_map.begin(); it != g_bc_map.end(); )
+            if ((uint32_t)(it->first >> 40) == fid) { g_bc_lru.erase(it->second.lru); it = g_bc_map.erase(it); }
+            else ++it;
+        return;
+    }
+    for (uint64_t b = off / BC_BLOCK; b <= (off + n - 1) / BC_BLOCK; b++) {
+        auto it = g_bc_map.find(bc_key(fid, b));
+        if (it != g_bc_map.end()) { g_bc_lru.erase(it->second.lru); g_bc_map.erase(it); }
+    }
+}
+/* Called from cellFsOpen with the host path: give the fd its file id (disc and hdd1
+ * only), and forget what a writing open may change. */
+static void bc_open(int fd, const char* gpath, const char* hpath, int writes)
+{
+    g_fd_fid[fd] = 0;
+    if (!bc_max_blocks()) return;
+    if (strncmp(gpath, "/dev_bdvd", 9) != 0 && strncmp(gpath, "/dev_hdd1", 9) != 0) return;
+    std::lock_guard<std::mutex> g(g_bc_lock);
+    auto it = g_bc_ids.find(hpath);
+    uint32_t fid;
+    if (it == g_bc_ids.end()) {
+        if (g_bc_gen.empty()) g_bc_gen.push_back(0);    /* id 0 = none */
+        if (g_bc_paths.empty()) g_bc_paths.push_back("");
+        fid = (uint32_t)g_bc_gen.size(); g_bc_gen.push_back(0); g_bc_paths.push_back(hpath);
+        g_bc_ids.emplace(hpath, fid);
+    } else fid = it->second;
+    if (writes) bc_drop_locked(fid, 0, 0);
+    g_fd_fid[fd] = fid;
+}
+static void bc_wrote(int fd, uint64_t off, uint64_t n)
+{
+    const uint32_t fid = (fd >= 0 && fd < FS_MAX) ? g_fd_fid[fd] : 0;
+    if (!fid || !n) return;
+    std::lock_guard<std::mutex> g(g_bc_lock);
+    bc_drop_locked(fid, off, n);
+}
+static int bc_ahead_blocks(void)
+{
+    static int n = -1;
+    if (n < 0) { const char* e = getenv("PS3_FS_READAHEAD"); n = e ? atoi(e) : 8; if (n < 0) n = 0; if (n > 64) n = 64; }
+    return n;
+}
+/* Insert a block read from the drive. Caller holds g_bc_lock. */
+static void bc_insert_locked(uint64_t key, std::shared_ptr<std::vector<uint8_t>> d, uint32_t len, bool ahead)
+{
+    if (g_bc_map.find(key) != g_bc_map.end()) return;
+    g_bc_lru.push_front(key);
+    g_bc_map[key] = bc_ent{ std::move(d), len, g_bc_lru.begin(), ahead };
+    while (g_bc_map.size() > bc_max_blocks()) { g_bc_map.erase(g_bc_lru.back()); g_bc_lru.pop_back(); }
+}
+static void bc_worker(void)
+{
+    std::unordered_map<uint32_t, FILE*> handles;        /* this worker's own, by file id */
+    for (;;) {
+        bc_job job; std::string path;
+        {
+            std::unique_lock<std::mutex> g(g_bc_lock);
+            g_bc_work.wait(g, [] { return !g_bc_queue.empty(); });
+            job = g_bc_queue.front(); g_bc_queue.pop_front();
+            const uint32_t fid = (uint32_t)(job.key >> 40);
+            if (g_bc_gen[fid] != job.gen) { g_bc_busy.erase(job.key); g_bc_done.notify_all(); continue; }
+            if (!handles.count(fid)) path = g_bc_paths[fid];
+        }
+        const uint32_t fid = (uint32_t)(job.key >> 40);
+        const uint64_t blk = job.key & ((1ull << 40) - 1);
+        FILE*& h = handles[fid];
+        if (!h && !path.empty()) h = fopen(path.c_str(), "rb");
+        auto d = std::make_shared<std::vector<uint8_t>>(BC_BLOCK);
+        uint32_t len = 0;
+        if (h) {
+            const double t0 = fs_now_ms();
+            if (FS_SEEK64(h, (int64_t)(blk * BC_BLOCK), SEEK_SET) == 0) {
+                fs_sim_latency(-1, (size_t)BC_BLOCK);
+                len = (uint32_t)fread(d->data(), 1, (size_t)BC_BLOCK, h);
+            }
+            clearerr(h);
+            fs_stat_io(-2 - (int)fid, 3, len, 0, fs_now_ms() - t0);
+        }
+        std::lock_guard<std::mutex> g(g_bc_lock);
+        if (len && g_bc_gen[fid] == job.gen) bc_insert_locked(job.key, d, len, true);
+        g_bc_busy.erase(job.key);
+        g_bc_done.notify_all();
+    }
+}
+/* Queue blocks [from, to) of a file for read-ahead. Caller holds g_bc_lock. */
+static void bc_ahead_locked(uint32_t fid, uint64_t from, uint64_t to)
+{
+    static bool started = false;
+    if (!started) {
+        started = true;
+        for (int i = 0; i < 4; i++) std::thread(bc_worker).detach();
+    }
+    for (uint64_t b = from; b < to; b++) {
+        const uint64_t key = bc_key(fid, b);
+        if (g_bc_map.count(key) || g_bc_busy.count(key)) continue;
+        g_bc_busy.insert(key);
+        g_bc_queue.push_back(bc_job{ key, g_bc_gen[fid] });
+    }
+    g_bc_work.notify_all();
+}
+/* Read n bytes at off through the cache. Returns the bytes read (short at end of file). */
+static size_t bc_read(int fd, FILE* f, uint64_t off, uint8_t* dst, uint64_t n)
+{
+    const uint32_t fid = g_fd_fid[fd];
+    const int ahead = bc_ahead_blocks();
+    size_t done = 0;
+    while (done < n) {
+        const uint64_t pos = off + done, blk = pos / BC_BLOCK, in = pos % BC_BLOCK;
+        const uint64_t key = bc_key(fid, blk);
+        std::shared_ptr<std::vector<uint8_t>> d;
+        uint32_t len = 0, g0 = 0;
+        {
+            std::unique_lock<std::mutex> g(g_bc_lock);
+            for (;;) {
+                auto it = g_bc_map.find(key);
+                if (it != g_bc_map.end()) {
+                    d = it->second.data; len = it->second.len;
+                    g_bc_lru.splice(g_bc_lru.begin(), g_bc_lru, it->second.lru);
+                    g_bc_hits++;
+                    if (it->second.ahead) {                 /* keep the window ahead of the reader */
+                        it->second.ahead = false; g_bc_ahead_used++;
+                        if (ahead) bc_ahead_locked(fid, blk + ahead, blk + ahead + 1);
+                    }
+                    break;
+                }
+                if (!g_bc_busy.count(key)) {
+                    g0 = g_bc_gen[fid]; g_bc_miss++;
+                    g_bc_busy.insert(key);
+                    break;
+                }
+                g_bc_done.wait(g);                          /* a worker is reading it */
+            }
+        }
+        if (!d) {
+            d = std::make_shared<std::vector<uint8_t>>(BC_BLOCK);
+            {
+                std::lock_guard<std::mutex> g(g_bc_lock);  /* ask for what follows while this one loads */
+                if (ahead) bc_ahead_locked(fid, blk + 1, blk + 1 + ahead);
+            }
+            const double t0 = fs_now_ms();
+            HOST_LOCKFILE(f);
+            const double t1 = fs_now_ms();
+            if (FS_SEEK64(f, (int64_t)(blk * BC_BLOCK), SEEK_SET) == 0) {
+                fs_sim_latency(fd, (size_t)BC_BLOCK);
+                len = (uint32_t)fread(d->data(), 1, (size_t)BC_BLOCK, f);
+            }
+            HOST_UNLOCKFILE(f);
+            fs_stat_io(fd, 3, len, t1 - t0, fs_now_ms() - t0);
+            std::lock_guard<std::mutex> g(g_bc_lock);
+            if (g_bc_gen[fid] == g0) bc_insert_locked(key, d, len, false);
+            g_bc_busy.erase(key);
+            g_bc_done.notify_all();
+        }
+        if (in >= len) break;
+        const size_t c = (size_t)std::min<uint64_t>(n - done, len - in);
+        memcpy(dst + done, d->data() + in, c);
+        done += c;
+        if (len < BC_BLOCK && in + c >= len) break;     /* end of file */
+    }
+    return done;
+}
+static inline int bc_use(int fd, uint64_t n)
+{
+    return fd >= 0 && fd < FS_MAX && g_fd_fid[fd] && n < BC_BYPASS;
+}
+
 /* ---- virtual files (mod loader) ----
  * A host module (src/mods) may serve a read-only open from memory or a
  * rebuilt image instead of the file on disk: ms2.psarc with mod files spliced
@@ -378,6 +663,9 @@ static void cellFsOpen(ppu_context* ctx)
     int fd = fd_alloc_file(f);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+    if (!(flags & CELL_FS_O_APPEND))   /* appends land at the end, not at the tracked position */
+        bc_open(fd, gpath, hpath, acc != CELL_FS_O_RDONLY || (flags & CELL_FS_O_TRUNC));
+    else g_fd_fid[fd] = 0;
     if (acc == CELL_FS_O_RDONLY && ppu_fs_vhooks.open) {
         uint64_t vsz = 0;
         if (void* vh = ppu_fs_vhooks.open(hpath, &vsz)) {
@@ -511,6 +799,7 @@ static void cellFsClose(ppu_context* ctx)
         std::lock_guard<std::mutex> hold(g_fd_lock);
         f = g_files[fd];
         vh = g_vf[fd]; __atomic_store_n(&g_vf[fd], (void*)nullptr, __ATOMIC_RELEASE);
+        g_fd_fid[fd] = 0;
         if (f) {
             if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
             __atomic_store_n(&g_files[fd], (FILE*)nullptr, __ATOMIC_RELEASE);
@@ -563,13 +852,21 @@ static void cellFsRead(ppu_context* ctx)
     long fpos_before = ftell(f);
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
+    const double fs_t0 = fs_now_ms();
     HOST_LOCKFILE(f);
+    const double fs_t1 = fs_now_ms();
     const int64_t rpos = g_fpos[fd];
-    FS_SEEK64(f, rpos, SEEK_SET);
-    size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
+    size_t n;
+    if (bc_use(fd, nbytes)) n = bc_read(fd, f, (uint64_t)rpos, vm_base + buf, nbytes);
+    else {
+        FS_SEEK64(f, rpos, SEEK_SET);
+        fs_sim_latency(fd, (size_t)nbytes);
+        n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
+    }
     g_fpos[fd] = rpos + (int64_t)n;
     g_fd_dir[fd] = 1;
     HOST_UNLOCKFILE(f);
+    fs_stat_io(fd, 0, n, fs_t1 - fs_t0, fs_now_ms() - fs_t0);
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
      * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -637,14 +934,20 @@ static void cellFsWrite(ppu_context* ctx)
     FILE* f = fd_file(fd);
     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
+    const double fs_t0 = fs_now_ms();
     HOST_LOCKFILE(f);
+    const double fs_t1 = fs_now_ms();
+    fs_sim_latency(fd, (size_t)nbytes);
     const int64_t wpos = g_fpos[fd];
     FS_SEEK64(f, wpos, SEEK_SET);
     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, f);
     { int64_t t = FS_TELL64(f);   /* O_APPEND writes land at the end */
       g_fpos[fd] = (t > wpos + (int64_t)n) ? t : wpos + (int64_t)n; }
     g_fd_dir[fd] = 2;
+    if (g_fd_fid[fd]) fflush(f);   /* read-ahead workers read through their own handles */
     HOST_UNLOCKFILE(f);
+    bc_wrote(fd, (uint64_t)wpos, n);
+    fs_stat_io(fd, 2, n, fs_t1 - fs_t0, fs_now_ms() - fs_t0);
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
     if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
@@ -1066,13 +1369,23 @@ static void cellFsAioRead(ppu_context* ctx)
          * could land between the two, and the next cellFsRead continued from
          * wherever the AIO stopped. Hold the stream lock across seek, read
          * and the seek back (stdio's own calls take the same lock). */
+        if (bc_use(fd, size)) {
+            n = bc_read(fd, f, offset, vm_base + buf, size);
+            err = CELL_OK;
+        } else {
+        const double fs_t0 = fs_now_ms();
         HOST_LOCKFILE(f);
+        const double fs_t1 = fs_now_ms();
         const int64_t pos = (int64_t)HOST_FTELL64(f);
-        if (HOST_FSEEK64(f, offset) == 0)
+        if (HOST_FSEEK64(f, offset) == 0) {
+            fs_sim_latency(fd, (size_t)size);
             n = fread(vm_base + buf, 1, (size_t)size, f);
+        }
         if (pos >= 0) HOST_FSEEK64(f, pos);
         HOST_UNLOCKFILE(f);
+        fs_stat_io(fd, 1, n, fs_t1 - fs_t0, fs_now_ms() - fs_t0);
         err = CELL_OK;
+        }
     }
     if (getenv("PS3_FSLOG"))
         fprintf(stderr, "[fs] aio read id=%d fd=%d off=%llu size=%llu -> %zu\n",
