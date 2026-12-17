@@ -47,6 +47,8 @@ extern "C" int host_env_install(void);   /* src/host_env.c: cached getenv */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <mutex>
+#include <unordered_map>
 
 #include "../ps3recomp/include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE present/pump spans */
 #include "../ps3recomp/runtime/platform/ps3_stdio.h"  /* ps3_stdio_init: log streams at start */
@@ -1408,6 +1410,84 @@ static DWORD WINAPI dbg_console(LPVOID param)
 }
 #endif
 
+/* ---- GitHub #11: water slows you down more at 60 fps (fix).
+ * The body water action (Havok buoyancy action, applyAction func_002F9DF0,
+ * called once per physics step for every vehicle) takes away about the same
+ * speed each step at low speed whatever the step length (measured, Kanaloa Bay,
+ * 20 cars: ~0.20 m/s per step at both 30 and 60 fps), so 60 fps steps it twice
+ * as often and the cars brake harder in water: 2x at 20-40 km/h, 1.1-1.5x
+ * faster. The game was
+ * tuned at 30 Hz steps. With steps shorter than that, this one action is run
+ * at the 30 Hz rhythm: it is skipped until the steps add up to 1/30 s, then
+ * run once with that sum as its step length (a copy of the step info on the
+ * guest stack, so the shared one is untouched). The rest of the physics keeps
+ * its own steps. 30 fps (1/30 s steps) is unchanged. MS_WATER_FIX=0: off. */
+extern "C" void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+static void (*g_water_body_inner)(ppu_context*) = func_002F9DF0;
+static bool g_water_fix_on, g_water_fix_w;
+static std::mutex g_water_fix_lock;
+static std::unordered_map<uint32_t, float> g_water_fix_acc;          /* action -> step time not yet given to it */
+static float ms_gf32(uint32_t ea) { const uint32_t b = vm_read32(ea); float f; memcpy(&f, &b, 4); return f; }
+static void ms_water_body_fix(ppu_context* ctx)
+{
+    const uint32_t act = (uint32_t)ctx->gpr[3], si = (uint32_t)ctx->gpr[4];
+    const float kStep = 1.0f / 30.0f, dt = ms_gf32(si + 0x20u);
+    if (!(dt > 0.0f) || dt >= kStep * 0.95f) {          /* 30 fps or slower: as the game was made */
+        g_water_body_inner(ctx);
+        while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+        return;
+    }
+    float sum;
+    {
+        std::lock_guard<std::mutex> lk(g_water_fix_lock);
+        if (g_water_fix_acc.size() > 4096) g_water_fix_acc.clear();   /* actions of old races */
+        float& a = g_water_fix_acc[act];
+        a += dt;
+        if (a < kStep * 0.95f) return;                  /* not this step */
+        sum = a < 2.0f * kStep ? a : 2.0f * kStep;
+        a = 0.0f;
+    }
+    /* The step info with the summed step length, on the guest stack above the
+     * callee's frame (its back chain and LR save stay below the copy). */
+    const uint64_t sp = ctx->gpr[1];
+    ctx->gpr[1] = sp - 0x180u;
+    const uint32_t copy = (uint32_t)ctx->gpr[1] + 0x100u;
+    for (uint32_t i = 0; i < 0x40u; i += 4) vm_write32(copy + i, vm_read32(si + i));
+    uint32_t b; memcpy(&b, &sum, 4); vm_write32(copy + 0x20u, b);
+    ctx->gpr[4] = copy;
+    g_water_body_inner(ctx);
+    while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+    ctx->gpr[1] = sp;
+}
+/* The wheel water action (func_002F87C8) writes each wheel's water drag to
+ * wheel +0x210 every step, and the wheel code spends it per step: measured at
+ * 60 fps it was still ~80% of the 30 fps value per step, so wheels in water
+ * braked ~1.6x as hard per second. Scaled here by the step's share of 1/30 s.
+ * MS_WATER_FIX_W=0: off. */
+static void (*g_water_wheel_inner)(ppu_context*) = func_002F87C8;
+static void ms_water_wheel_fix(ppu_context* ctx)
+{
+    const uint32_t act = (uint32_t)ctx->gpr[3], si = (uint32_t)ctx->gpr[4];
+    const float kStep = 1.0f / 30.0f, dt = ms_gf32(si + 0x20u);
+    g_water_wheel_inner(ctx);
+    while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+    if (!(dt > 0.0f) || dt >= kStep * 0.95f) return;
+    const uint32_t wheel = vm_read32(act + 0x18u);
+    if (wheel < 0x10000u || wheel >= 0xF0000000u) return;
+    const float d = ms_gf32(wheel + 0x210u) * (dt / kStep);
+    uint32_t b; memcpy(&b, &d, 4); vm_write32(wheel + 0x210u, b);
+}
+static void ms_water_fix_init(void)
+{
+    const char* e = getenv("MS_WATER_FIX");
+    if (e && e[0] == '0') { fprintf(stderr, "[water] 60 fps water drag fix off (MS_WATER_FIX=0)\n"); return; }
+    g_water_fix_on = true;
+    ppu_register_function(0x002F9DF0u, ms_water_body_fix);
+    const char* w = getenv("MS_WATER_FIX_W");
+    if (!(w && w[0] == '0')) { g_water_fix_w = true; ppu_register_function(0x002F87C8u, ms_water_wheel_fix); }
+}
+
 int main(int argc, char** argv)
 {
     host_env_install();
@@ -1887,6 +1967,7 @@ int main(int argc, char** argv)
     cellPad_host_in_race = ms_in_race;     /* W/S also drive on race screens (#19) */
 #endif
     settings_menu_init();    /* PCIFIC entry in the game's Options */
+    ms_water_fix_init();     /* GitHub #11: water drag at 60 fps */
 #ifdef _WIN32
     if (getenv("MS_UI_LOG")) CreateThread(NULL, 0, ms_ui_log_thread, NULL, 0, NULL);
 #endif

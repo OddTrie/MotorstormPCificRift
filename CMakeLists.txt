@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MotorStormPR
-    VERSION 0.1.12
+    VERSION 0.1.13
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )

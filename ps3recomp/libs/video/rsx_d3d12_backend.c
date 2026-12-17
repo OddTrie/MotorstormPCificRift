@@ -10044,7 +10044,8 @@ static void render_frame_impl(void)
             { static int pr = -1;
               if (pr < 0) { const char* e = getenv("SCREEN_PREFER_RT"); pr = e ? atoi(e) : 1; }
               if (pr && dr->tex[_u].set && dr->tex[_u].w == s_d3d.width &&
-                  dr->tex[_u].h == s_d3d.height) {
+                  dr->tex[_u].h == s_d3d.height &&
+                  ((dr->tex[_u].fmt & 0x9F) < 0x86 || (dr->tex[_u].fmt & 0x9F) > 0x88)) {   /* DXT: never an RT (#27) */
                   int rt = off_rt_find(dr->tex[_u].raw);
                   if (rt >= 0) {
                       dr->tex_rt[_u] = rt;
@@ -10098,8 +10099,20 @@ static void render_frame_impl(void)
             }
             if (dr->tex[_u].set) {
                 double _x3 = perf_on() ? perf_now() : 0.0;
-                int rt = off_rt_find(dr->tex[_u].raw);
+                /* A DXT texture is never an RT (RSX cannot render into one):
+                 * the game has reused that RT's memory for a new texture. The
+                 * loading screen's icon atlas lands where the menu video's RT
+                 * was; binding the stale RT showed a slice of the old video
+                 * in place of the icon (GitHub #27). */
+                const u32 _xf = dr->tex[_u].fmt & 0x9F;
+                int rt = (_xf >= 0x86 && _xf <= 0x88) ? -1 : off_rt_find(dr->tex[_u].raw);
                 if (perf_on()) s_perf_x[3] += perf_now() - _x3;
+                if (rt < 0 && _xf >= 0x86 && _xf <= 0x88) {
+                    static int _n = 0;
+                    if (PS3_LOG_FIRST(_n, 16) && off_rt_find(dr->tex[_u].raw) >= 0)
+                        fprintf(stderr, "[RTDXT] DXT texture 0x%08X %ux%u at a live RT: uploaded, not the RT (fp=0x%X unit %d)%c",
+                                dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, dr->fp_addr, _u, 10);
+                }
                 if (rt >= 0) {
                     dr->tex_rt[_u] = rt;
                     srv_write(wslot, s_d3d.off_rt[rt].res, (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi,

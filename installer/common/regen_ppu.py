@@ -3,7 +3,7 @@ decrypted EBOOT.elf. Nothing lifted from the game ships with the installer.
 
   1. Lift with ppu_lifter.py (functions/imports JSON ship; they hold addresses only).
   2. Generate the HLE NID table with gen_hle_nids.py.
-  3. Re-apply the port's five hand edits (inline helpers, 60 fps ring gate, lock diag, Options entry,
+  3. Re-apply the port's hand edits (inline helpers, FASTMEM paths, 60 fps ring gate, lock diag, Options entry,
      driving-control getters).
   4. Check every file against ppu_hashes.json.
 
@@ -57,8 +57,64 @@ def patch_header(s):
     anchor = "typedef struct ppu_mm {"
     i = s.index(anchor)
     s = s[:i] + AI_BLOCK + s[i:]
-    return re.sub(r"(?m)^static inline (?=\w+\s+vm_(?:mm_in|mm_ok|mm_st_ok|(?:read|write)(?:8|16|32|64)_(?:mm|inl))\s*\()",
+    s = re.sub(r"(?m)^static inline (?=\w+\s+vm_(?:mm_in|mm_ok|mm_st_ok|(?:read|write)(?:8|16|32|64)_(?:mm|inl))\s*\()",
                   "PPU_AI ", s)
+    return patch_fastmem(s)
+
+FASTMEM_BLOCK = (
+    "/* PORT_PPU_FASTMEM (Windows x64 builds, CMake): no range check. The host\n"
+    " * reserves the whole 32-bit space and commits it on first touch. The first\n"
+    " * page is read-only and the commit handler in main.cpp drops a store into it,\n"
+    " * as vm_write* did, and a raw SPU (0xE0000000+ registers) refuses to start.\n"
+    " * The gcm poll word keeps its compare, and the SPU-reserved line test stays.\n"
+    " * x86 loads any alignment in one instruction, so the aligned/unaligned split\n"
+    " * goes too. */\n"
+    "#if defined(PORT_PPU_FASTMEM) && (defined(__x86_64__) || defined(_M_X64))\n"
+    "#define PPU_FASTMEM 1\n"
+    "#else\n"
+    "#define PPU_FASTMEM 0\n"
+    "#endif\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" unsigned char g_spu_coh_bitmap[];   /* spu_coherency.c */\n"
+    "#else\n"
+    "extern unsigned char g_spu_coh_bitmap[];\n"
+    "#endif\n")
+
+FASTMEM_ST_OK = (
+    "#if PPU_FASTMEM\n"
+    "    /* The reserved-line bitmap as little-endian 32-bit words, the same bits. */\n"
+    "    (void)m; (void)n;\n"
+    "    { const uint32_t line = ea >> 7;\n"
+    "      uint32_t w; memcpy(&w, g_spu_coh_bitmap + ((line >> 5) << 2), 4);\n"
+    "      return !((w >> (line & 31)) & 1u); }\n"
+    "#endif\n")
+
+def fm_fn(head, body):
+    return (head, head + "#if PPU_FASTMEM\n" + body + "#endif\n")
+
+def patch_fastmem(s):
+    ea = "    const uint32_t ea = (uint32_t)a;\n"
+    def rd(bits):
+        return fm_fn(f"PPU_AI uint{bits}_t vm_read{bits}_mm(const ppu_mm* m, uint64_t a)\n{{\n" + ea,
+                     f"    return __builtin_bswap{bits}(__atomic_load_n((const uint{bits}_t*)(m->vb + ea), __ATOMIC_RELAXED));\n")
+    def wr(bits):
+        return fm_fn(f"PPU_AI void vm_write{bits}_mm(const ppu_mm* m, uint64_t a, uint{bits}_t v)\n{{\n" + ea,
+                     f"    if (__builtin_expect(vm_mm_st_ok(m, ea, {bits // 8}), 1)) {{\n"
+                     f"        __atomic_store_n((uint{bits}_t*)(m->vb + ea), __builtin_bswap{bits}(v), __ATOMIC_RELAXED); return; }}\n"
+                     f"    vm_write{bits}(a, v); return;\n")
+    ok = "PPU_AI int vm_mm_ok(const ppu_mm* m, uint32_t ea, uint32_t n)\n{\n"
+    st = "PPU_AI int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)\n{\n"
+    edits = [(ok, FASTMEM_BLOCK + ok + "#if PPU_FASTMEM\n    (void)m; (void)ea; (void)n; return 1;\n#endif\n"),
+             (st, st + FASTMEM_ST_OK),
+             rd(16), rd(64),
+             fm_fn("PPU_AI uint32_t vm_read32_mm(const ppu_mm* m, uint64_t a)\n{\n" + ea,
+                   "    if (__builtin_expect(ea != m->poll, 1))\n"
+                   "        return __builtin_bswap32(__atomic_load_n((const uint32_t*)(m->vb + ea), __ATOMIC_RELAXED));\n"
+                   "    return vm_read32(a);\n"),
+             wr(16), wr(32), wr(64)]
+    for old, new in edits:
+        s = once(s, old, new)
+    return s
 
 def patch_ring(s):
     s = once(s, "void func_0039E60C(ppu_context* ctx) {\n    PPU_MM_SNAP\n",

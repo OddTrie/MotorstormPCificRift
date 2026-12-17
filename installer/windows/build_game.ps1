@@ -344,7 +344,7 @@ if ($LASTEXITCODE) {
     $pgo = "-DPORT_PROFILE_MODE=OFF"
 } else { $pgo = "-DPORT_PROFILE_MODE=USE `"-DPORT_PROFILE_DATA=$prof`"" }
 $cfg ="-S `"$Root`" -B `"$b`" -G Ninja -DCMAKE_BUILD_TYPE=Port -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl " +
-       "-DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_SPU_AVX2=$opt -DPORT_PPU_FMA=$opt -DPORT_PPU_VMX_FMA4=$opt -DPORT_THINLTO_SPU=ON -DPORT_SPU_NATIVE_RZ=$opt " +
+       "-DPORT_ENABLE_SPU=ON -DPORT_ENABLE_EOS=ON -DPORT_PPU_FASTMEM=ON -DPORT_SPU_AVX2=$opt -DPORT_PPU_FMA=$opt -DPORT_PPU_VMX_FMA4=$opt -DPORT_THINLTO_SPU=ON -DPORT_SPU_NATIVE_RZ=$opt " +
        "-DPORT_SPU_ASSUME_RZ=$opt -DPORT_SPU_HASWELL_TUNE=$opt $pgo"
 # PORT_APP_RC=ON every time: a folder an earlier fallback (below) left without the icon gets it back.
 cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake $cfg -DPORT_APP_RC=ON > `"$work\configure.log`" 2>&1"

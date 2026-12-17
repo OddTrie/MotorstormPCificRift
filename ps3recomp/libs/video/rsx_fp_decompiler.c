@@ -1004,6 +1004,24 @@ static int rsx_fp_decompile_internal(
         decode_src(w2, w2 & FP_SRC1_ABS, &s1);
         decode_src(w3, 0,                &s2);
 
+        /* A plain MOV of a register onto itself (Cg's delay-slot filler, e.g.
+         * r4.zw = r4.zw) changes nothing: emit no code and no alias
+         * conversion. Emitted, it passed packed fp16 pairs through a float
+         * move, and a pair whose high half is 0 is an fp32 denormal the GPU
+         * flushes: Rain God Spires' ground (fp 049C3941) lost h9.z, its
+         * albedo blue, and turned yellow. RPCS3 skips these too. */
+        int self_mov = 0;
+        if (opcode == OP_MOV && !is_branch && is_uncond && !set_cond &&
+            !(w0 & (FP_OUT_NONE | FP_OUT_SAT)) && ((w0 >> 22) & 3u) == 0 &&
+            s0.type == FP_REG_TYPE_TEMP && !s0.negate && !s0.abs &&
+            s0.index == ((w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT) &&
+            s0.half == ((w0 & FP_OUT_HALF) ? 1 : 0)) {
+            static const char cc4[4] = {'x','y','z','w'};
+            self_mov = 1;
+            for (int i = 0; i < 4; i++)
+                if (((w0 >> (FP_OUT_MASK_SHIFT + i)) & 1u) && s0.swz[i] != cc4[i]) self_mov = 0;
+        }
+
         /* Inline constant: any CONST source pulls the next 16 bytes as a
          * float4 literal and advances past it. */
         float k[4] = {0,0,0,0};
@@ -1040,7 +1058,7 @@ static int rsx_fp_decompile_internal(
         /* Register aliasing: bring every temp this instruction reads, and
          * the destination it partly or conditionally overwrites, up to date
          * in the view it uses. */
-        if (alias_on && !is_branch) {
+        if (alias_on && !is_branch && !self_mov) {
             if (s0.type == FP_REG_TYPE_TEMP) fp_alias_sync(&o, alias_st, s0.half, s0.index);
             if (s1.type == FP_REG_TYPE_TEMP) fp_alias_sync(&o, alias_st, s1.half, s1.index);
             if (s2.type == FP_REG_TYPE_TEMP) fp_alias_sync(&o, alias_st, s2.half, s2.index);
@@ -1335,7 +1353,7 @@ static int rsx_fp_decompile_internal(
 
         int has_dest = !(w0 & FP_OUT_NONE);
         if (dbg_here && handled && !dbg_done) dbg_count++;
-        if (handled && (has_dest || set_cond)) {
+        if (handled && (has_dest || set_cond) && !self_mov) {
             u32 dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT;
             int dst_half = (w0 & FP_OUT_HALF) ? 1 : 0;
             const char* reg = dst_half ? "h" : "r";

@@ -66,7 +66,7 @@ struct Setting {
     bool live;
     int value, booted;
 };
-enum { S_FPS, S_RES, S_FULL, S_SHADOWS, S_EFFECTS, S_DETAIL, S_BLUR, S_DEBRIS, S_VOL, S_O3, S_LOGO, S_COUNT };
+enum { S_FPS, S_RES, S_FULL, S_SHADOWS, S_EFFECTS, S_DETAIL, S_BLUR, S_DEBRIS, S_SHAKE, S_ZOOM, S_VOL, S_O3, S_LOGO, S_COUNT };
 static Setting g_set[S_COUNT] = {
     { "fps", "Frame rate", "30 is the original speed. 60 is optional and not steady yet.", 30, 60, 30, 30, false, 0, 0 },
     { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 1, 4, 1, 1, false, 0, 0 },
@@ -77,6 +77,9 @@ static Setting g_set[S_COUNT] = {
     { "gfx_detail", "Detail distance", "How far objects keep their detail. Ultra needs a fast CPU.", 0, 3, 1, 2, false, 0, 0 },
     { "gfx_motion_blur", "Motion blur", "Blur at high speed.", 0, 1, 1, 1, false, 0, 0 },
     { "gfx_debris", "Debris", "Flying wreckage from crashes.", 0, 1, 1, 1, false, 0, 0 },
+    /* Camera: read by the mod loader at boot (src/mods/mod_loader.cpp, cam_*). On is the game's own. */
+    { "cam_shake", "Camera shake", "The chase camera shakes at speed, most of all when boosting.", 0, 1, 1, 1, false, 0, 0 },
+    { "cam_zoom", "Camera zoom", "The view widens as you speed up or boost. Off holds it wide.", 0, 1, 1, 1, false, 0, 0 },
     { "volume", "Volume", "Volume of the whole game. Music and effects are under Audio.", 0, 100, 5, 100, true, 0, 0 },
     { "fxc_o3", "Faster shaders", "Takes longer to prepare shaders the first time they are used.", 0, 1, 1, 1, false, 0, 0 },
     { "recomp_logo", "PCific logo", "Shows the PCific logo when the game starts.", 0, 1, 1, 1, false, 0, 0 },
@@ -1132,7 +1135,7 @@ extern "C" void settings_menu_init()
     }
     static const char* const env[S_COUNT] = { "MOTORSTORM_FPS", "RSX_RES_SCALE", "PS3_FULLSCREEN",
                                               "MS_GFX_SHADOWS", "MS_GFX_EFFECTS", "MS_GFX_DETAIL",
-                                              "MS_GFX_MOTION_BLUR", "MS_GFX_DEBRIS",
+                                              "MS_GFX_MOTION_BLUR", "MS_GFX_DEBRIS", "MS_CAM_SHAKE", "MS_CAM_ZOOM",
                                               "PS3_VOLUME", "FXC_O3", "MS_RECOMP_LOGO" };
     for (int i = 0; i < S_COUNT; i++) {
         Setting& s = g_set[i];

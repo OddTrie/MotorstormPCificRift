@@ -17,6 +17,9 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <uxtheme.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <cstdint>
 
 #include <algorithm>
 #include <map>
@@ -30,6 +33,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "ole32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using std::string;
@@ -322,13 +327,17 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS, ID_TAB0, ID_TAB1, ID_TAB2,
     TIMER_WATCH = 1,
     WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
 };
 static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name, g_lang;
 static HWND g_btn[5];
 static void load_settings(); static void wheel_env();
+static bool backup_save(const wchar_t* why);   /* saves.inc */
+static void saves_refresh();
+enum { PAGE_GAME, PAGE_MODS, PAGE_SAVES, N_PAGES };   /* the launcher's tabs */
+static int g_page_build = -1, g_page = PAGE_GAME;
 static bool name_ok(const wstring& s);
 static HFONT g_font, g_bold, g_big;
 /* Pacific Rift look: volcanic night background, ash text, lava orange accents. */
@@ -343,7 +352,8 @@ static std::vector<std::pair<int, int>> g_cheat_rows;    /* list row -> (mod, ch
 
 static int S(int v) { return (int)(v * g_scale + 0.5); }
 static const int BAN = 104;
-static const int H = 746;                 /* client height below the banner (unscaled px) */               /* banner strip above the controls (unscaled px) */
+static const int WID = 640;                /* client width (unscaled px) */
+static const int H = 584;                 /* client height below the banner (unscaled px) */
 
 /* launcher.ini language: tools/play60.ps1 and installer/linux/launch.sh pass it
    to the game as PS3_LANG. Automatic is the system language, which under
@@ -451,6 +461,7 @@ static void update_buttons()
     EnableWindow(g_play, idle);
     EnableWindow(g_build_game, idle);
     SetWindowTextW(g_play, g_game_running ? L"Running" : g_launching ? L"Starting..." : L"Play");
+    if (g_page == PAGE_SAVES) saves_refresh();
 }
 
 static void save_or_warn()
@@ -820,10 +831,13 @@ static void play()
     post_log(L"\r\n== Starting the game on " + display + L", " + std::to_wstring(fps) + L" FPS, volume " + std::to_wstring(vol) + L"%, resolution " +
              std::to_wstring(res) + L"x" + (o3 ? L", faster shaders" : L"") + (fs ? L", fullscreen" : L"") + L"\r\n");
     if (fps == 60) post_log(wstring(L"   ") + FPS60_WARN + L"\r\n");
+    if (!backup_save(L"before Play")) post_log(L"   Could not back up the save (save-backups folder).\r\n");
     g_launching = true; update_buttons();
     set_status(L"Starting the game...");
     CloseHandle(CreateThread(nullptr, 0, launch_thread, new wstring(cmd), 0, nullptr));
 }
+
+#include "saves.inc"
 
 /* ---------------------------------------------------------------- window */
 static BOOL CALLBACK monitor_proc(HMONITOR h, HDC, LPRECT, LPARAM)
@@ -858,12 +872,31 @@ static void fill_monitors()
     SendMessageW(g_monitor, CB_SETCURSEL, sel >= 0 ? sel : primary, 0);
 }
 
+/* Pages: the controls made while g_page_build is 0-2 belong to that page and are shown only
+ * while it is open; the banner, tabs, log and Play bar (g_page_build -1) are always shown. */
+static std::vector<HWND> g_page_ctl[N_PAGES];
+static HWND g_tab[N_PAGES];
+static std::set<HWND> g_dim;              /* hint text, drawn dim */
+
 static HWND ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0)
 {
-    HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y + g_top), S(w), S(h), g_wnd,
-                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | style | (g_page_build < 0 || g_page_build == g_page ? WS_VISIBLE : 0),
+                             S(x), S(y + g_top), S(w), S(h), g_wnd, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
     if (!wcscmp(cls, L"BUTTON") && ((style & 0xF) == BS_GROUPBOX || (style & 0xF) == BS_AUTOCHECKBOX)) SetWindowTheme(c, L"", L"");
+    if (g_page_build >= 0) g_page_ctl[g_page_build].push_back(c);
+    return c;
+}
+static HWND group(const wchar_t* t, int x, int y, int w, int h)
+{
+    HWND g = ctl(L"BUTTON", t, BS_GROUPBOX, x, y, w, h, 0);
+    SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    return g;
+}
+static HWND hint(const wchar_t* t, int x, int y, int w, int h = 20)
+{
+    HWND c = ctl(L"STATIC", t, SS_LEFT | SS_NOPREFIX, x, y, w, h, 0);
+    g_dim.insert(c);
     return c;
 }
 
@@ -873,67 +906,117 @@ static void column(HWND lv, int i, const wchar_t* t, int w)
     ListView_InsertColumn(lv, i, &c);
 }
 
+static void show_page(int p)
+{
+    g_page = p;
+    for (int i = 0; i < N_PAGES; i++)
+        for (HWND c : g_page_ctl[i]) ShowWindow(c, i == p ? SW_SHOW : SW_HIDE);
+    for (HWND t : g_tab) InvalidateRect(t, nullptr, TRUE);
+    if (p == PAGE_SAVES) saves_refresh();
+    ini_set(L"launcher_page", std::to_wstring(p));
+}
+
 static void create_controls()
 {
     HWND g;
     g_top = 0;
-    g = ctl(L"BUTTON", L"Join our Discord", BS_PUSHBUTTON | WS_TABSTOP, 620, 34, 140, 34, ID_DISCORD);
+    g = ctl(L"BUTTON", L"Join our Discord", BS_PUSHBUTTON | WS_TABSTOP, 480, 34, 140, 34, ID_DISCORD);
     SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
     g_top = BAN;
-    g = ctl(L"BUTTON", L"Garage: mods", BS_GROUPBOX, 10, 6, 760, 352, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
-    g_mods_lv = ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, 22, 28, 620, 196, ID_MODS);
-    ListView_SetExtendedListViewStyle(g_mods_lv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    column(g_mods_lv, 0, L"Mod", 230); column(g_mods_lv, 1, L"Version", 60); column(g_mods_lv, 2, L"Status", 310);
-    const wchar_t* names[5] = {L"Move up", L"Move down", L"Build", L"Build all needed", L"Open mods folder"};
-    for (int i = 0; i < 5; i++) g_btn[i] = ctl(L"BUTTON", names[i], BS_PUSHBUTTON | WS_TABSTOP, 652, 28 + i * 34 + (i >= 2 ? 10 : 0) + (i >= 4 ? 10 : 0), 108, 28, ID_UP + i);
-    g_desc = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 230, 738, 36, ID_DESC);
-    g_log = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 22, 270, 738, 78, ID_LOG);
-    SendMessageW(g_log, EM_SETLIMITTEXT, 0, 0);
+    g_page = std::clamp(_wtoi(ini_get(L"launcher_page", L"0").c_str()), 0, N_PAGES - 1);
+    const wchar_t* tabs[N_PAGES] = {L"Game", L"Mods and cheats", L"Saves"};
+    for (int i = 0; i < N_PAGES; i++) {
+        g_tab[i] = ctl(L"BUTTON", tabs[i], BS_OWNERDRAW | WS_TABSTOP, 10 + i * 206, 4, 202, 32, ID_TAB0 + i);
+        SendMessageW(g_tab[i], WM_SETFONT, (WPARAM)g_bold, TRUE);
+    }
 
-    g = ctl(L"BUTTON", L"Cheats", BS_GROUPBOX, 10, 364, 760, 148, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
-    g_cheats_lv = ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, 22, 386, 738, 92, ID_CHEATS);
-    ListView_SetExtendedListViewStyle(g_cheats_lv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    column(g_cheats_lv, 0, L"Cheat", 300); column(g_cheats_lv, 1, L"From mod", 400);
-    g_cheat_desc = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 484, 738, 20, ID_CHEAT_DESC);
-
-    g = ctl(L"BUTTON", L"Screen and sound", BS_GROUPBOX, 10, 518, 760, 98, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
-    ctl(L"STATIC", L"Screen", SS_LEFT, 22, 545, 44, 20, 0);
-    g_monitor = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 68, 541, 250, 200, ID_MONITOR);
-    ctl(L"STATIC", L"Frame rate", SS_LEFT, 334, 545, 64, 20, 0);
-    g_fps = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 400, 541, 130, 100, ID_FPS);
-    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"60 (experimental)");
-    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"30 (stable)");
-    g_volume_txt = ctl(L"STATIC", L"", SS_LEFT, 546, 545, 84, 20, ID_VOLUME_TXT);
-    g_volume = ctl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 630, 540, 134, 28, ID_VOLUME);
-    SendMessageW(g_volume, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    SendMessageW(g_volume, TBM_SETPAGESIZE, 0, 10);
-    ctl(L"STATIC", L"Language", SS_LEFT, 22, 579, 60, 20, 0);
-    g_lang = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 88, 575, 230, 300, ID_LANG);
-    for (const LangRow& l : kLang) SendMessageW(g_lang, CB_ADDSTRING, 0, (LPARAM)l.label);
-    ctl(L"STATIC", L"Menus, subtitles and voices. Your disc has to include the language.", SS_LEFT | SS_NOPREFIX, 334, 579, 426, 20, 0);
-
-    g = ctl(L"BUTTON", L"Graphics and build", BS_GROUPBOX, 10, 622, 760, 64, 0); SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
-    ctl(L"STATIC", L"Resolution", SS_LEFT, 22, 649, 64, 20, 0);
-    g_res = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 88, 645, 200, 120, ID_RES);
+    /* ---- Game */
+    g_page_build = PAGE_GAME;
+    group(L"Display", 10, 44, 620, 128);
+    ctl(L"STATIC", L"Screen", SS_LEFT, 22, 70, 64, 20, 0);
+    g_monitor = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 92, 66, 250, 200, ID_MONITOR);
+    g_fullscreen = ctl(L"BUTTON", L"Fullscreen", BS_AUTOCHECKBOX | WS_TABSTOP, 362, 68, 100, 22, ID_FULLSCREEN);
+    ctl(L"STATIC", L"Resolution", SS_LEFT, 22, 104, 64, 20, 0);
+    g_res = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 92, 100, 250, 120, ID_RES);
     for (const wchar_t* t : {L"1x  1280 x 720 (native 720p)", L"2x  2560 x 1440 (1440p)", L"3x  3840 x 2160 (4K)", L"4x  5120 x 2880 (5K)"})
         SendMessageW(g_res, CB_ADDSTRING, 0, (LPARAM)t);
-    g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 296, 646, 104, 22, ID_FXC);
-    g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 402, 646, 84, 22, ID_LOGO);
-    g_fullscreen = ctl(L"BUTTON", L"Fullscreen", BS_AUTOCHECKBOX | WS_TABSTOP, 488, 646, 80, 22, ID_FULLSCREEN);
-    g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 572, 643, 82, 28, ID_BUILD_GAME);
-    g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 660, 643, 100, 28, ID_LAST_LOG);
+    ctl(L"STATIC", L"Frame rate", SS_LEFT, 362, 104, 64, 20, 0);
+    g_fps = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 430, 100, 188, 100, ID_FPS);
+    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"60 (experimental)");
+    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"30 (stable)");
+    ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 22, 134, 110, 28, ID_GFX);
+    hint(L"Shadows, effects, detail and camera.", 142, 140, 400);
 
-    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 706, 200, 22, ID_STATUS);
-    ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 218, 701, 80, 28, ID_GFX);
-    ctl(L"BUTTON", L"Controls...", BS_PUSHBUTTON | WS_TABSTOP, 304, 701, 80, 28, ID_KEYS);
-    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 390, 701, 70, 28, ID_WHEEL);
-    ctl(L"STATIC", L"Player name", SS_LEFT, 466, 707, 72, 20, 0);
-    g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 538, 703, 96, 26, ID_NAME);
+    group(L"Sound and language", 10, 178, 620, 96);
+    g_volume_txt = ctl(L"STATIC", L"", SS_LEFT, 22, 204, 84, 20, ID_VOLUME_TXT);
+    g_volume = ctl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 104, 199, 238, 28, ID_VOLUME);
+    SendMessageW(g_volume, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_volume, TBM_SETPAGESIZE, 0, 10);
+    ctl(L"STATIC", L"Language", SS_LEFT, 362, 204, 64, 20, 0);
+    g_lang = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 430, 200, 188, 300, ID_LANG);
+    for (const LangRow& l : kLang) SendMessageW(g_lang, CB_ADDSTRING, 0, (LPARAM)l.label);
+    hint(L"Menus, subtitles and voices. Your disc has to include the language.", 362, 232, 256, 36);
+
+    group(L"Player and controls", 10, 280, 620, 64);
+    ctl(L"STATIC", L"Player name", SS_LEFT, 22, 306, 72, 20, 0);
+    g_name = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER, 100, 302, 160, 26, ID_NAME);
     SendMessageW(g_name, EM_SETLIMITTEXT, 16, 0);
     SendMessageW(g_name, EM_SETCUEBANNER, TRUE, (LPARAM)L"your user name");
-    g_play = ctl(L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, 640, 698, 130, 38, ID_PLAY);
+    ctl(L"BUTTON", L"Controls...", BS_PUSHBUTTON | WS_TABSTOP, 362, 301, 100, 28, ID_KEYS);
+    ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 470, 301, 90, 28, ID_WHEEL);
+
+    group(L"Advanced", 10, 350, 620, 66);
+    g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 22, 376, 120, 22, ID_FXC);
+    g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 150, 376, 100, 22, ID_LOGO);
+    g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 400, 373, 100, 28, ID_BUILD_GAME);
+    g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 508, 373, 110, 28, ID_LAST_LOG);
+
+    /* ---- Mods and cheats */
+    g_page_build = PAGE_MODS;
+    group(L"Mods", 10, 44, 620, 234);
+    g_mods_lv = ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, 22, 66, 480, 160, ID_MODS);
+    ListView_SetExtendedListViewStyle(g_mods_lv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    column(g_mods_lv, 0, L"Mod", 180); column(g_mods_lv, 1, L"Version", 54); column(g_mods_lv, 2, L"Status", 220);
+    const wchar_t* names[5] = {L"Move up", L"Move down", L"Build", L"Build all needed", L"Open mods folder"};
+    const int by[5] = {66, 98, 136, 168, 236};
+    for (int i = 0; i < 5; i++) g_btn[i] = ctl(L"BUTTON", names[i], BS_PUSHBUTTON | WS_TABSTOP, 512, by[i], 106, 28, ID_UP + i);
+    g_desc = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 232, 480, 38, ID_DESC);
+    g_dim.insert(g_desc);
+
+    group(L"Cheats", 10, 284, 620, 132);
+    g_cheats_lv = ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, 22, 306, 596, 80, ID_CHEATS);
+    ListView_SetExtendedListViewStyle(g_cheats_lv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    column(g_cheats_lv, 0, L"Cheat", 260); column(g_cheats_lv, 1, L"From mod", 300);
+    g_cheat_desc = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 22, 392, 596, 20, ID_CHEAT_DESC);
+    g_dim.insert(g_cheat_desc);
+
+    /* ---- Saves */
+    g_page_build = PAGE_SAVES;
+    group(L"Your save", 10, 44, 620, 136);
+    g_sv_info = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 68, 596, 20, 0);
+    const wchar_t* sv[5] = {L"Export...", L"Import .zip...", L"Import folder...", L"Delete save", L"Open save folder"};
+    const int sx[5] = {22, 116, 222, 336, 498}, sw[5] = {88, 100, 108, 90, 120};
+    for (int i = 0; i < 5; i++) g_sv_btn[i] = ctl(L"BUTTON", sv[i], BS_PUSHBUTTON | WS_TABSTOP, sx[i], 96, sw[i], 28, ID_SV_EXPORT + i);
+    hint(L"Import folder also takes an RPCS3 save. Saves copied off a PS3 are encrypted and can't be used.", 22, 134, 596, 36);
+
+    group(L"Backups", 10, 186, 620, 230);
+    g_sv_lv = ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, 22, 208, 480, 154, ID_SV_LIST);
+    ListView_SetExtendedListViewStyle(g_sv_lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    column(g_sv_lv, 0, L"Saved", 130); column(g_sv_lv, 1, L"Made", 220); column(g_sv_lv, 2, L"Size", 100);
+    g_sv_btn[5] = ctl(L"BUTTON", L"Restore", BS_PUSHBUTTON | WS_TABSTOP, 512, 208, 106, 28, ID_SV_RESTORE);
+    g_sv_btn[6] = ctl(L"BUTTON", L"Open folder", BS_PUSHBUTTON | WS_TABSTOP, 512, 244, 106, 28, ID_SV_OPEN_BK);
+    hint(L"Made before each Play when the save changed, and before every import, delete and restore. The newest 10 of each are kept.",
+         22, 370, 596, 40);
+
+    /* ---- shared: log and Play bar */
+    g_page_build = -1;
+    group(L"Log", 10, 422, 620, 108);
+    g_log = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 22, 442, 596, 80, ID_LOG);
+    SendMessageW(g_log, EM_SETLIMITTEXT, 0, 0);
+    g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 550, 472, 22, ID_STATUS);
+    g_play = ctl(L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, 500, 540, 130, 38, ID_PLAY);
     SendMessageW(g_play, WM_SETFONT, (WPARAM)g_big, TRUE);
-    for (HWND lv : {g_mods_lv, g_cheats_lv}) {
+    for (HWND lv : {g_mods_lv, g_cheats_lv, g_sv_lv}) {
         ListView_SetBkColor(lv, C_FIELD); ListView_SetTextBkColor(lv, C_FIELD); ListView_SetTextColor(lv, C_TEXT);
     }
 
@@ -1513,6 +1596,9 @@ static const GfxRow kGfx[] = {
     { L"Detail distance", L"gfx_detail", 2, 4, { L"Low", L"Medium", L"High", L"Ultra" }, L"Ultra needs a fast CPU." },
     { L"Motion blur", L"gfx_motion_blur", 1, 2, { L"Off", L"On" }, L"Blur at high speed." },
     { L"Debris", L"gfx_debris", 1, 2, { L"Off", L"On" }, L"Flying wreckage from crashes." },
+    /* Camera (mod loader cam_*): the game's own chase camera tuning, edited when Off. */
+    { L"Camera shake", L"cam_shake", 1, 2, { L"Off", L"On" }, L"Shakes at speed and when boosting." },
+    { L"Camera zoom", L"cam_zoom", 1, 2, { L"Off", L"On" }, L"Off holds the wide boost view." },
 };
 static const int N_GFX = (int)(sizeof kGfx / sizeof kGfx[0]);
 static HWND g_gfx_wnd, g_gfx_cb[N_GFX];
@@ -1604,11 +1690,12 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_wnd = h;
         create_controls();
         reload(-1);
+        show_page(g_page);
         update_volume_text();
         g_game_running = game_running();
         update_buttons();
         set_status(g_game_running ? L"The game is running. Mods and cheats unlock when it closes."
-                                  : game_build_stale() ? STALE_MSG : L"Tick the mods you want, then Play.");
+                                  : game_build_stale() ? STALE_MSG : L"Ready to play.");
         SetTimer(h, TIMER_WATCH, 1000, nullptr);
         return 0;
     case WM_TIMER: {
@@ -1616,7 +1703,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (r != g_game_running) {
             g_game_running = r;
             if (r) { g_launching = false; set_status(L"The game is running. F10 in game toggles mods and cheats."); }
-            else { set_status(L"The game closed."); reload(selected(g_mods_lv)); }
+            else { set_status(L"The game closed."); reload(selected(g_mods_lv)); if (g_page == PAGE_SAVES) saves_refresh(); }
             update_buttons();
         }
         return 0;
@@ -1630,6 +1717,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             (n->hwndFrom == g_mods_lv || n->hwndFrom == g_cheats_lv)) {
             NMLISTVIEW* v = (NMLISTVIEW*)lp;
             if ((v->uChanged & LVIF_STATE) && ((v->uNewState ^ v->uOldState) & LVIS_STATEIMAGEMASK)) return TRUE;
+        }
+        if (n->code == LVN_ITEMCHANGED && !g_filling && n->hwndFrom == g_sv_lv) {
+            EnableWindow(g_sv_btn[5], !g_game_running && !g_launching && !g_busy && selected(g_sv_lv) >= 0);
+            return 0;
         }
         if (n->code == LVN_ITEMCHANGED && !g_filling) {
             NMLISTVIEW* v = (NMLISTVIEW*)lp;
@@ -1658,7 +1749,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_COMMAND:
+        if (saves_command(LOWORD(wp))) return 0;
         switch (LOWORD(wp)) {
+        case ID_TAB0: case ID_TAB1: case ID_TAB2: show_page(LOWORD(wp) - ID_TAB0); break;
         case 0xFFFF: fill_mods((int)lp); update_desc(); update_buttons(); break;
         case ID_UP: move_mod(-1); break;
         case ID_DOWN: move_mod(+1); break;
@@ -1717,7 +1810,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         update_buttons();
         return 0;
     case WM_GETMINMAXINFO: {
-        RECT r = {0, 0, S(780), S(H + BAN)};
+        RECT r = {0, 0, S(WID), S(H + BAN)};
         AdjustWindowRectEx(&r, GetWindowLongW(h, GWL_STYLE), FALSE, 0);
         ((MINMAXINFO*)lp)->ptMinTrackSize = {r.right - r.left, r.bottom - r.top};
         ((MINMAXINFO*)lp)->ptMaxTrackSize = {r.right - r.left, r.bottom - r.top};
@@ -1729,7 +1822,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             BITMAP bm; GetObjectW(g_banner, sizeof bm, &bm);
             HDC mem = CreateCompatibleDC(dc); HGDIOBJ old = SelectObject(mem, g_banner);
             SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, nullptr);
-            StretchBlt(dc, S(10), S(4), S(760), S(96), mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+            StretchBlt(dc, S(10), S(4), S(WID - 20), S(96), mem, 0, 0, bm.bmWidth * (WID - 20) / 760, bm.bmHeight, SRCCOPY);   /* its left part: the logo */
             SelectObject(mem, old); DeleteDC(mem);
         }
         EndPaint(h, &ps);
@@ -1743,12 +1836,26 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HWND c = (HWND)lp; HDC dc = (HDC)wp;
         if (c == g_log) { SetTextColor(dc, C_TEXT); SetBkColor(dc, C_FIELD); return (LRESULT)g_field_brush; }
         bool group = (GetWindowLongW(c, GWL_STYLE) & 0xF) == BS_GROUPBOX && msg == WM_CTLCOLORSTATIC;
-        SetTextColor(dc, group ? C_LAVA : c == g_desc || c == g_cheat_desc ? C_DIM : C_TEXT);
+        SetTextColor(dc, group ? C_LAVA : g_dim.count(c) ? C_DIM : C_TEXT);
         SetBkColor(dc, C_BG); SetBkMode(dc, group ? OPAQUE : TRANSPARENT);
         return (LRESULT)g_bg_brush;
     }
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT* d = (DRAWITEMSTRUCT*)lp;
+        for (int i = 0; i < N_PAGES; i++) if (d->hwndItem == g_tab[i]) {
+            /* A tab: the open one on the field colour with a lava bar under it. */
+            RECT r = d->rcItem;
+            const bool on = i == g_page;
+            HBRUSH bg = CreateSolidBrush(on ? C_FIELD : C_BG); FillRect(d->hDC, &r, bg); DeleteObject(bg);
+            RECT bar = {r.left, r.bottom - S(3), r.right, r.bottom};
+            HBRUSH lava = CreateSolidBrush(on ? C_LAVA : RGB(70, 52, 50)); FillRect(d->hDC, &bar, lava); DeleteObject(lava);
+            wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
+            SetBkMode(d->hDC, TRANSPARENT);
+            SetTextColor(d->hDC, on ? C_LAVA_HOT : (d->itemState & ODS_SELECTED) ? C_TEXT : C_DIM);
+            DrawTextW(d->hDC, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (d->itemState & ODS_FOCUS) { InflateRect(&r, -4, -4); DrawFocusRect(d->hDC, &r); }
+            return TRUE;
+        }
         if (d->hwndItem != g_play) break;
         bool off = d->itemState & ODS_DISABLED, down = d->itemState & ODS_SELECTED;
         RECT r = d->rcItem;
@@ -1849,6 +1956,7 @@ static int cli_play()
         if (!d.empty() && !iso && !is_file(d + L"\\PS3_GAME\\USRDIR\\EBOOT.BIN")) return 5;   /* exit_codes */
     }
     wheel_env();
+    backup_save(L"before Play");
     const int fps = ini_get(L"fps", L"60") == L"30" ? 30 : 60;
     const int vol = std::clamp(_wtoi(ini_get(L"volume", L"100").c_str()), 0, 100);
     const int res = std::clamp(_wtoi(ini_get(L"res_scale", L"1").c_str()), 1, 4);
@@ -1890,6 +1998,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
      * --window opens this window instead (the launcher's "Mods and cheats window" setting). */
     if (play_now || (env(L"RECOMPLAUNCHER") == L"1" && !window)) return cli_play();
 
+    OleInitialize(nullptr);   /* the Import folder picker (SHBrowseForFolder, new dialog style) */
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     g_scale = GetDpiForSystem() / 96.0;
@@ -1902,7 +2011,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     {
         RECT f = {0, 0, 100, 100}; AdjustWindowRectEx(&f, style, FALSE, 0);
         const double fw = (f.right - f.left) - 100, fh = (f.bottom - f.top) - 100;
-        const double sw = ((wa.right - wa.left) - fw) / 780.0, sh = ((wa.bottom - wa.top) - fh) / (double)(H + BAN);
+        const double sw = ((wa.right - wa.left) - fw) / (double)WID, sh = ((wa.bottom - wa.top) - fh) / (double)(H + BAN);
         const double s = sw < sh ? sw : sh;
         if (s > 0.3 && s < g_scale) { fit = s / g_scale; g_scale = s; }
     }
@@ -1929,7 +2038,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     g_banner = (HBITMAP)LoadImageW(inst, MAKEINTRESOURCEW(2), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
     RegisterClassExW(&wc);
 
-    RECT r = {0, 0, S(780), S(H + BAN)};
+    RECT r = {0, 0, S(WID), S(H + BAN)};
     AdjustWindowRectEx(&r, style, FALSE, 0);
     int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;   /* shrunk to fit: centre it, or the default spot can still clip it */
     if (fit < 1) { wx = wa.left + ((wa.right - wa.left) - (r.right - r.left)) / 2; wy = wa.top + ((wa.bottom - wa.top) - (r.bottom - r.top)) / 2; }

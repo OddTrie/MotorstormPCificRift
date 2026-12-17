@@ -658,6 +658,83 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
     return std::vector<uint8_t>(out.begin(), out.end());
 }
 
+/* ------------------------------------------------------------------------
+ * Camera settings (launcher.ini cam_shake / cam_zoom, #12). The chase camera
+ * reads its tuning from data/camera_config_files/: each vehicle's
+ * <name>_cams.txt and chase_cameras/<name>_chase_cam_standard.txt.
+ *  - Camera shake off: CHASE_SHAKE_SLOW/FAST_AMOUNT become 0 (the camera's own
+ *    shake, which grows with speed, so it is strongest when boosting).
+ *  - Camera zoom off: the view holds its widest, the width the game zooms out
+ *    to when boosting, instead of swinging with acceleration and boost. The
+ *    acceleration terms (FOV_ZOOM_ACCEL/DECEL/ACCEL_BOOST_FACTOR) make almost
+ *    all of the change and become 0; the speed term is made to saturate at any
+ *    speed (SPEED_MINIMUM -100, SPEED_FACTOR and SPEED_BOOST_FACTOR 100), and
+ *    the game clamps the zoom to its maximum. Measured (Kanaloa, pulsed boost):
+ *    projection y 1.1805 from ~3 s after the start on, through every boost;
+ *    after a camera cut (wreck) it eases back out the same way. With all the
+ *    factors 0 instead it held the narrow standing-start view (y 1.87).
+ * On (the default) leaves the files alone.
+ * ----------------------------------------------------------------------*/
+static int g_cam_shake = 1, g_cam_zoom = 1;
+static bool g_cam_on = false;
+
+static void cam_load()
+{
+    char ini[MAX_PATH];
+    if (!GetFullPathNameA("launcher.ini", sizeof ini, ini, nullptr)) ini[0] = 0;
+    auto get = [&](const char* key, const char* env) {
+        const char* e = getenv(env);
+        const int v = e && *e ? atoi(e) : ini[0] ? (int)GetPrivateProfileIntA("launcher", key, 1, ini) : 1;
+        return v ? 1 : 0;
+    };
+    g_cam_shake = get("cam_shake", "MS_CAM_SHAKE");
+    g_cam_zoom  = get("cam_zoom", "MS_CAM_ZOOM");
+    g_cam_on = !g_cam_shake || !g_cam_zoom;
+    MLOG("camera: shake %s, zoom %s%s", g_cam_shake ? "on" : "off", g_cam_zoom ? "on" : "off",
+         g_cam_on ? "" : " (game files unchanged)");
+}
+
+static bool cam_file(const std::string& rel)   /* rel: norm_path form */
+{
+    static const char dir[] = "data/camera_config_files/";
+    return rel.size() > sizeof dir && !rel.compare(0, sizeof dir - 1, dir) && !rel.compare(rel.size() - 4, 4, ".txt");
+}
+
+/* Sets the values of the keys the settings turn off; every other byte is kept. */
+static std::vector<uint8_t> cam_patch(const std::vector<uint8_t>& in, int* edits)
+{
+    struct Key { const char* name; const char* value; bool zoom; };
+    static const Key kKeys[] = {
+        { "CHASE_SHAKE_SLOW_AMOUNT", "  0.0 0.0 0.0", false }, { "CHASE_SHAKE_FAST_AMOUNT", "  0.0 0.0 0.0", false },
+        { "FOV_ZOOM_SPEED_MINIMUM", " -100.0", true }, { "FOV_ZOOM_SPEED_FACTOR", " 100.0", true },
+        { "FOV_ZOOM_SPEED_BOOST_FACTOR", " 100.0", true },
+        { "FOV_ZOOM_ACCEL_FACTOR", " 0.0", true }, { "FOV_ZOOM_DECEL_FACTOR", " 0.0", true },
+        { "FOV_ZOOM_ACCEL_BOOST_FACTOR", " 0.0", true },
+    };
+    std::string s(in.begin(), in.end()), out;
+    out.reserve(s.size() + 64);
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t e = s.find('\n', i);
+        e = e == std::string::npos ? s.size() : e + 1;
+        std::string line = s.substr(i, e - i);
+        i = e;
+        size_t b = line.find_first_not_of(" \t");
+        for (const Key& k : kKeys) {
+            if ((k.zoom ? g_cam_zoom : g_cam_shake) || b == std::string::npos) continue;
+            const size_t L = strlen(k.name);
+            if (line.compare(b, L, k.name) || (b + L < line.size() && line[b + L] != ' ' && line[b + L] != '\t')) continue;
+            size_t end = line.find_last_not_of("\r\n");
+            std::string tail = end == std::string::npos ? "" : line.substr(end + 1);
+            line = line.substr(0, b + L) + k.value + tail;
+            (*edits)++;
+            break;
+        }
+        out += line;
+    }
+    return std::vector<uint8_t>(out.begin(), out.end());
+}
+
 /* Entry e of an open archive, uncompressed. */
 static bool read_entry(HANDLE fh, const std::vector<uint8_t>& toc, uint32_t esz, uint32_t tab, uint32_t bw,
                        uint32_t bs, uint32_t nblocks, uint32_t e, std::vector<uint8_t>& out)
@@ -741,6 +818,38 @@ static VPsarc* vp_build(const char* host)
             } else MLOG("%s: can't read %s; graphics settings not applied", host, kGfxFile);
         }
     }
+    if (g_cam_on) {    /* camera settings: the archive's own camera files, edited */
+        std::vector<uint8_t> man;
+        int files = 0, edits = 0;
+        if (n > 0 && read_entry(fh, toc, esz, tab, bw, bs, nblocks, 0, man)) {
+            size_t a = 0;
+            for (size_t i = 0; i <= man.size(); i++) {
+                if (i < man.size() && man[i] != '\n') continue;
+                std::string nm((const char*)man.data() + a, i - a); a = i + 1;
+                while (!nm.empty() && (nm.back() == '\r' || nm.back() == ' ')) nm.pop_back();
+                while (!nm.empty() && (nm[0] == '/' || nm[0] == '\\')) nm.erase(0, 1);
+                const std::string rel = norm_path(nm.c_str());
+                if (!cam_file(rel) || g_files.count(rel)) continue;   /* a mod's copy is edited below */
+                std::string up = "/" + nm;
+                for (auto& c : up) c = (char)toupper((unsigned char)c);
+                uint8_t dg[16];
+                md5((const uint8_t*)up.data(), up.size(), dg);
+                auto it = byhash.find(std::string((const char*)dg, 16));
+                if (it == byhash.end()) { md5((const uint8_t*)up.data() + 1, up.size() - 1, dg); it = byhash.find(std::string((const char*)dg, 16)); }
+                if (it == byhash.end()) continue;
+                std::vector<uint8_t> d;
+                if (!read_entry(fh, toc, esz, tab, bw, bs, nblocks, it->second[0], d)) continue;
+                int k = 0;
+                std::vector<uint8_t> p = cam_patch(d, &k);
+                if (!k) continue;
+                Hit ht{ {}, "(camera settings)", rel };
+                ht.data = std::move(p); ht.have = true;
+                for (uint32_t e : it->second) if (seen.insert(e).second) ht.entries.push_back(e);
+                if (!ht.entries.empty()) { hits.push_back(std::move(ht)); files++; edits += k; }
+            }
+            MLOG("%s: camera settings: %d file(s), %d value(s) changed", host, files, edits);
+        } else MLOG("%s: can't read the manifest; camera settings not applied", host);
+    }
 
     /* New files. A mod file no entry matches is added to the archive when the
      * archive already has its top-level folder (worlds/, data/, audio/ ...):
@@ -808,7 +917,9 @@ static VPsarc* vp_build(const char* host)
         if (ht.have) d = std::move(ht.data);
         else if (!read_file(ht.host, d)) { MLOG("can't read %s", ht.host.c_str()); continue; }
         else if (g_gfx_on && ht.rel == kGfxFile) d = gfx_patch(d);   /* a mod's copy */
+        else if (g_cam_on && cam_file(ht.rel)) { int k = 0; d = cam_patch(d, &k); }   /* a mod's copy */
         put_data(d, ht.entries);
+        if (ht.host != "(camera settings)")   /* one summary line for those, above */
         MLOG("%s <- %s (%zu bytes%s)", ht.rel.c_str(), ht.host.c_str(), d.size(),
              ht.entries.size() > 1 ? ", all copies" : "");
     }
@@ -857,7 +968,7 @@ static VPsarc* vp_build(const char* host)
 
 static VPsarc* vp_get(const char* host)
 {
-    if (!g_active || (g_files.empty() && !g_gfx_on) || !host) return nullptr;
+    if (!g_active || (g_files.empty() && !g_gfx_on && !g_cam_on) || !host) return nullptr;
     const size_t L = strlen(host);
     if (L < 6 || _stricmp(host + L - 6, ".psarc")) return nullptr;
     std::string key = norm_path(host);
@@ -1874,6 +1985,7 @@ extern "C" void mods_init(void)
     g_dir = find_mods_dir();
     g_active = true;
     gfx_load();
+    cam_load();
 
     /* mods.toml: order and enabled state, then cheat state */
     std::vector<std::pair<std::string, bool>> order;
@@ -1943,7 +2055,7 @@ extern "C" void mods_init(void)
      * modded archive has a different TOC and moves the original data, so the
      * stock cache would hand the game wrong offsets (it hung at boot). Each set
      * of replaced files gets its own /dev_hdd1, rebuilt when the set changes. */
-    if (!g_files.empty() || g_gfx_on) {
+    if (!g_files.empty() || g_gfx_on || g_cam_on) {
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](const void* p, size_t n) { for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t*)p)[i]; h *= 1099511628211ull; } };
         for (auto& kv : g_files) {
@@ -1953,6 +2065,7 @@ extern "C" void mods_init(void)
             mix(&a.nFileSizeLow, 4); mix(&a.nFileSizeHigh, 4); mix(&a.ftLastWriteTime, 8);
         }
         if (g_gfx_on) { static const char tag[] = "gfx1"; mix(tag, sizeof tag); mix(&g_gfx, sizeof g_gfx); }
+        if (g_cam_on) { static const char tag[] = "cam2"; mix(tag, sizeof tag); mix(&g_cam_shake, sizeof g_cam_shake); mix(&g_cam_zoom, sizeof g_cam_zoom); }
         char stamp[32]; snprintf(stamp, sizeof stamp, "%016llx", (unsigned long long)h);
         const std::string root = g_dir + "\\_cache\\hdd1";
         std::string old;
