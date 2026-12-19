@@ -7468,8 +7468,12 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
     float c00 = st->vertex_constants[0][0];
     /* Garbage = non-finite, ~zero or huge. A negative c00 is a real MVP (a
      * mirrored axis): MotorStorm PR's scene VP has c00 = -0.60048, and the old
-     * (0,8) test swapped it for the fallback and broke the scene. */
-    int garbage = !(isfinite(c00) && fabsf(c00) > 1e-6f && fabsf(c00) < 8.0f);
+     * (0,8) test swapped it for the fallback and broke the scene. "Huge" was
+     * 8, but the post-race replay's telephoto shots zoom the scene VP past
+     * that (|c00| ~13 at a ~9 degree FOV): every scene draw got the fixed
+     * projection, all geometry was clipped and the last image stayed on
+     * screen for up to a second (the replay-camera freeze). */
+    int garbage = !(isfinite(c00) && fabsf(c00) > 1e-6f && fabsf(c00) < 1.0e6f);
     if (env_on("VP_NOFIXPROJ", &s_env_vp_nofixproj)) garbage = 0;
     if ((garbage && uses_c03) || env_on("VP_FIXPROJ", &s_env_vp_fixproj)) {
         { static int _fb = 0; if (PS3_LOG_FIRST(_fb, 6))

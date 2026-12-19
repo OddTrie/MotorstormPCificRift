@@ -70,7 +70,7 @@ extern volatile int cellPad_host_select_chord;
 extern int (*volatile cellPad_host_ui_state)(void);
 /* Last device the player touched: 0 keyboard, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 generic. */
 int cellPad_host_glyph_kind(void);
-/* autopilot.cpp: the local player's Competitor object, 0 before a race. */
+/* drive_test.cpp: the local player's Competitor object, 0 before a race. */
 uint32_t ms_player_competitor(void);
 extern int (*rsx_mods_texture_dir)(int i, char* out, size_t n);
 extern int (*rsx_mods_shader_path)(uint32_t fp_addr, char* out, size_t n);

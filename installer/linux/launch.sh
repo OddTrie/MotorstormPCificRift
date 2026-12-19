@@ -51,6 +51,7 @@ w() { echo "Z:${1//\//\\}"; }
 launcher_do() {
     local verb="$1" arg="$2"
     case "$verb" in
+        ping)  ;;   # the launcher checks at start that this helper is running
         play)  bash "$ROOT/installer/linux/launch.sh" ;;
         build) bash "$ROOT/installer/linux/build_game.sh" </dev/null ;;
         mod)   case "$(realpath -m "$arg")" in "$ROOT"/mods/*.py) ;; *) echo "Not a mod build script: $arg"; return 2 ;; esac

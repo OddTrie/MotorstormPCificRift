@@ -121,11 +121,12 @@ uint8_t* vm_base = nullptr;
 #include "../ps3recomp/libs/input/cellPad_ui.h"
 #ifdef _WIN32
 void settings_menu_init();                    /* settings_menu.cpp */
+extern "C" void ms_autopilot_init(void);      /* drive_test.cpp */
 int settings_menu_is_open();
 /* GitHub #19: a Festival event started from the Festival page right after the
  * first event's results races with the mode word still 3, so W stayed d-pad Up
  * for the whole race. A race is also on while the game reads the player's
- * driving controls (autopilot.cpp hooks those reads), and stays on while paused. */
+ * driving controls (drive_test.cpp hooks those reads), and stays on while paused. */
 extern "C" unsigned long long ms_drive_poll_ms(void);
 static int ms_race_on(uint32_t mode)
 {
@@ -1967,6 +1968,7 @@ int main(int argc, char** argv)
     cellPad_host_in_race = ms_in_race;     /* W/S also drive on race screens (#19) */
 #endif
     settings_menu_init();    /* PCIFIC entry in the game's Options */
+    ms_autopilot_init();     /* drive test: death cam skip (MS_AUTOPILOT=1 only) */
     ms_water_fix_init();     /* GitHub #11: water drag at 60 fps */
 #ifdef _WIN32
     if (getenv("MS_UI_LOG")) CreateThread(NULL, 0, ms_ui_log_thread, NULL, 0, NULL);

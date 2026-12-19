@@ -50,6 +50,8 @@ extern int (*volatile rsx_host_overlay)(unsigned bw, unsigned bh, unsigned* w, u
 void rsx_host_set_fullscreen(int on);
 /* rsx_d3d12_backend.c: squeeze for 2D overlays on a window not shaped like the frame. */
 void rsx_host_hud_scale(float* sx, float* sy);
+/* cellSaveData.c: asks whether another user's save may be removed (1) or the game quits (0). */
+extern int (*volatile cellSaveData_host_foreign_prompt)(const char* dir);
 }
 
 #include "keybinds.h"
@@ -94,6 +96,11 @@ static bool g_deaf, g_dirty;
  * Yes quits the way closing the window does (ps3_host_quit: the game gets
  * REQUEST_EXITGAME and a save in flight is waited for). */
 static bool g_qpage;
+/* Another user's save (GitHub #32): the PS3's own message, shown while the
+ * load waits in cellSaveData (foreign_prompt). g_fans: -1 waiting, 1 delete, 0 quit. */
+static bool g_fpage;
+static std::atomic<int> g_fans{-1};
+static std::atomic<unsigned> g_input_at{0};    /* GetTickCount of the last menu_input call */
 extern "C" void ps3_host_quit(const char* why);   /* cellSysutil.c */
 static int g_sel, g_first;                     /* selected row, first row shown */
 static unsigned g_prev, g_version = 1;
@@ -452,6 +459,7 @@ static void change(int dir)
 static int menu_input(unsigned btn)
 {
     std::lock_guard<std::mutex> lk(g_lock);
+    g_input_at = GetTickCount();
     if (!g_open) {
         if (g_deaf && !btn) g_deaf = false;    /* until the closing button is up */
         g_prev = btn;
@@ -466,6 +474,12 @@ static int menu_input(unsigned btn)
     g_prev = btn;
     if (g_deaf) {                              /* the press that opened the page */
         if (!btn) g_deaf = false;
+        return 1;
+    }
+    if (g_fpage) {                             /* another user's save: Cross deletes, Circle quits */
+        if (edge & B_CROSS) g_fans = 1;
+        else if (edge & B_CIRCLE) g_fans = 0;
+        if (g_fans >= 0) { g_open = false; g_fpage = false; g_deaf = true; g_version++; }
         return 1;
     }
     if (g_qpage) {                             /* Exit Game: Cross quits, Circle goes back */
@@ -575,6 +589,22 @@ static void paint(int w, int h)
             x += 4 * u;
         }
     };
+    if (g_fpage) {                             /* the PS3's own message: plain, black, two rules */
+        fill(0, 0, w, h, RGB(0, 0, 0));
+        fill(0, 18 * u, w, 18 * u + std::max(1, u / 4), RGB(110, 110, 110));
+        fill(0, 82 * u, w, 82 * u + std::max(1, u / 4), RGB(110, 110, 110));
+        SelectObject(g_dc, small_);
+        text(5 * u, 34 * u, w - 5 * u, 40 * u, white, "The save data was created by another user and cannot be used.", DT_CENTER);
+        text(5 * u, 43 * u, w - 5 * u, 49 * u, white, "Select OK to delete the save data or press Circle to quit.", DT_CENTER);
+        fill(w / 2 - 7 * u, 60 * u, w / 2 + 7 * u, 67 * u, RGB(60, 60, 60));
+        SelectObject(g_dc, row);
+        text(w / 2 - 7 * u, 60 * u, w / 2 + 7 * u, 67 * u, white, "OK", DT_CENTER);
+        hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "OK" }, { PG_EAST, CELLPAD_KB_CIRCLE, "quit game" } });
+        SelectObject(g_dc, old);
+        DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+        GdiFlush();
+        return;
+    }
     fill(0, 0, w, h, RGB(14, 14, 14));
     fill(0, 0, w, u, lava);
     if (g_qpage) {
@@ -781,6 +811,31 @@ static int overlay(unsigned bw, unsigned bh, unsigned* pw, unsigned* ph,
         }
     }
     return 1;
+}
+
+/* ---- another user's save (cellSaveData.c calls this on the loading thread) ---- */
+extern "C" int32_t cellPadGetData(uint32_t port_no, void* data_guest);
+static int foreign_prompt(const char* dir)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        g_open = true; g_fpage = true; g_deaf = true; g_fans = -1;
+        g_qpage = g_kpage = g_ppage = g_editing = false; g_version++;
+    }
+    SLOG("save %s was made by another user: asking", dir);
+    /* The game may not read the pad on its loading screen: when nothing has
+     * come through menu_input for a while, read port 0 here (into the unused
+     * guest gap after the menu's data), which hands the buttons to menu_input. */
+    enum : uint32_t { EA_PADBUF = 0x0102F800u };
+    while (g_fans < 0) {
+        Sleep(30);
+        if (GetTickCount() - g_input_at > 150) cellPadGetData(0, (void*)(uintptr_t)EA_PADBUF);
+    }
+    const int a = g_fans;
+    SLOG("save %s: %s", dir, a ? "delete" : "quit");
+    if (!a) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        ps3_host_quit("another user's save: quit"); return 0; }, nullptr, 0, nullptr));
+    return a;
 }
 
 /* ---- the game's side ---- */
@@ -1170,6 +1225,7 @@ extern "C" void settings_menu_init()
     wr32(OPD_QUIT, EA_QUIT);
     cellPad_host_menu_input = menu_input;
     rsx_host_overlay = overlay;
+    cellSaveData_host_foreign_prompt = foreign_prompt;
     g_ready = true;
     SLOG("ready (%s)", g_ini);
 }

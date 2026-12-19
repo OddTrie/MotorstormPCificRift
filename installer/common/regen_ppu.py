@@ -130,7 +130,7 @@ def patch_menu(s):
                 "    ms_menu_layout(ctx); /* PCIFIC entry in Options (src/settings_menu.cpp) */\n")
 
 # The JoyStickControls getters (steer, yaw, weight shift, brake, accelerate,
-# handbrake) call ms_autopilot_axis (src/autopilot.cpp). With the autopilot and
+# handbrake) call ms_autopilot_axis (src/drive_test.cpp). With the autopilot and
 # the wheel off it only records that the game is reading the player's driving
 # controls, which tells the keyboard a race is on when the front-end mode word
 # says otherwise (GitHub #19). It also feeds the steering wheel (MS_WHEEL).
@@ -142,8 +142,53 @@ def patch_drive(s):
         head = f"void func_{addr}(ppu_context* ctx) {{\n    PPU_MM_SNAP\n"
         decl = "extern \"C\" int ms_autopilot_axis(ppu_context* ctx, int slot);\n" if i == 0 else ""
         s = once(s, head, decl + head +
-                 f"    if (ms_autopilot_axis(ctx, {slot})) return; /* MS_AUTOPILOT (src/autopilot.cpp) */\n")
+                 f"    if (ms_autopilot_axis(ctx, {slot})) return; /* MS_AUTOPILOT (src/drive_test.cpp) */\n")
     return s
+
+# The drive test (MS_AUTOPILOT=1, src/drive_test.cpp) lets the game's own AI
+# drive the local player: the race loop (func_0003FE90) gets the player added to
+# its list of AI drivers to update, the AI count check (func_00040A24, and its
+# second entry func_00040A28) reports one when there are none, the AI update
+# (func_000ACD90) notes its arguments, and the Boost getter (func_007DE4C0)
+# takes the AI's boost. Each hook does nothing unless MS_AUTOPILOT=1.
+def fn_body(s, addr):
+    a = s.index(f"void func_{addr}(ppu_context* ctx) {{")
+    b = s.index("\nvoid func_", a + 10)
+    return a, b
+
+def patch_ai_loop(s):
+    a, b = fn_body(s, "0003FE90")
+    s = s[:a] + once(s[a:b], "        ctx->lr = 0x0003FF58; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);\n",
+                     "        ctx->lr = 0x0003FF58; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);\n"
+                     "        ms_autopilot_list(ctx); /* MS_AUTOPILOT (src/drive_test.cpp) */\n") + s[b:]
+    s = once(s, "void func_0003FE90(ppu_context* ctx) {\n",
+             "extern \"C\" void ms_autopilot_list(ppu_context* ctx);\nvoid func_0003FE90(ppu_context* ctx) {\n")
+    return patch_ai_count(s, "00040A24")
+
+def patch_ai_count(s, addr):
+    a, b = fn_body(s, addr)
+    s = s[:a] + once(s[a:b], "        ctx->ctr = (uint32_t)ctx->lr; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);\n"
+                             "        ctx->gpr[2] = vm_read64(ctx->gpr[1] + 0x28);\n",
+                     "        ctx->ctr = (uint32_t)ctx->lr; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);\n"
+                     "        ctx->gpr[2] = vm_read64(ctx->gpr[1] + 0x28);\n"
+                     "        ctx->gpr[3] = ms_autopilot_ai_count(ctx); /* MS_AUTOPILOT (src/drive_test.cpp) */\n") + s[b:]
+    return once(s, f"void func_{addr}(ppu_context* ctx) {{\n",
+                f"extern \"C\" uint64_t ms_autopilot_ai_count(ppu_context* ctx);\nvoid func_{addr}(ppu_context* ctx) {{\n")
+
+def patch_ai_count2(s):
+    return patch_ai_count(s, "00040A28")
+
+def patch_ai_update(s):
+    return once(s, "void func_000ACD90(ppu_context* ctx) {\n    PPU_MM_SNAP\n",
+                "extern \"C\" void ms_autopilot_ai_update(ppu_context* ctx);\n"
+                "void func_000ACD90(ppu_context* ctx) {\n    PPU_MM_SNAP\n"
+                "    ms_autopilot_ai_update(ctx); /* MS_AUTOPILOT (src/drive_test.cpp) */\n")
+
+def patch_boost(s):
+    return once(s, "void func_007DE4C0(ppu_context* ctx) {\n    PPU_MM_SNAP\n",
+                "extern \"C\" int ms_autopilot_boost(ppu_context* ctx);\n"
+                "void func_007DE4C0(ppu_context* ctx) {\n    PPU_MM_SNAP\n"
+                "    if (ms_autopilot_boost(ctx)) return; /* MS_AUTOPILOT (src/drive_test.cpp) */\n")
 
 def patch_lock(s):
     a = s.index("void func_004B63E0(ppu_context* ctx) {")
@@ -183,7 +228,11 @@ def patch_dir(out):
     for fn, patch in (("void func_0039E60C(ppu_context* ctx) {", patch_ring),
                       ("void func_005BF6D0(ppu_context* ctx) {", patch_menu),
                       ("void func_004B63E0(ppu_context* ctx) {", patch_lock),
-                      ("void func_007DE508(ppu_context* ctx) {", patch_drive)):
+                      ("void func_007DE508(ppu_context* ctx) {", patch_drive),
+                      ("void func_0003FE90(ppu_context* ctx) {", patch_ai_loop),
+                      ("void func_00040A28(ppu_context* ctx) {", patch_ai_count2),
+                      ("void func_000ACD90(ppu_context* ctx) {", patch_ai_update),
+                      ("void func_007DE4C0(ppu_context* ctx) {", patch_boost)):
         hit = [n for n in sorted(os.listdir(out)) if n.endswith(".cpp") and fn in open(os.path.join(out, n), encoding="latin-1").read()]
         if len(hit) != 1:
             sys.exit(f"{fn}: found in {len(hit)} files")

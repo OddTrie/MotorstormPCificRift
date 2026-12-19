@@ -853,12 +853,112 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataFileCallback funcFile,
                                 void* userdata);
 
+/* ---------------------------------------------------------------------------
+ * Another user's save (GitHub #32).
+ *
+ * A PS3 records in PARAM.SFO's ACCOUNT_ID which PSN account made a save, and
+ * refuses one made by another: the SYSTEM says "The save data was created by
+ * another user" and offers to delete it -- the game never sees the save. The
+ * game itself does not check (it ignores statGet.bind and the SFO's account
+ * fields; tested). Our saves, like RPCS3's, carry sixteen '0's: no account. So
+ * a save with any other ACCOUNT_ID came from someone else's console, copied in
+ * by hand. The launcher's save import rewrites the field (adopts the save), so
+ * a player's own PS3 saves brought in that way load as before.
+ *
+ * The question is put by the host (settings_menu.cpp foreign_prompt: drawn over
+ * the loading screen, which keeps running while this thread waits). OK: the
+ * save is deleted, as the message says, and the load goes on as a first boot,
+ * as on the console. Circle: the game quits.
+ * Without the host prompt (no settings page) nothing changes.
+ * -----------------------------------------------------------------------*/
+int (*volatile cellSaveData_host_foreign_prompt)(const char* dir) = NULL;
+
+/* ACCOUNT_ID of save_path's PARAM.SFO into out[17]; 0 if there is none. */
+static int read_account_id(const char* save_path, char out[17])
+{
+    char sfo_path[1024];
+    snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
+    FILE* fp = fopen(sfo_path, "rb");
+    if (!fp) return 0;
+    uint8_t b[8192];
+    const size_t n = fread(b, 1, sizeof b, fp);
+    fclose(fp);
+    if (n < 20 || b[0] != 0 || b[1] != 'P' || b[2] != 'S' || b[3] != 'F') return 0;
+    const uint32_t keys = ps3_psf_get32(b + 8), data = ps3_psf_get32(b + 12), count = ps3_psf_get32(b + 16);
+    for (uint32_t i = 0; i < count && 20 + 16 * (size_t)(i + 1) <= n; i++) {
+        const uint8_t* e = b + 20 + 16 * i;
+        const size_t ko = (size_t)keys + ps3_psf_get16(e), len = ps3_psf_get32(e + 4);
+        const size_t dof = (size_t)data + ps3_psf_get32(e + 12);
+        if (ko + 11 > n || memcmp(b + ko, "ACCOUNT_ID", 11) != 0) continue;
+        if (len < 16 || dof + 16 > n) return 0;
+        memcpy(out, b + dof, 16); out[16] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void foreign_save_check(const char* dirName)
+{
+    if (!dirName || !cellSaveData_host_foreign_prompt) return;
+    char save_path[1024], acc[17];
+    build_save_path(save_path, sizeof(save_path), dirName);
+    if (!dir_has_save(save_path) || !read_account_id(save_path, acc)) return;
+    if (strcmp(acc, "0000000000000000") == 0) return;
+    printf("[cellSaveData] %s was made by another user (ACCOUNT_ID %s)\n", dirName, acc);
+    if (!cellSaveData_host_foreign_prompt(dirName)) {
+        printf("[cellSaveData] the player chose to quit; holding the load\n");
+        fflush(stdout);
+        for (;;) {
+#ifdef _WIN32
+            Sleep(1000);
+#else
+            sleep(1);
+#endif
+        }
+    }
+    /* OK deletes the save, as the message says. A save folder holds files only. */
+    int left = 0;
+#ifdef _WIN32
+    char pat[1100];
+    snprintf(pat, sizeof(pat), "%s\\*", save_path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            char f[1400];
+            snprintf(f, sizeof(f), "%s\\%s", save_path, fd.cFileName);
+            SetFileAttributesA(f, FILE_ATTRIBUTE_NORMAL);
+            if (!DeleteFileA(f)) left++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (!RemoveDirectoryA(save_path)) left++;
+#else
+    DIR* d = opendir(save_path);
+    if (d) {
+        struct dirent* e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            char f[1400];
+            snprintf(f, sizeof(f), "%s/%s", save_path, e->d_name);
+            if (unlink(f) != 0) left++;
+        }
+        closedir(d);
+    }
+    if (rmdir(save_path) != 0) left++;
+#endif
+    if (left) printf("[cellSaveData] could not delete all of %s (%d left)\n", save_path, left);
+    else printf("[cellSaveData] %s deleted; starting a new save\n", dirName);
+}
+
 static s32 savedata_execute(const char* dirName, int is_save,
                              CellSaveDataSetBuf* setBuf,
                              CellSaveDataStatCallback funcStat,
                              CellSaveDataFileCallback funcFile,
                              void* userdata)
 {
+    if (!is_save) foreign_save_check(dirName);   /* before busy: a quit must not wait on it */
     __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
     const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
     __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);

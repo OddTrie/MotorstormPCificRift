@@ -120,11 +120,36 @@ static bool backup_save(const wchar_t* why)
     return true;
 }
 
+/* PARAM.SFO's ACCOUNT_ID names the PSN account that made a save. The game refuses one made by
+ * another account, as a PS3 does (GitHub #32: "created by another user", cellSaveData.c
+ * foreign_save_check). A save brought in here is the player's own, from their PS3 or RPCS3, so
+ * it is adopted: the field becomes sixteen '0's, what the game writes. Saves made by the game and
+ * RPCS3 already have that; the file is only rewritten when it differs. */
+static uint32_t get16(const string& s, size_t p);
+static uint32_t get32(const string& s, size_t p);
+static void adopt_save(const wstring& dir)
+{
+    const wstring p = dir + L"\\PARAM.SFO";
+    string s = read_all(p);
+    if (s.size() < 20 || s.compare(0, 4, string("\0PSF", 4)) != 0) return;
+    const uint32_t keys = get32(s, 8), data = get32(s, 12), count = get32(s, 16);
+    for (uint32_t i = 0; i < count && 20 + 16 * (size_t)(i + 1) <= s.size(); i++) {
+        const size_t e = 20 + 16 * (size_t)i, ko = keys + (size_t)get16(s, e), dof = data + (size_t)get32(s, e + 12);
+        if (ko + 11 > s.size() || s.compare(ko, 11, string("ACCOUNT_ID", 11)) != 0) continue;
+        if (get32(s, e + 4) < 16 || dof + 16 > s.size() || s.compare(dof, 16, "0000000000000000") == 0) return;
+        s.replace(dof, 16, "0000000000000000");
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (FILE* f = _wfopen(p.c_str(), L"wb")) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
+        return;
+    }
+}
+
 /* Replace the save with the files in `from` (and the trophies with `troph`, when given). */
 static bool put_save(const wstring& from, const wstring& troph)
 {
     clear_flat(save_dir());
     bool ok = copy_flat(from, save_dir());
+    if (ok) adopt_save(save_dir());
     if (!troph.empty() && is_dir(troph)) ok &= copy_flat(troph, trophy_dir());
     return ok;
 }

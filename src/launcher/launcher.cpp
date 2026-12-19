@@ -509,9 +509,22 @@ static bool write_utf8(const wstring& path, const string& text)
     return ok && n == text.size();
 }
 
+/* What to run instead when no helper answers: the launcher was started some other way (umu-run or
+ * Proton on MotorStormLauncher.exe directly, a Lutris or Heroic entry...), and Proton cannot start
+ * the Linux build for it (GitHub #23: an update's Build game failed with "Nothing answered"). */
+static wstring no_helper_text()
+{
+    wstring sh = unix_path(g_root);
+    sh = sh.empty() ? wstring(L"MotorStormPR.sh") : L"\"" + sh + (sh.back() == L'/' ? L"" : L"/") + L"MotorStormPR.sh\"";
+    return L"This launcher was started without its Linux helper, so Build game, Play and mod builds cannot run from it.\r\n"
+           L"   Start the launcher with:   " + sh + L" --launcher\r\n"
+           L"   (the MotorStorm PCific Rift Launcher menu entry does), or build from a terminal with:   " + sh + L" --rebuild\r\n"
+           L"   After an update, the build needs your disc as set up last time and takes 30 to 90 minutes.\r\n";
+}
+
 /* Run verb (build | mod | play | open) with arg through the helper; its output goes to the log
- * unless quiet. Returns the exit code, or -1 when no helper answers. */
-static DWORD run_unix(const wstring& verb, const wstring& arg, bool quiet = false)
+ * unless quiet. Returns the exit code, or -1 when no helper answers within wait_ms. */
+static DWORD run_unix(const wstring& verb, const wstring& arg, bool quiet = false, ULONGLONG wait_ms = 10000)
 {
     const wstring dir = g_root + L"\\launcher_ipc";
     CreateDirectoryW(dir.c_str(), nullptr);
@@ -542,10 +555,9 @@ static DWORD run_unix(const wstring& verb, const wstring& arg, bool quiet = fals
         }
         if (finished) break;
         /* The helper takes a request within a second; still there after 10 s means no helper. */
-        if (GetTickCount64() - t0 > 10000 && is_file(req)) {
+        if (GetTickCount64() - t0 > wait_ms && is_file(req)) {
             DeleteFileW(req.c_str());
-            post_log(L"Nothing answered the request. Start the launcher with installer/linux/launch.sh --launcher\r\n"
-                     L"(the MotorStorm PCific Rift Launcher menu entry does).\r\n");
+            if (!quiet) post_log(no_helper_text());
             return (DWORD)-1;
         }
         Sleep(200);
@@ -2048,6 +2060,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     HWND h = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, wx, wy,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, show);
+    /* Linux: say at once when the helper is missing, rather than after a Build game press times out.
+     * Any helper answers a request, an unknown verb included (exit code 2). */
+    if (g_wine)
+        CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            if (run_unix(L"ping", L"", true, 3000) == (DWORD)-1) {
+                post_log(no_helper_text());
+                set_status(L"Started without the Linux helper: see the log for how to start the launcher.");
+            }
+            return 0; }, nullptr, 0, nullptr));
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
         if (IsDialogMessageW(h, &m)) continue;

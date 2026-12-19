@@ -1181,6 +1181,9 @@ void cellPad_poll(void)
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
 
+int (*g_pad_select_hook)(void) = 0;
+int (*g_pad_cross_hook)(void) = 0;
+
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
     { static int _once = 0;
@@ -1250,6 +1253,12 @@ skip_inject: ;
 
     {
     PadHostState* hs = &s_host_state[port_no];
+    /* g_pad_cross_hook (MotorStorm's drive test: death cam skip) presses Cross in
+     * the host state, as PAD_AUTO_CROSS does: added to the finished packet the
+     * game ignored it. */
+    if (port_no == 0 && g_pad_cross_hook && g_pad_cross_hook()) {
+        hs->buttons |= CELL_PAD_CTRL_CROSS; hs->press_cross = 255; s_data_fresh[0] = 1;
+    }
     u32 setting = s_port_setting[port_no];
 
     /* Determine data length based on port settings */
@@ -1348,6 +1357,11 @@ skip_inject: ;
               }
           }
       } }
+
+    /* g_pad_select_hook: a game-side helper (MotorStorm's drive test,
+     * src/drive_test.cpp) asks for SELECT on pad 0 while it returns non-zero. */
+    if (port_no == 0 && g_pad_select_hook && g_pad_select_hook())
+        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)CELL_PAD_CTRL_SELECT;
 
     /* PAD_FILE=<path> -- closed-loop input. Each poll, if the file holds a
      * button mask (same encoding as PAD_SCRIPT), press it for a fixed number

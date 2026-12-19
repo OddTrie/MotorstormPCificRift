@@ -1,5 +1,7 @@
-/* Autopilot for unattended runs (trailer footage, tests): MS_AUTOPILOT=1 lets
- * the game's own AI drive the local player.
+/* Drive test for unattended runs (release checks, footage): MS_AUTOPILOT=1
+ * lets the game's own AI drive the local player. Off unless that is set, and
+ * never in online play: it stops while the game is online (ms_online_active),
+ * and the lobby refuses to connect while it is set (ms_drive_test_on).
  *
  * Every Competitor (constructor func_00136AF0) embeds all of its controls
  * objects: JoyStickControls at +0x1934 (its input map at +0x1938), AIControls
@@ -17,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <mutex>
 #include <windows.h>
 
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
@@ -30,11 +33,116 @@ static volatile ULONGLONG g_drive_poll_ms;
  * a race is on, whatever the front-end mode word says (main.cpp, GitHub #19). */
 extern "C" unsigned long long ms_drive_poll_ms(void) { return g_drive_poll_ms; }
 
-static int ap_on()
+/* Stuck rescue: the AI sometimes wedges the player in scenery and sits at the
+ * "Reset To Track" prompt for the rest of the run. Under the autopilot, when
+ * the player has moved under 3 m in 8 s, press SELECT (reset to track) for
+ * 400 ms, then wait 12 s before trying again. MS_AUTOPILOT_UNSTICK=0 turns it off. */
+extern "C" int (*g_pad_select_hook)(void);
+static volatile ULONGLONG g_select_until;
+static int ap_select_hook(void) { return GetTickCount64() < g_select_until; }
+/* Local players: every Competitor whose JoyStickControls the game reads, seen in
+ * the last 3 s. Split screen has up to four; the autopilot drives them all. */
+static uint32_t g_locals[4]; static ULONGLONG g_locals_t[4];
+static int local_slot(uint32_t comp)
+{
+    const ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < 4; i++) if (g_locals[i] == comp && now - g_locals_t[i] < 3000) return i;
+    return -1;
+}
+static int local_note(uint32_t comp)
+{
+    const ULONGLONG now = GetTickCount64();
+    int free_i = -1;
+    for (int i = 0; i < 4; i++) {
+        if (g_locals[i] == comp) { g_locals_t[i] = now; return i; }
+        if (free_i < 0 && (!g_locals[i] || now - g_locals_t[i] >= 3000)) free_i = i;
+    }
+    if (free_i < 0) return 0;
+    g_locals[free_i] = comp; g_locals_t[free_i] = now;
+    return free_i;
+}
+static void ap_unstick(uint32_t comp, int li)
 {
     static int on = -1;
+    if (on < 0) { const char* e = getenv("MS_AUTOPILOT_UNSTICK"); on = !(e && e[0] == '0'); }
+    if (!on || li < 0 || li > 3) return;
+    static uint32_t last_comp_[4]; static ULONGLONG t_ref_[4], t_cool_[4]; static float ref_[4][3];
+    uint32_t& last_comp = last_comp_[li]; ULONGLONG& t_ref = t_ref_[li]; ULONGLONG& t_cool = t_cool_[li]; float* ref = ref_[li];
+    const ULONGLONG now = GetTickCount64();
+    float p[3];
+    for (int i = 0; i < 3; i++) { uint32_t r = vm_read32(comp + 0x3D0 + 4 * i); memcpy(&p[i], &r, 4); }
+    if (!(p[0] == p[0] && p[1] == p[1] && p[2] == p[2])) return;
+    if (comp != last_comp || !t_ref) { last_comp = comp; t_ref = now; memcpy(ref, p, sizeof ref_[0]); return; }
+    const float dx = p[0] - ref[0], dy = p[1] - ref[1], dz = p[2] - ref[2];
+    if (dx * dx + dy * dy + dz * dz > 9.0f) { t_ref = now; memcpy(ref, p, sizeof ref_[0]); return; }
+    if (now - t_ref < 8000 || now < t_cool) return;
+    g_select_until = now + 400; t_cool = now + 12000;
+    t_ref = now; memcpy(ref, p, sizeof ref_[0]);
+    static int n; if (n++ < 20) fprintf(stderr, "[autopilot] player stuck 8 s: SELECT (reset to track)\n");
+}
+
+/* Death cam skip: after a wreck the game plays the death cam, and once
+ * CanSkipDeathCam (a script function the race HUD polls to show "Press X To
+ * Skip") says yes, Cross skips it. Under the autopilot, hold Cross then
+ * (1 s down, retried every 1.5 s): the game allows it 2.5 s into the death
+ * cam. 150 ms taps were ignored; the skips that worked came from the test
+ * script's PAD_AUTO_CROSS hold. MS_AUTOPILOT_SKIP_DEATHCAM=0 turns it off. */
+extern "C" int (*g_pad_cross_hook)(void);
+extern "C" void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+void func_00770470(ppu_context* ctx);                 /* CanSkipDeathCam (lifted) */
+enum : uint32_t { OPD_SKIPCAM = 0x0107C5E8u, FN_SKIPCAM = 0x00770470u, EA_SKIPCAM = 0x0102F080u };
+static volatile ULONGLONG g_cross_until, g_cross_next;
+static int ap_cross_hook(void) { return GetTickCount64() < g_cross_until; }
+static int ap_on();
+static void ap_skip_deathcam(ppu_context* ctx)
+{
+    func_00770470(ctx);
+    if ((uint32_t)ctx->gpr[3] == 0 || !ap_on()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_cross_next) return;
+    g_cross_until = now + 1000; g_cross_next = now + 1500;   /* 150 ms taps were ignored */
+    static int n; if (n++ < 20) fprintf(stderr, "[autopilot] death cam: Cross (skip)\n");
+}
+extern "C" void ms_autopilot_init(void)
+{
+    const char* e = getenv("MS_AUTOPILOT");
+    if (!(e && e[0] == '1') || !vm_base) return;
+    e = getenv("MS_AUTOPILOT_SKIP_DEATHCAM");
+    if (e && e[0] == '0') return;
+    uint32_t v; memcpy(&v, vm_base + OPD_SKIPCAM, 4); v = _byteswap_ulong(v);
+    if (v != FN_SKIPCAM) { fprintf(stderr, "[autopilot] death cam skip: unexpected executable\n"); return; }
+    ppu_register_function(EA_SKIPCAM, ap_skip_deathcam);
+    v = _byteswap_ulong(EA_SKIPCAM); memcpy(vm_base + OPD_SKIPCAM, &v, 4);
+    g_pad_cross_hook = ap_cross_hook;
+    fprintf(stderr, "[autopilot] death cam skip on\n");
+}
+
+extern "C" int ms_online_active(void);       /* online/ms_lobby.cpp */
+static int ap_set();
+/* The lobby asks this before connecting: online play never has the drive test. */
+extern "C" int ms_drive_test_on(void) { return ap_set(); }
+static int ap_on()
+{
+    if (!ap_set()) return 0;
+    if (ms_online_active()) {
+        static int said; if (!said++) fprintf(stderr, "[autopilot] off: the game is online\n");
+        return 0;
+    }
+    return 1;
+}
+static int ap_set()
+{
+    static int on = -1, races = -1, over_prev;
     if (on < 0) { const char* e = getenv("MS_AUTOPILOT"); on = (e && e[0] == '1') ? 1 : 0;
-                  if (on) fprintf(stderr, "[autopilot] on: the AI drives the local player\n"); }
+                  if (on) { fprintf(stderr, "[autopilot] on: the AI drives the local players\n");
+                            g_pad_select_hook = ap_select_hook; }
+                  e = getenv("MS_AUTOPILOT_RACES"); races = (e && *e) ? atoi(e) : 0; }
+    /* MS_AUTOPILOT_RACES=<n> (test): hand the car back to the pad after n races end. */
+    if (on && races > 0 && vm_base) {
+        const int over = *(const volatile uint8_t*)(vm_base + 0x0123FD92u);
+        if (over && !over_prev && --races == 0) { on = 0; fprintf(stderr, "[autopilot] off: race over, pad drives now\n"); }
+        over_prev = over;
+    }
     return on;
 }
 
@@ -80,6 +188,7 @@ extern "C" int ms_autopilot_axis(ppu_context* ctx, int slot)
     const uint32_t ai = vm_read32(comp + 0x1FAC);
     if (ai != comp + 0x1FC0u) return 0;
     g_player_comp = comp;   /* kept with the autopilot off too: ms_player_competitor */
+    const int li = local_note(comp);
     /* The game is reading the player's driving controls: a race is on. Not on
      * the first-start Choose Your Driver screen (GitHub #23), which reads them
      * for a competitor that is not on a track: its track position (+0x2D0) is
@@ -97,6 +206,7 @@ extern "C" int ms_autopilot_axis(ppu_context* ctx, int slot)
         return 1;
     }
     static const uint16_t off[6] = { 0x224, 0x224, 0x228, 0x22C, 0x230, 0x234 };
+    if (slot == 0) ap_unstick(comp, li);
     const uint32_t raw = vm_read32(ai + off[slot]);
     float f; memcpy(&f, &raw, 4);
     if (!(f == f)) f = 0.0f;
@@ -130,7 +240,7 @@ extern "C" void ms_autopilot_ai_update(ppu_context* ctx)
 {
     if (!ap_on()) return;
     const uint32_t comp = (uint32_t)ctx->gpr[5];
-    if (comp != g_player_comp) {
+    if (local_slot(comp) < 0) {
         if (!g_anchor) g_anchor = comp;
         if (comp == g_anchor) g_gen++;
         g_r7 = (uint32_t)ctx->gpr[7]; g_r2 = (uint32_t)ctx->gpr[2]; g_dt = ctx->fpr[1];
@@ -173,14 +283,17 @@ extern "C" int ms_autopilot_boost(ppu_context* ctx)
             static int hold_ms = -1, blog = -1;
             if (hold_ms < 0) { const char* h = getenv("MS_AUTOPILOT_BOOST_HOLD"); hold_ms = h ? atoi(h) : 400;
                                const char* l = getenv("MS_AUTOPILOT_BOOST_LOG"); blog = (l && l[0] == '1'); }
-            static ULONGLONG last_on; static int prev = -1, ntr;
+            /* Per local player: one shared hold made every split-screen player
+             * boost whenever any one's AI asked, until their engines blew. */
+            static ULONGLONG last_on[5]; static int prev[5] = { -1, -1, -1, -1, -1 }, ntr;
+            const int sl = local_slot(comp) + 1;                  /* 0: not a local player */
             const ULONGLONG now = GetTickCount64();
             const int raw = (ctx->gpr[3] & 0xFF) != 0;
-            if (blog && raw != prev && ntr++ < 200)
-                fprintf(stderr, "[autopilot] AI boost raw %d at %llu ms\n", raw, (unsigned long long)now);
-            prev = raw;
-            if (raw) last_on = now;
-            else if (hold_ms > 0 && last_on && now - last_on < (ULONGLONG)hold_ms) ctx->gpr[3] = 1;
+            if (blog && raw != prev[sl] && ntr++ < 200)
+                fprintf(stderr, "[autopilot] AI boost raw %d at %llu ms (slot %d)\n", raw, (unsigned long long)now, sl - 1);
+            prev[sl] = raw;
+            if (raw) last_on[sl] = now;
+            else if (hold_ms > 0 && last_on[sl] && now - last_on[sl] < (ULONGLONG)hold_ms) ctx->gpr[3] = 1;
             static int n; if (raw && n++ < 5) fprintf(stderr, "[autopilot] AI boost\n");
             return 1;
         }
@@ -194,7 +307,7 @@ extern "C" int ms_autopilot_boost(ppu_context* ctx)
 extern "C" void ms_autopilot_ai_pre(ppu_context* ctx)
 {
     if (!ap_on()) return;
-    if ((uint32_t)ctx->gpr[4] == g_player_comp) return;
+    if (local_slot((uint32_t)ctx->gpr[4]) >= 0) return;
     g_pre5 = (uint32_t)ctx->gpr[5]; g_pre6 = (uint32_t)ctx->gpr[6]; g_have_pre = 1;
 }
 
@@ -212,12 +325,18 @@ extern "C" void ms_autopilot_list(ppu_context* ctx)
         static int said; if (said++ < 3) fprintf(stderr, "[autopilot] AI list not as expected (n %u arr 0x%08X)\n", n, arr);
         return;
     }
-    for (uint32_t i = 0; i < n; i++) if (vm_read32(arr + 4 * i) == g_player_comp) return;
-    if (vm_read32(g_player_comp + 0x1FA8) != 0x01035258u) return;
-    vm_write32(arr + 4 * n, g_player_comp);
-    ctx->gpr[3] = n + 1;
-    static int said2; if (said2++ < 1) fprintf(stderr, "[autopilot] player 0x%08X added to the AI list (%u AI); +0x280 %u +0x288 %u\n",
-        g_player_comp, n, (unsigned)vm_read8(g_player_comp + 0x280), (unsigned)vm_read32(g_player_comp + 0x288));
+    /* Every local player (split screen: up to four). */
+    uint32_t m = n;
+    for (int k = 0; k < 4; k++) {
+        const uint32_t pc = g_locals[k];
+        if (!pc || local_slot(pc) < 0) continue;
+        bool there = false;
+        for (uint32_t i = 0; i < m; i++) if (vm_read32(arr + 4 * i) == pc) { there = true; break; }
+        if (there || vm_read32(pc + 0x1FA8) != 0x01035258u || m >= 56) continue;
+        vm_write32(arr + 4 * m, pc); m++;
+        static int said2; if (said2++ < 4) fprintf(stderr, "[autopilot] player 0x%08X added to the AI list (%u AI)\n", pc, n);
+    }
+    ctx->gpr[3] = m;
 }
 
 /* func_00040A24 asks the competitor manager how many AI competitors race
@@ -231,3 +350,4 @@ extern "C" uint64_t ms_autopilot_ai_count(ppu_context* ctx)
     static int said; if (said++ < 1) fprintf(stderr, "[autopilot] no AI competitors: running the AI loop for the player\n");
     return 1;
 }
+

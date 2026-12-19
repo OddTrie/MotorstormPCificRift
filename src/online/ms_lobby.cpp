@@ -49,6 +49,7 @@
 
 extern "C" int ms_mods_any_on(void);          /* mod_loader.cpp */
 extern "C" void ms_mods_online_refused(void);
+extern "C" int ms_drive_test_on(void);       /* drive_test.cpp */
 
 namespace {
 
@@ -1705,6 +1706,12 @@ void run()
             if (!FD_ISSET(l.first, &rd)) continue;
             SOCKET s = accept(l.first, nullptr, nullptr);
             if (s == INVALID_SOCKET) continue;
+            if (ms_drive_test_on()) {   /* never online with the drive test */
+                closesocket(s);
+                static ULONGLONG told_dt;
+                if (GetTickCount64() - told_dt > 5000) { told_dt = GetTickCount64(); LOG("refused: the drive test is on"); }
+                continue;
+            }
             if (ms_mods_any_on()) {   /* online play is mod-free */
                 closesocket(s);
                 static ULONGLONG told;

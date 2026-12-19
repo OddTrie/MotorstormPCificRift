@@ -10,7 +10,7 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.13](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.13)**
+**[Download v0.1.14](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.14)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -90,10 +90,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.13-windows-x64-setup.exe`. It needs the Visual Studio
+- **Windows:** `MotorStormPR-0.1.14-windows-x64-setup.exe`. It needs the Visual Studio
   C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.13-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.13-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Linux / Steam Deck:** `MotorStormPR-0.1.14-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.14-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
@@ -147,6 +147,8 @@ on a keyboard, the picture lights the keys you use.
 On Linux and the Steam Deck the launcher runs through Proton: open **MotorStorm PCific Rift
 Launcher** from the app menu (or run `motorstorm-pr --launcher`). The plain MotorStorm PCific Rift
 entry, and the one Setup adds to Steam, start the game straight away.
+
+The launcher needs a small Linux helper for Build game, Play and mod builds, which those entries and `MotorStormPR.sh --launcher` start with it. Opened any other way (umu-run or Proton on `MotorStormLauncher.exe`, a Lutris or Heroic entry), it says so and shows the commands to use. To update an install by unpacking a newer `-linux-x64.tar.xz` over it, run `./MotorStormPR.sh --rebuild` in its folder (it needs the disc you set the game up with), or open the launcher with `./MotorStormPR.sh --launcher` and press **Build game**.
 
 ## Mods
 
