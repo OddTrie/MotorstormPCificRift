@@ -331,6 +331,16 @@ enum {
     TIMER_WATCH = 1,
     WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
 };
+/* Resolution choices (launcher.ini res_scale; RSX_RES_SCALE takes halves). */
+static const wchar_t* const kResVal[] = { L"1", L"1.5", L"2", L"2.5", L"3", L"4" };
+static int res_index(const wstring& v)
+{
+    const double d = _wtof(v.c_str());
+    int best = 0;
+    for (int i = 1; i < (int)(sizeof kResVal / sizeof kResVal[0]); i++)
+        if (std::abs(_wtof(kResVal[i]) - d) < std::abs(_wtof(kResVal[best]) - d)) best = i;
+    return best;
+}
 static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name, g_lang;
 static HWND g_btn[5];
 static void load_settings(); static void wheel_env();
@@ -824,10 +834,10 @@ static void play()
     wstring display = dev.substr(dev.rfind(L'\\') + 1);          /* \\.\DISPLAY3 -> DISPLAY3 */
     int fps = SendMessageW(g_fps, CB_GETCURSEL, 0, 0) == 1 ? 30 : 60;
     int vol = (int)SendMessageW(g_volume, TBM_GETPOS, 0, 0);
-    int res = (int)SendMessageW(g_res, CB_GETCURSEL, 0, 0) + 1;
-    if (res < 1 || res > 4) res = 1;
+    int res = (int)SendMessageW(g_res, CB_GETCURSEL, 0, 0);
+    if (res < 0 || res >= (int)(sizeof kResVal / sizeof kResVal[0])) res = 0;
     int o3 = SendMessageW(g_fxc, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
-    ini_set(L"res_scale", std::to_wstring(res)); ini_set(L"fxc_o3", std::to_wstring(o3));
+    ini_set(L"res_scale", kResVal[res]); ini_set(L"fxc_o3", std::to_wstring(o3));
     int logo = SendMessageW(g_logo, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
     ini_set(L"recomp_logo", std::to_wstring(logo));
     int fs = SendMessageW(g_fullscreen, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
@@ -838,10 +848,10 @@ static void play()
     wheel_env();
     wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) +
-                  L" -ResScale " + std::to_wstring(res) + L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
+                  L" -ResScale " + kResVal[res] + L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
     if (!display.empty()) cmd += L" -Display " + display;
     post_log(L"\r\n== Starting the game on " + display + L", " + std::to_wstring(fps) + L" FPS, volume " + std::to_wstring(vol) + L"%, resolution " +
-             std::to_wstring(res) + L"x" + (o3 ? L", faster shaders" : L"") + (fs ? L", fullscreen" : L"") + L"\r\n");
+             kResVal[res] + L"x" + (o3 ? L", faster shaders" : L"") + (fs ? L", fullscreen" : L"") + L"\r\n");
     if (fps == 60) post_log(wstring(L"   ") + FPS60_WARN + L"\r\n");
     if (!backup_save(L"before Play")) post_log(L"   Could not back up the save (save-backups folder).\r\n");
     g_launching = true; update_buttons();
@@ -950,7 +960,8 @@ static void create_controls()
     g_fullscreen = ctl(L"BUTTON", L"Fullscreen", BS_AUTOCHECKBOX | WS_TABSTOP, 362, 68, 100, 22, ID_FULLSCREEN);
     ctl(L"STATIC", L"Resolution", SS_LEFT, 22, 104, 64, 20, 0);
     g_res = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 92, 100, 250, 120, ID_RES);
-    for (const wchar_t* t : {L"1x  1280 x 720 (native 720p)", L"2x  2560 x 1440 (1440p)", L"3x  3840 x 2160 (4K)", L"4x  5120 x 2880 (5K)"})
+    for (const wchar_t* t : {L"1x  1280 x 720 (native 720p)", L"1.5x  1920 x 1080 (1080p)", L"2x  2560 x 1440 (1440p)",
+                             L"2.5x  3200 x 1800 (1800p)", L"3x  3840 x 2160 (4K)", L"4x  5120 x 2880 (5K)"})
         SendMessageW(g_res, CB_ADDSTRING, 0, (LPARAM)t);
     ctl(L"STATIC", L"Frame rate", SS_LEFT, 362, 104, 64, 20, 0);
     g_fps = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 430, 100, 188, 100, ID_FPS);
@@ -1046,7 +1057,7 @@ static void load_settings()
     if (ini_get(L"fps", L"60") != L"30") post_log(wstring(FPS60_WARN) + L"\r\n");
     int vol = _wtoi(ini_get(L"volume", L"100").c_str());
     SendMessageW(g_volume, TBM_SETPOS, TRUE, std::clamp(vol, 0, 100));
-    SendMessageW(g_res, CB_SETCURSEL, std::clamp(_wtoi(ini_get(L"res_scale", L"1").c_str()), 1, 4) - 1, 0);
+    SendMessageW(g_res, CB_SETCURSEL, res_index(ini_get(L"res_scale", L"1")), 0);
     SendMessageW(g_fxc, BM_SETCHECK, ini_get(L"fxc_o3", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(g_logo, BM_SETCHECK, ini_get(L"recomp_logo", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(g_fullscreen, BM_SETCHECK, ini_get(L"fullscreen", L"0") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1971,14 +1982,14 @@ static int cli_play()
     backup_save(L"before Play");
     const int fps = ini_get(L"fps", L"60") == L"30" ? 30 : 60;
     const int vol = std::clamp(_wtoi(ini_get(L"volume", L"100").c_str()), 0, 100);
-    const int res = std::clamp(_wtoi(ini_get(L"res_scale", L"1").c_str()), 1, 4);
+    const wchar_t* const res = kResVal[res_index(ini_get(L"res_scale", L"1"))];
     const int o3 = ini_get(L"fxc_o3", L"1") == L"0" ? 0 : 1;
     const int logo = ini_get(L"recomp_logo", L"1") == L"0" ? 0 : 1;
     /* Big Picture mode is played from the couch: full screen. */
     const int fs = ini_get(L"fullscreen", L"0") == L"1" || env(L"RECOMPLAUNCHER_MODE") == L"bigpicture" ? 1 : 0;
     const wstring display = ini_get(L"display", L"");
     wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
-                  std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) + L" -ResScale " + std::to_wstring(res) +
+                  std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) + L" -ResScale " + res +
                   L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
     if (!display.empty()) cmd += L" -Display " + display;
     return (int)run_inherited(cmd);

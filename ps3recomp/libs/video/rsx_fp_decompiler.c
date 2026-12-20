@@ -15,21 +15,32 @@
 #include <string.h>
 #include "ps3emu/log_first.h"
 
-unsigned rsx_res_scale(void)
+static unsigned s_scale2;
+
+/* RSX_RES_SCALE: 1-4 in steps of 0.5 ("1.5", "2.5"). Kept in halves. */
+unsigned rsx_res_scale2(void)
 {
-    static unsigned scale;
-    if (!scale) {
+    unsigned scale2 = s_scale2;
+    if (!scale2) {
         const char* e = getenv("RSX_RES_SCALE");
-        int v = e ? atoi(e) : 1;
-        if (v < 1) v = 1;
-        if (v > 4) v = 4;
-        scale = (unsigned)v;
-        if (scale > 1) {
-            fprintf(stderr, "[resscale] internal resolution x%u\n", scale);
+        int v = e && *e ? (int)(atof(e) * 2.0 + 0.5) : 2;
+        if (v < 2) v = 2;
+        if (v > 8) v = 8;
+        scale2 = (unsigned)v;
+        if (scale2 > 2) {
+            fprintf(stderr, "[resscale] internal resolution x%g\n", scale2 * 0.5);
             fflush(stderr);
         }
+        s_scale2 = scale2;
     }
-    return scale;
+    return scale2;
+}
+
+/* Whole-number scale for code that only handles those (the opt-in live draw
+ * engine): 1.5x reads as 2. */
+unsigned rsx_res_scale(void)
+{
+    return (rsx_res_scale2() + 1) / 2;
 }
 
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
@@ -695,9 +706,9 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
         out_puts(p, text);
     }
     /* A shadow map is a depth target, held at RSX_RES_SCALE x its guest size. */
-    if (d->unnormalized && rsx_res_scale() > 1) {
+    if (d->unnormalized && rsx_res_scale2() > 2) {
         snprintf(text, sizeof text, "    float2 uv = coordinate.xy * %.9g / size;\n",
-                 (double)rsx_res_scale());
+                 rsx_res_scale2() * 0.5);
         out_puts(p, text);
     } else
     out_puts(p, d->unnormalized ? "    float2 uv = coordinate.xy / size;\n" :
@@ -1571,11 +1582,11 @@ static int rsx_fp_decompile_internal(
      * centers, 0 for HALF). A backend that leaves both 0 gets the host position. */
     if (strstr(o.p, "_rsx_wpos(")) {
         /* RSX_RES_SCALE: SV_POSITION counts host pixels, S per guest pixel. */
-        if (rsx_res_scale() > 1) {
+        if (rsx_res_scale2() > 2) {
             char rs[160];
             snprintf(rs, sizeof rs,
                 "#define _rsx_ws(p) float4((p).xy * %.9g, (p).z, (p).w)\n",
-                1.0 / (double)rsx_res_scale());
+                2.0 / (double)rsx_res_scale2());
             out_puts(&p, rs);
             out_puts(&p, buffered
                 ? "#define _rsx_wpos(p) float4(_rsx_ws(p).x + fp_alpha.z, "

@@ -673,6 +673,9 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
  *    projection y 1.1805 from ~3 s after the start on, through every boost;
  *    after a camera cut (wreck) it eases back out the same way. With all the
  *    factors 0 instead it held the narrow standing-start view (y 1.87).
+ *    The zoom is a dolly zoom: CLOSE_IN_ZOOM_FACTOR moves the camera toward
+ *    the car as it rises, so with the zoom held at 1 the camera sat pulled in
+ *    (distance 3.2 vs 5.2); it becomes 0 too (distance 5.4).
  * On (the default) leaves the files alone.
  * ----------------------------------------------------------------------*/
 static int g_cam_shake = 1, g_cam_zoom = 1;
@@ -710,6 +713,7 @@ static std::vector<uint8_t> cam_patch(const std::vector<uint8_t>& in, int* edits
         { "FOV_ZOOM_SPEED_BOOST_FACTOR", " 100.0", true },
         { "FOV_ZOOM_ACCEL_FACTOR", " 0.0", true }, { "FOV_ZOOM_DECEL_FACTOR", " 0.0", true },
         { "FOV_ZOOM_ACCEL_BOOST_FACTOR", " 0.0", true },
+        { "CLOSE_IN_ZOOM_FACTOR", " 0.0", true },
     };
     std::string s(in.begin(), in.end()), out;
     out.reserve(s.size() + 64);
@@ -2065,7 +2069,7 @@ extern "C" void mods_init(void)
             mix(&a.nFileSizeLow, 4); mix(&a.nFileSizeHigh, 4); mix(&a.ftLastWriteTime, 8);
         }
         if (g_gfx_on) { static const char tag[] = "gfx1"; mix(tag, sizeof tag); mix(&g_gfx, sizeof g_gfx); }
-        if (g_cam_on) { static const char tag[] = "cam2"; mix(tag, sizeof tag); mix(&g_cam_shake, sizeof g_cam_shake); mix(&g_cam_zoom, sizeof g_cam_zoom); }
+        if (g_cam_on) { static const char tag[] = "cam3"; mix(tag, sizeof tag); mix(&g_cam_shake, sizeof g_cam_shake); mix(&g_cam_zoom, sizeof g_cam_zoom); }
         char stamp[32]; snprintf(stamp, sizeof stamp, "%016llx", (unsigned long long)h);
         const std::string root = g_dir + "\\_cache\\hdd1";
         std::string old;

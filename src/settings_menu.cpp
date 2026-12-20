@@ -407,7 +407,7 @@ static std::string value_text(const Setting& s)
 {
     char b[32];
     if (&s == &g_set[S_FPS]) snprintf(b, sizeof b, "%d fps", s.value);
-    else if (&s == &g_set[S_RES]) snprintf(b, sizeof b, "%dx (%dp)", s.value, 720 * s.value);
+    else if (&s == &g_set[S_RES]) snprintf(b, sizeof b, "%gx (%dp)", s.value * 0.5, 360 * s.value);
     else if (&s == &g_set[S_VOL]) snprintf(b, sizeof b, "%d%%", s.value);
     else if (&s == &g_set[S_SHADOWS] || &s == &g_set[S_EFFECTS] || &s == &g_set[S_DETAIL]) {
         static const char* const lv[4] = { "Low", "Medium", "High", "Ultra" };
@@ -422,6 +422,12 @@ static std::string value_text(const Setting& s)
 static int boot_value(const Setting& s, const char* env)
 {
     const char* e = env ? getenv(env) : nullptr;
+    if (&s == &g_set[S_RES]) {   /* "1.5" -> 3 */
+        char iv[16] = "";
+        if (!(e && *e)) GetPrivateProfileStringA("launcher", s.key, "1", iv, sizeof iv, g_ini);
+        const int v = (int)(atof(e && *e ? e : iv) * 2.0 + 0.5);
+        return std::clamp(v == 7 ? 8 : v, s.lo, s.hi);
+    }
     int v = e && *e ? atoi(e) : (int)GetPrivateProfileIntA("launcher", s.key, s.def, g_ini);
     return std::clamp(v, s.lo, s.hi);
 }
@@ -432,6 +438,14 @@ static void save_changed()
     g_dirty = false;
     for (Setting& s : g_set) {
         char v[16]; snprintf(v, sizeof v, "%d", s.value);
+        if (&s == &g_set[S_RES]) {
+            char cur[16] = "";
+            snprintf(v, sizeof v, "%g", s.value * 0.5);
+            GetPrivateProfileStringA("launcher", s.key, "", cur, sizeof cur, g_ini);
+            if (strcmp(cur, v) && !WritePrivateProfileStringA("launcher", s.key, v, g_ini))
+                SLOG("could not write %s to %s (%lu)", s.key, g_ini, GetLastError());
+            continue;
+        }
         if ((int)GetPrivateProfileIntA("launcher", s.key, -1, g_ini) != s.value &&
             !WritePrivateProfileStringA("launcher", s.key, v, g_ini))
             SLOG("could not write %s to %s (%lu)", s.key, g_ini, GetLastError());
@@ -447,6 +461,7 @@ static void change(int dir)
 {
     Setting& s = g_set[g_sel];
     int v = s.value + dir * s.step;
+    if (g_sel == S_RES && v == 7) v += dir;   /* 1x 1.5x 2x 2.5x 3x 4x, as in the launcher */
     if (s.step == s.hi - s.lo) v = s.value == s.lo ? s.hi : s.lo;   /* two values: toggle */
     v = std::clamp(v, s.lo, s.hi);
     if (v == s.value) return;
