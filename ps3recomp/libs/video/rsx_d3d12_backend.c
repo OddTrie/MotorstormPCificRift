@@ -1042,6 +1042,10 @@ static HWND create_window(u32 width, u32 height, const char* title)
     RegisterClassExA(&wc);
 
     RECT wr = {0, 0, (LONG)width, (LONG)height};
+    /* PS3_WINDOW_SIZE=<w>x<h> (testing): another client size, e.g. 1680x720 to see 21:9
+     * on a 16:9 monitor. The picture is stretched to it like a resized window. */
+    { const char* e = getenv("PS3_WINDOW_SIZE"); int w, h;
+      if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { wr.right = w; wr.bottom = h; } }
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
 
     /* Keep the display awake (see rsx_null_backend.c). */
@@ -7081,6 +7085,20 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
  * vp_cb slot. Runs at record time so every draw keeps the constants that
  * were live when the guest issued it. */
 void rsx_host_hud_scale(float* sx, float* sy);   /* below, with the host overlays */
+static volatile LONG s_hud_rframe;   /* frames as recorded, counted in render_frame */
+/* Are the 2D draws the race HUD (driving), whose pieces go to the screen edges, or a
+ * menu (front end, pause, results), which stays together? One answer per frame, so a
+ * screen is never placed half one way and half the other. HUD_MENU_PIN=1: always pin
+ * (before GitHub issue 36). */
+static int hud_pin_edges(void)
+{
+    extern int (*volatile cellPad_host_ui_state)(void);   /* cellPad_ui.h: 0 = driving */
+    static int old = -1, pin = 1; static LONG fr = -1;
+    if (old < 0) { const char* e = getenv("HUD_MENU_PIN"); old = e && *e == '1'; }
+    if (old) return 1;
+    if (fr != s_hud_rframe) { fr = s_hud_rframe; pin = !cellPad_host_ui_state || cellPad_host_ui_state() == 0; }
+    return pin;
+}
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -7338,6 +7356,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
      * draw keeps its shape (rsx_host_hud_scale) and is pinned by where it sits:
      * wholly left of centre to the left edge, wholly right to the right edge,
      * across the middle stays centred; backgrounds and fades fill the window.
+     * Menus (hud_pin_edges) are not pinned: all of it stays centred together.
      * On a narrower window the layer stays together in the middle. hud_place
      * does the same for the host layers. */
     if (dr && dr->rt_off == 0 && dr->rt_w == 0 && dr->blend) {
@@ -7361,7 +7380,12 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             /* Across (nearly) the whole screen in an axis: a background, a
              * fade or a full-width bar. The menus draw their backdrops a
              * little inside or outside the edges (a slow zoom), so 90%. */
-            const int full[2] = { known && mn[0] <= -0.9f && mx[0] >= 0.9f, known && mn[1] <= -0.9f && mx[1] >= 0.9f };
+            int full[2] = { known && mn[0] <= -0.9f && mx[0] >= 0.9f, known && mn[1] <= -0.9f && mx[1] >= 0.9f };
+            /* The menus' video (a frame-sized A8R8G8B8 picture) on a wide window: the
+             * wider the window, the narrower the game draws it (x 0.941 at 21:9, 0.890 at
+             * 32:9, 0.881 at 48:9), so at 32:9 it missed the 90% and kept black bars. */
+            if (known && s[0] < 1.0f && full[1] && dr->tex[0].set && (dr->tex[0].fmt & ~0x60u) == 0x85 &&
+                dr->tex[0].w == s_d3d.width && dr->tex[0].h == s_d3d.height && mn[0] <= -0.8f && mx[0] >= 0.8f) full[0] = 1;
             /* On a taller window (squeezed up and down) two kinds of draw that
              * reach the edges are part of the menu, not a backdrop, and keep
              * with the labels drawn over them: a layer of menu art the frame's
@@ -7382,6 +7406,11 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                      * only as long as the screen just gets longer. */
                     if (full[k ^ 1]) s[k ^ 1] = 1.0f / s[k];
                     s[k] = 1.0f;
+                    /* The menus' video backdrop: the game itself reshapes it a little for
+                     * the camera's aspect (x 0.941, y 1.070 at 21:9), which left black bars
+                     * at the sides. Undo that, so it fills the window in its own shape. */
+                    { const float hl = 0.5f * (mx[k] - mn[k]), hs = 0.5f * (mx[k ^ 1] - mn[k ^ 1]);
+                      if (full[k ^ 1] && hl < 0.999f && hs > 1.001f) { s[k] = 1.0f / hl; s[k ^ 1] /= hs; } }
                     break;
                 }
                 /* Pinned to a side only across: menus stack their rows
@@ -7389,6 +7418,10 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                  * and bottom pulls them apart, so a taller window keeps the
                  * 2D layer together in the middle. */
                 if (k == 1) continue;
+                /* The same goes for menus on a wider window: a box across the middle
+                 * stayed while its text, wholly left of it, went to the left edge
+                 * (GitHub issue 36). Only the race HUD is pulled apart. */
+                if (hud_pin_edges() != 1) continue;
                 if (mx[k] < -0.05f) off[k] = -(1.0f - s[k]);          /* left */
                 else if (mn[k] > 0.05f) off[k] = 1.0f - s[k];         /* right */
             }
@@ -11045,13 +11078,36 @@ static void render_frame_impl(void)
                 }
                 /* Self-sampled target: snapshot it into s_selfcp now, so the draw
                  * reads the scene as it stands before it. */
+                /* SELFCP_RUN (default 022CD841, 0 = off): fragment programs whose back-to-back
+                 * draws into one target share one copy. MotorStorm's tyre-track decal reads
+                 * only the alpha of the scene pixel under it from the copy and writes that
+                 * alpha back unchanged, so the earlier decals of a run never change what a
+                 * later one reads: the copy taken before the first is exactly the copy each
+                 * would take. Copying the whole scene per decal cost ~1 ms at 3x (12%). */
+                static u32 s_scr_fp[8]; static int s_scr_n = -1;
+                static u32 s_scr_last_d = 0xFFFFFFFFu, s_scr_last_fp, s_scr_last_rt; static ID3D12Resource* s_scr_last_res;
+                if (s_scr_n < 0) { s_scr_n = 0; const char* e = getenv("SELFCP_RUN"); if (!e) e = "22CD841";
+                    while (e && *e && s_scr_n < 8) { char* q; const u32 v = (u32)strtoul(e, &q, 16); if (q == e) break;
+                        if (v) s_scr_fp[s_scr_n++] = v; e = (*q == ',') ? q + 1 : q; } }
+                int scr_skip_rt = -1;
                 if (dr->self_cp) {
-                    u32 done = 0;
+                    int in_list = 0; for (int _k = 0; _k < s_scr_n; _k++) if (s_scr_fp[_k] == dr->fp_addr) in_list = 1;
+                    const int own = off_rt_find(dr->rt_off);
+                    if (in_list && own >= 0 && s_scr_last_d != 0xFFFFFFFFu && (u32)d == s_scr_last_d + 1 &&
+                        s_scr_last_fp == dr->fp_addr && s_scr_last_rt == dr->rt_off && s_selfcp[own].res == s_scr_last_res &&
+                        s_selfcp[own].st == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                        scr_skip_rt = own;
+                    if (in_list && own >= 0) { s_scr_last_d = (u32)d; s_scr_last_fp = dr->fp_addr; s_scr_last_rt = dr->rt_off; s_scr_last_res = s_selfcp[own].res; }
+                    else s_scr_last_d = 0xFFFFFFFFu;
+                } else s_scr_last_d = 0xFFFFFFFFu;
+                if (dr->self_cp) {
+                    u64 done = 0;
+                    if (scr_skip_rt >= 0) done |= 1ull << scr_skip_rt;
                     for (int _u = 0; _u < NTEX && _u < 32; _u++) {
                         if (!(dr->self_cp & (1u << _u))) continue;
                         const int rt = dr->tex_rt[_u];
-                        if (rt < 0 || rt >= 32 || (done & (1u << rt)) || !s_selfcp[rt].res) continue;
-                        done |= 1u << rt;
+                        if (rt < 0 || rt >= MAX_OFF_RTS || (done & (1ull << rt)) || !s_selfcp[rt].res) continue;
+                        done |= 1ull << rt;
                         const D3D12_RESOURCE_STATES back = s_d3d.off_rt[rt].st;
                         if (s_selfcp[rt].st != D3D12_RESOURCE_STATE_COPY_DEST) {
                             D3D12_RESOURCE_BARRIER b = {0};
@@ -11779,6 +11835,17 @@ skip_dump_consider: ;
     { const uint64_t _ftm = RFT_T0(); move_to_next_frame(); RFT_END(PS3_FT_GPU_WAIT, 2, _ftm); }
 
     s_d3d.frame_count++;
+    { extern void sys_timer_note_present(void); sys_timer_note_present(); }
+    /* FRAME_LOG=1 (diagnostic): one line per presented frame: draws and the
+     * time since the previous present. */
+    {   static int fl = -1; static LARGE_INTEGER fq, fp;
+        if (fl < 0) { const char* e = getenv("FRAME_LOG"); fl = e && e[0] == '1'; QueryPerformanceFrequency(&fq); }
+        if (fl) { LARGE_INTEGER t; QueryPerformanceCounter(&t);
+            fprintf(stderr, "[frame] %llu draws %u dt %.1f t=%.3f vb %u vpvb %u ib %u gfv %u gfb %u\n", (unsigned long long)s_d3d.frame_count, s_dbg_last_draws,
+                    fp.QuadPart ? (double)(t.QuadPart - fp.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0,
+                    (double)t.QuadPart / (double)fq.QuadPart,
+                    t_batch->vb_offset, t_batch->vp_vb_offset, t_batch->vp_ib_offset, t_batch->gf_verts, t_batch->gf_vbyte);
+            fp = t; } }
 
     /* RPCS3-style titlebar stats, refreshed once a second: presented FPS,
      * draw count of the last frame, and the backbuffer size. */
@@ -11879,7 +11946,8 @@ static void db_start(void)
     s_db_done = CreateEventA(NULL, FALSE, FALSE, NULL);
     s_db_thread = CreateThread(NULL, 0, db_worker, NULL, 0, NULL);
     if (!s_db_thread) { s_batch_db = 0; return; }
-    SetThreadPriority(s_db_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    { const char* p = getenv("SMALL_CPU_PRIO");   /* main.cpp: 4 logical processors or fewer */
+      SetThreadPriority(s_db_thread, p && *p == '1' ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL); }
     fprintf(stderr, "[RSX] RSX_BATCH_DB: draw batches render on their own thread (=0 reverts)%c", 10);
 }
 
@@ -11896,6 +11964,7 @@ static void pv_flush_pending(void);
 static void render_frame(void)
 {
     pv_flush_pending();
+    if (s_present_this_frame) InterlockedIncrement(&s_hud_rframe);
     if (!s_db_thread) { render_frame_impl(); return; }
     db_wait_idle();
     if (InterlockedExchange(&s_db_title_new, 0) && s_d3d.hwnd)

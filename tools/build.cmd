@@ -2,7 +2,7 @@
 rem Builds the port inside the VS x64 env. Limited jobs: lifted TUs are ~148k lines each.
 rem Two ninja processes on one build tree corrupt build\.ninja_deps (duplicate path ids), after which
 rem every build recompiles all ~425 steps. Refuse to start while another ninja is running.
-tasklist /fi "imagename eq ninja.exe" 2>nul | find /i "ninja.exe" >nul && (echo build.cmd: another ninja.exe is running; wait for it to finish& exit /b 1)
+tasklist /fi "imagename eq ninja.exe" 2>nul | "%SystemRoot%\System32\find.exe" /i "ninja.exe" >nul && (echo build.cmd: another ninja.exe is running; wait for it to finish& exit /b 1)
 call "%~dp0vsenv.cmd" || exit /b 1
 rem Cut off a corrupt .ninja_deps tail that ninja itself fails to recover from (see ninja_deps_check.py).
 rem Not the Store's python.exe alias in WindowsApps: it only prints how to install Python.

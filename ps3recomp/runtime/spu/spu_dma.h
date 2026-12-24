@@ -1005,6 +1005,20 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
  * The list resides in the SPU's local store at `lsa`.
  * Each list element describes a (size, EA) pair for a sub-transfer.
  */
+#define MFC_LIST_AHEAD 8u
+static inline void mfc_list_prefetch(spu_context* spu, uint32_t el)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    el &= SPU_LS_MASK;
+    const uint32_t n = spu_ls_read32(spu, el) & 0x7FFF, ea = spu_ls_read32(spu, el + 4);
+    if (!n) return;
+    _mm_prefetch((const char*)vm_base + ea, _MM_HINT_T0);
+    if ((ea & 63u) + n > 64u) _mm_prefetch((const char*)vm_base + ((ea | 63u) + (uint64_t)1), _MM_HINT_T0);
+#else
+    (void)spu; (void)el;
+#endif
+}
+
 /* Core list runner used by both the initial submit and the stall-ack resume.
  * Transfers elements starting at elem_lsa; on a stall-and-notify element
  * (bit 15 of the size halfword) it PARKS the remainder in the context, raises
@@ -1015,7 +1029,16 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
+    /* Most lists gather small pieces scattered over main memory, each a cache
+     * miss: ask for the pieces MFC_LIST_AHEAD elements early. A hint only: it
+     * reads nothing into the guest and cannot fault on a bad address. */
+    const int ahead = mfc_is_get(base_cmd) && vm_base;
+    if (ahead)
+        for (uint32_t k = 1; k < MFC_LIST_AHEAD && k < num_left; k++)
+            mfc_list_prefetch(spu, elem_lsa + k * 8);
     for (uint32_t i = 0; i < num_left; i++) {
+        if (ahead && i + MFC_LIST_AHEAD < num_left)
+            mfc_list_prefetch(spu, elem_lsa + (i + MFC_LIST_AHEAD) * 8);
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         uint32_t size_and_flags = spu_ls_read32(spu, el);
         uint32_t eal = spu_ls_read32(spu, el + 4);

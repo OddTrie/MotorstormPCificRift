@@ -29,6 +29,7 @@
 #include <thread>
 #include <memory>
 #include <vector>
+#include <filesystem>
 #include <string>
 #include <list>
 #include <unordered_map>
@@ -359,8 +360,14 @@ static void fs_stat_io(int fd, int kind, size_t n, double wait_ms, double total_
  * bypass it. PS3_FS_CACHE_MB=<n> sets the size (default 256), 0 turns it off. */
 static const uint64_t BC_BLOCK  = 256 * 1024;
 static const uint64_t BC_BYPASS = 1024 * 1024;
+/* A block's bytes, not zeroed: a read fills them (std::vector cleared 256 KB before each one). */
+struct bc_buf {
+    std::unique_ptr<uint8_t[]> p;
+    explicit bc_buf(size_t n) : p(new uint8_t[n]) {}
+    uint8_t* data() { return p.get(); }
+};
 struct bc_ent {
-    std::shared_ptr<std::vector<uint8_t>> data;
+    std::shared_ptr<bc_buf> data;
     uint32_t len;
     std::list<uint64_t>::iterator lru;
     bool ahead;                                         /* read ahead, not used yet */
@@ -438,7 +445,7 @@ static int bc_ahead_blocks(void)
     return n;
 }
 /* Insert a block read from the drive. Caller holds g_bc_lock. */
-static void bc_insert_locked(uint64_t key, std::shared_ptr<std::vector<uint8_t>> d, uint32_t len, bool ahead)
+static void bc_insert_locked(uint64_t key, std::shared_ptr<bc_buf> d, uint32_t len, bool ahead)
 {
     if (g_bc_map.find(key) != g_bc_map.end()) return;
     g_bc_lru.push_front(key);
@@ -462,7 +469,7 @@ static void bc_worker(void)
         const uint64_t blk = job.key & ((1ull << 40) - 1);
         FILE*& h = handles[fid];
         if (!h && !path.empty()) h = fopen(path.c_str(), "rb");
-        auto d = std::make_shared<std::vector<uint8_t>>(BC_BLOCK);
+        auto d = std::make_shared<bc_buf>((size_t)BC_BLOCK);
         uint32_t len = 0;
         if (h) {
             const double t0 = fs_now_ms();
@@ -504,7 +511,7 @@ static size_t bc_read(int fd, FILE* f, uint64_t off, uint8_t* dst, uint64_t n)
     while (done < n) {
         const uint64_t pos = off + done, blk = pos / BC_BLOCK, in = pos % BC_BLOCK;
         const uint64_t key = bc_key(fid, blk);
-        std::shared_ptr<std::vector<uint8_t>> d;
+        std::shared_ptr<bc_buf> d;
         uint32_t len = 0, g0 = 0;
         {
             std::unique_lock<std::mutex> g(g_bc_lock);
@@ -529,7 +536,7 @@ static size_t bc_read(int fd, FILE* f, uint64_t off, uint8_t* dst, uint64_t n)
             }
         }
         if (!d) {
-            d = std::make_shared<std::vector<uint8_t>>(BC_BLOCK);
+            d = std::make_shared<bc_buf>((size_t)BC_BLOCK);
             {
                 std::lock_guard<std::mutex> g(g_bc_lock);  /* ask for what follows while this one loads */
                 if (ahead) bc_ahead_locked(fid, blk + 1, blk + 1 + ahead);
@@ -831,6 +838,78 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
     volatile uint8_t* p = (volatile uint8_t*)(vm_base + buf);
     for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
     p[len - 1] = p[len - 1];
+}
+
+/* The game's prefetch into its disk cache (func_003C2270, FIOS op type 17). At every start it
+ * asks for 1,812 whole files in one go, without waiting, to fill /dev_hdd1's cache.dat. FIOS
+ * does not look whether they are there already: it reads all 1.9 GB back, unpacks it on the
+ * SPUs and drops it, which on a slow CPU runs far into the first race. So once every file has
+ * gone through without an error, a marker is written beside cache.dat, and with a marker that
+ * fits the cache the request is dropped. A prefetch is only a hint: a block that is missing
+ * after all is read from the archive when it is needed. The marker goes when the cache does.
+ * FIOS_PREFETCH=1 always prefetches, =0 never. */
+static volatile long s_pf_asked, s_pf_done, s_pf_failed;
+static double s_pf_last;
+static bool pf_paths(char* marker, char* dat, size_t cap)
+{
+    for (int fd = 0; fd < FS_MAX; fd++) {
+        const size_t n = strlen(g_fd_path[fd]);
+        if (n < 15 || n > 200 || strcmp(g_fd_path[fd] + n - 15, "/fios/cache.dat") || strncmp(g_fd_path[fd], "/dev_hdd1/", 10)) continue;
+        char g[256];
+        host_path(dat, cap, g_fd_path[fd]);
+        snprintf(g, sizeof g, "%.*s/prefetched.txt", (int)(n - 10), g_fd_path[fd]);
+        host_path(marker, cap, g);
+        return true;
+    }
+    return false;
+}
+static long long pf_size(const char* path)
+{
+    std::error_code ec; const auto n = std::filesystem::file_size(path, ec);
+    return ec ? -1 : (long long)n;
+}
+extern "C" int ms_prefetch(ppu_context* ctx)
+{
+    static const int trace = getenv("PS3_FS_TRACE") ? 1 : 0;
+    static const int skip = [] {
+        const char* e = getenv("FIOS_PREFETCH");
+        if (e && *e) return atoi(e) ? 0 : 1;
+        char m[1024], d[1024];
+        if (!pf_paths(m, d, sizeof m)) return 0;
+        FILE* f = fopen(m, "r"); if (!f) return 0;
+        long long files = 0, bytes = 0; const int got = fscanf(f, "%lld files %lld bytes", &files, &bytes); fclose(f);
+        const int ok = got == 2 && files > 0 && bytes > 0 && pf_size(d) >= bytes;
+        if (ok) fprintf(stderr, "[fs] disk cache is full (%lld files): the game's prefetch is skipped\n", files);
+        return ok;
+    }();
+    const uint32_t v = (uint32_t)ctx->gpr[4], b = vm_read32(v + 4), e = vm_read32(v + 8);
+    const long n = b && e > b ? (long)((e - b) / 28) : 0;
+    if (trace) fprintf(stderr, "[prefetch] %.0f %ld files%s\n", fs_now_ms(), n, skip ? " (skipped)" : "");
+    if (skip) return 1;
+    s_pf_last = fs_now_ms();
+    __atomic_fetch_add(&s_pf_asked, n, __ATOMIC_SEQ_CST);
+    return 0;
+}
+/* FIOS tells the game about a request (func_003C0890): r4 the op, r5 = 1 finished, r6 its error. */
+extern "C" void ms_prefetch_note(ppu_context* ctx)
+{
+    const uint32_t op = (uint32_t)ctx->gpr[4];
+    if ((uint32_t)ctx->gpr[5] != 1 || !op || !s_pf_asked || vm_read32(op + 0x38) != 17) return;
+    const int err = (int)(uint32_t)ctx->gpr[6];
+    if (err) __atomic_fetch_add(&s_pf_failed, 1, __ATOMIC_SEQ_CST);
+    const long d = __atomic_add_fetch(&s_pf_done, 1, __ATOMIC_SEQ_CST);
+    static const int trace = getenv("PS3_FS_TRACE") ? 1 : 0;
+    if (trace && (err || d % 100 == 0 || d == s_pf_asked)) fprintf(stderr, "[prefetch] %.0f done %ld of %ld, error %d\n", fs_now_ms(), d, (long)s_pf_asked, err);
+    if (d != s_pf_asked || s_pf_failed || fs_now_ms() - s_pf_last < 1000) return;
+    char m[1024], c[1024];
+    if (!pf_paths(m, c, sizeof m)) return;
+    const long long bytes = pf_size(c);
+    if (bytes <= 0) return;
+    if (FILE* f = fopen(m, "w")) {
+        fprintf(f, "%ld files %lld bytes\nThe game's disk cache is full; it is not read back at every start. Safe to delete.\n", d, bytes);
+        fclose(f);
+        fprintf(stderr, "[fs] the game's prefetch is done (%ld files): skipped from the next start\n", d);
+    }
 }
 
 static void cellFsRead(ppu_context* ctx)

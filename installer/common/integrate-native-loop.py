@@ -1,5 +1,6 @@
 """Replace the lifted 40D8 block in spu/jobmod_48b4ef089938_e0D70/spu_recomp.c with
-the native loop from gen-native-loop.py (non-defer). Source of truth is the backup copy.
+the native loop from gen-native-loop.py (non-defer) and add the 8-vertex batch
+from gen-bend-batch.py to 4560. Source of truth is the backup copy.
 
 usage: integrate-native-loop.py <pristine spu_recomp.c> <target spu_recomp.c> <gen out.inc>
 """
@@ -27,5 +28,15 @@ nat = ('/* Native self-loop for 40D8/40D4 (gen-native-loop.py). Each back edge c
        '#define SPU_NL_NAME %s\n' % name
        + inc.read_text() +
        '\n#undef SPU_NL_OK\n#undef SPU_NL_LINKAGE\n#undef SPU_NL_NAME\n')
-dst.write_text(s[:m.start()] + nat + s[m.end():])
+s2 = s[:m.start()] + nat + s[m.end():]
+
+# 8 vertices at a time (gen-bend-batch.py), called from the per-vertex loop 4560.
+gen = Path(__file__).with_name('gen-bend-batch.py')
+subprocess.run([sys.executable, str(gen), str(src), P, str(inc)], check=True)
+head = 'void %sspu_func_00004560(spu_context* ctx) {\nloc_00004560:\n' % P
+assert s2.count(head) == 1
+s2 = s2.replace(head, inc.read_text() + '\n' + head.replace('loc_00004560:\n',
+    '#if SPU_BEND_OK\n        bend_state bend = {0};\n#endif\n'
+    'loc_00004560:\n#if SPU_BEND_OK\n        if (SPU_BEND_STEP(ctx, bend)) { SPU_DIRECT(ctx, 0x4654, %sspu_func_00004654); }\n#endif\n' % P))
+dst.write_text(s2)
 print('integrated', len(nat), 'bytes')

@@ -49,6 +49,7 @@ extern "C" int host_env_install(void);   /* src/host_env.c: cached getenv */
 #include <math.h>
 #include <mutex>
 #include <unordered_map>
+#include <algorithm>
 
 #include "../ps3recomp/include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE present/pump spans */
 #include "../ps3recomp/runtime/platform/ps3_stdio.h"  /* ps3_stdio_init: log streams at start */
@@ -195,6 +196,8 @@ int      cellGcm_flip_ready_peek(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);
 void     cellGcm_fifo_kick_wait(unsigned ms); /* idle wait, woken by a fence kick */
+void     cellGcm_fifo_kick_wait_us(unsigned us); /* same, high-resolution timer */
+int      cellGcm_ref_parked(void);              /* a guest thread waits in cellGcm_ref_wait */
 }
 
 /* ---------------------------------------------------------------------------
@@ -289,6 +292,13 @@ static void widescreen_on_frame(void)
     if (bits == last) return;
     last = bits;
     *(volatile uint32_t*)(vm_base + 0x010A6ED0u) = _byteswap_ulong(bits);
+    /* The game narrows the field of view (x0.762, func_0033BD1C) of any view wider than
+     * 16:9 + 0.01 (0x010A3D1C), meant for the wide halves of split screen. An ultrawide
+     * window passed that limit with one player: zoomed in, top and bottom cut off (GitHub
+     * issue 36). The limit follows the window, so only a split view is still "wide". */
+    const float lim = a * (1.7877777814865112f / (16.0f / 9.0f));
+    uint32_t lb; memcpy(&lb, &lim, 4);
+    *(volatile uint32_t*)(vm_base + 0x010A3D1Cu) = _byteswap_ulong(lb);
     fprintf(stderr, "[widescreen] window %ux%u: camera aspect %.4f\n", w, h, a);
 }
 #else
@@ -335,9 +345,12 @@ static void host_timed_log(const char* name, ULONGLONG ms)
 }
 #define HOST_TIMED(name, expr) do { ULONGLONG ht0_ = GetTickCount64(); expr; ULONGLONG htd_ = GetTickCount64() - ht0_; if (htd_ > 300) host_timed_log(name, htd_); } while (0)
 
+extern "C" volatile int g_lat_flags;   /* sys_timer.c */
 static DWORD WINAPI frame_clock(LPVOID)
 {
     SetThreadDescription(GetCurrentThread(), L"frame clock");
+    { const char* e = getenv("SMALL_CPU_PRIO");
+      if (e && *e == '1') SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); }
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "ps3recomp";
 
@@ -359,6 +372,8 @@ static DWORD WINAPI frame_clock(LPVOID)
     const char* idle_env = getenv("GCM_IDLE_WAIT_MS");
     const int idle_requested = idle_env ? atoi(idle_env) : 1;
     const unsigned idle_ms = idle_requested < 0 ? 0 : idle_requested > 4 ? 4 : (unsigned)idle_requested;
+    const char* pidle_env = getenv("GCM_PARKED_IDLE_US");
+    const unsigned parked_idle_us = pidle_env ? (unsigned)atoi(pidle_env) : 500;
     /* GCM_EARLY_FLIP_MS=N (default off): complete a ready flip at once, not
      * at the next 16.7 ms tick, once N ms have passed since the last flip
      * completion. A 30 fps frame that runs 34 ms otherwise waits for the 50 ms
@@ -374,9 +389,18 @@ static DWORD WINAPI frame_clock(LPVOID)
          * paying the whole 4 ms per fence. Same 4 ms ceiling otherwise. */
         const uint64_t before_wait = ps3_ft_now();
         const uint64_t until_tick = before_wait < next_tick ? next_tick - before_wait : 0;
-        const unsigned deadline_ms = (unsigned)((until_tick + 999999ull) / 1000000ull);
-        const unsigned wait_ms = deadline_ms < idle_ms ? deadline_ms : idle_ms;
-        HOST_TIMED("kick_wait", cellGcm_fifo_kick_wait(wait_ms));
+        /* To the tick in microseconds (cellGcm_fifo_kick_wait_us): a 1 ms
+         * timeout presented and ticked vblank up to ~1-2 ms late. */
+        const uint64_t deadline_us = (until_tick + 999ull) / 1000ull;
+        /* GCM_PARKED_IDLE_US (default 500, 0 = off): while the game thread is
+         * parked on the ref register (GCM_REF_WAIT) no spin re-kicks the
+         * walker, so look again on this shorter idle. Without it 30 FPS frame
+         * pacing was looser than the spin's (12 LPs, frames > 36 ms per race:
+         * spin 593, parked 658, parked + 500 us 504). */
+        unsigned idle_us = idle_ms * 1000u;
+        if (parked_idle_us && parked_idle_us < idle_us && cellGcm_ref_parked()) idle_us = parked_idle_us;
+        const unsigned wait_us = deadline_us < (uint64_t)idle_us ? (unsigned)deadline_us : idle_us;
+        HOST_TIMED("kick_wait", cellGcm_fifo_kick_wait_us(wait_us));
         uint64_t now = ps3_ft_now();
 
         if (early_ns && rsx_ok && now - last_flipdone >= early_ns && cellGcm_flip_ready_peek()) {
@@ -1801,7 +1825,15 @@ int main(int argc, char** argv)
      *    sleeps + isolation mostly 28..60. */
     {
         const char* sc = getenv("SMALL_CPU");
-        const DWORD ncpu = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        DWORD ncpu = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        /* Count what this process may run on: a process started with a
+         * smaller affinity mask (a test stand-in, or a user limiting the game)
+         * is that small a CPU. */
+        { DWORD_PTR pm = 0, sm = 0;
+          if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm) {
+              DWORD n = 0; for (DWORD_PTR m = pm; m; m &= m - 1) n++;
+              if (n < ncpu) ncpu = n;
+          } }
         const bool small = sc && *sc ? atoi(sc) > 0 : ncpu <= 8;
         /* SMALL_CPU_NOBOOST=1 (LOWEND test, default off): no dynamic priority
          * boosts on wait completion, so a woken SPU lane does not preempt the
@@ -1811,8 +1843,58 @@ int main(int argc, char** argv)
             fprintf(stderr, "[small-cpu] dynamic priority boost off (SMALL_CPU_NOBOOST)\n");
         }
         if (small) {
-            fprintf(stderr, "[small-cpu] %lu logical processors: sub-ms sleeps block, hot SPU task isolation on\n", ncpu);
-            if (!getenv("USLEEP_SUBMS_SLEEP")) _putenv_s("USLEEP_SUBMS_SLEEP", "1");
+            /* Sub-ms sleeps block only with 4 logical processors or fewer
+             * (SMALL_CPU_SLEEP_LPS, default 4), and always under Wine. With 4
+             * the yield-spin takes a core share the SPU lanes need; with more
+             * the high-resolution timer's ~0.5 ms floor costs more than the
+             * spin, since every short wait of the main thread (job-lock
+             * back-off, job polls) becomes one. Race mean, 60 mode, affinity
+             * set from launch (2026-12-21):
+             *   4 E-cores:            block 31.5, spin 28.6
+             *   6 E-cores:            block 35.2, spin 39.2 (small path off 41.5)
+             *   8 E-cores:            block 36.7 / 34.5, spin 45.5 (off 47.5)
+             *   4 P-cores + SMT (8):  block 41.5, spin 50.5
+             * Under Wine, sleeps of 20 us and longer take NtDelayExecution in
+             * sys_timer.c first, so this only reaches the shortest polls; it
+             * is part of what brought the Deck's intro movie up, so it stays. */
+            static const int sleep_lps = [] { const char* e = getenv("SMALL_CPU_SLEEP_LPS"); return e && *e ? atoi(e) : 4; }();
+            HMODULE ntm = GetModuleHandleA("ntdll.dll");
+            const bool wine = ntm && GetProcAddress(ntm, "wine_get_version") != NULL;
+            const bool block = wine || (int)ncpu <= sleep_lps;
+            fprintf(stderr, "[small-cpu] %lu logical processors%s: sub-ms sleeps %s, hot SPU task isolation on\n",
+                    ncpu, wine ? " (wine)" : "", block ? "block" : "spin");
+            if (block && !getenv("USLEEP_SUBMS_SLEEP")) _putenv_s("USLEEP_SUBMS_SLEEP", "1");
+            /* With 4 or fewer the guest main thread shares its core with SPU
+             * lanes while every other thread waits for it: run it above normal,
+             * like the draw encoder. 4 E-cores, switched every 1.5 s within one
+             * race: about +1% FPS, and slow frames a little shorter. Lowering the
+             * encoder to normal as well gave ~+3% but made the slowest 5% of
+             * frames 2-8% longer on Mudslide and Razorback, so it stays.
+             * The FIFO walker and the encoder go one step higher still: in 30 FPS
+             * mode at defaults (4 E-cores, 11 races, switched within each) frames
+             * over 36 ms in heavy stretches fell from 24.6% to 17.9%. Every other
+             * order was worse, SPU tasks first by 13%.
+             * SMALL_CPU_PRIO=0 turns it off. Not under Wine (untested). */
+            if (!wine && (int)ncpu <= sleep_lps && !getenv("SMALL_CPU_PRIO")) _putenv_s("SMALL_CPU_PRIO", "1");
+            /* The blocking sleeps above last 0.5-0.9 ms however short the guest
+             * asked, and main slept through every job hand-off. Two waits end on
+             * an event instead (sys_timer.c): 1 = the guest spinlock back-off,
+             * 2 = the JobBatchHandler poll. With SMALL_CPU_PRIO, the SPU task
+             * threads and the FIFO walker run above normal too: main waits for
+             * the tasks, and the encoder already ran above them. 4 E-cores,
+             * switched every 1.5 s within a race, both together: 32.2 -> 40.0 FPS
+             * at Low (Mudslide, Sugar Rush), 24.9 -> 29.9 at defaults (Cascade,
+             * Colossus). GUEST_LOCK_WAKE=0 turns the events off. */
+            if (!wine && (int)ncpu <= sleep_lps) { const char* e = getenv("GUEST_LOCK_WAKE"); g_lat_flags = e && *e ? atoi(e) : 3; }
+            /* Task threads re-read four shared lines ~700k times/s while 6-7
+             * threads want 4 cores. Park after 16 unchanged re-reads, not 512:
+             * +2-3% FPS on 4 E-cores (5 of 5 runs, switched within the race). */
+            if (!wine && (int)ncpu <= sleep_lps && !getenv("SPU_SPIN_SLEEP")) _putenv_s("SPU_SPIN_SLEEP", "16");
+            /* Six SPURS lanes on four cores only preempt each other: work goes to
+             * the first four (cellSpurs.c spurs_lane_limit). SPURS_LANE_LIMIT=0 off. */
+            if (!wine && (int)ncpu <= sleep_lps && !getenv("SPURS_LANE_LIMIT")) _putenv_s("SPURS_LANE_LIMIT", "4");
+            /* Park sooner on the SPU line lock (spu_coherency.c, 256 spins otherwise). */
+            if (!wine && (int)ncpu <= sleep_lps && !getenv("LOCKLINE_SPIN")) _putenv_s("LOCKLINE_SPIN", "48");
             /* Lean SPU indirect-branch dispatch, as the Linux launch.sh sets it.
              * 4 E-core proxy 2026-12-10: 27.3/26.9 vs 26.4/25.9 race; desktop
              * (32 LPs) flat, so only here. SPU_IB_FAST=0 turns it off. */
@@ -1824,68 +1906,118 @@ int main(int argc, char** argv)
                  * least two for everything else. Two because the loader's zlib
                  * task is pegged when the intro starts: with one core, it held
                  * it and the Bink task stayed shared until it fell far behind. */
-                DWORD_PTR proc = 0, sys = 0;
-                GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
-                std::vector<DWORD_PTR> cores;
-                { DWORD len = 0; GetLogicalProcessorInformation(NULL, &len);
-                  std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> li(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
-                  if (GetLogicalProcessorInformation(li.data(), &len))
-                      for (size_t i = 0; i < len / sizeof(li[0]); i++)
-                          if (li[i].Relationship == RelationProcessorCore && (li[i].ProcessorMask & proc))
-                              cores.push_back(li[i].ProcessorMask & proc); }
-                std::sort(cores.begin(), cores.end(), std::greater<DWORD_PTR>());
-                const size_t nslot = cores.size() >= 4 ? 2 : cores.size() == 3 ? 1 : 0;
-                if (!nslot) { fprintf(stderr, "[small-cpu] no spare core to isolate\n"); return 0; }
                 struct Slot { DWORD_PTR core; DWORD tid; int cool; };
                 std::vector<Slot> slots;
-                for (size_t i = 0; i < nslot; i++) slots.push_back({cores[i], 0, 0});
-                struct T { DWORD tid; ULONGLONG busy; int hot; };
-                std::vector<T> seen;
-                std::vector<std::pair<DWORD, DWORD_PTR>> applied;   /* non-slot threads: mask set */
-                const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
-                const DWORD period = 500;
-                auto set_mask = [](DWORD tid, DWORD_PTR m) {
-                    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid);
-                    if (!h) return false;
-                    const bool ok = SetThreadAffinityMask(h, m) != 0;
-                    CloseHandle(h); return ok;
+                DWORD_PTR proc = 0;
+                /* The process mask is read again each pass: something (a
+                 * launcher, the user, a test) may set it after start, and masks
+                 * built from the old one are refused for every thread. */
+                auto build_slots = [&](DWORD_PTR p) {
+                    std::vector<DWORD_PTR> cores;
+                    { DWORD len = 0; GetLogicalProcessorInformation(NULL, &len);
+                      std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> li(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
+                      if (GetLogicalProcessorInformation(li.data(), &len))
+                          for (size_t i = 0; i < len / sizeof(li[0]); i++)
+                              if (li[i].Relationship == RelationProcessorCore && (li[i].ProcessorMask & p))
+                                  cores.push_back(li[i].ProcessorMask & p); }
+                    std::sort(cores.begin(), cores.end(), std::greater<DWORD_PTR>());
+                    const size_t nslot = cores.size() >= 4 ? 2 : cores.size() == 3 ? 1 : 0;
+                    slots.clear();
+                    for (size_t i = 0; i < nslot; i++) slots.push_back({cores[i], 0, 0});
+                    return nslot;
                 };
+                { DWORD_PTR sys = 0; GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys); }
+                if (!build_slots(proc)) fprintf(stderr, "[small-cpu] no spare core to isolate\n");
+                struct T { DWORD tid; ULONGLONG busy; int hot; int named; bool job; };
+                std::vector<T> seen;                                    /* every thread of ours */
+                std::vector<std::pair<DWORD, DWORD_PTR>> applied;   /* non-slot threads: mask set */
+                const DWORD self = GetCurrentThreadId();
+                const DWORD period = 500;
                 auto in_slot = [&](DWORD tid) {
                     for (auto& s : slots) if (s.tid == tid) return true;
                     return false;
                 };
-                for (;;) {
-                    Sleep(period);
-                    DWORD_PTR rest = proc;
-                    for (auto& s : slots) if (s.tid) rest &= ~s.core;
+                /* Our own threads only. This used a Toolhelp snapshot, which
+                 * lists every thread on the system: 15-25 ms of kernel time a
+                 * pass on a 4-core stand-in, plus an OpenThread per thread for
+                 * each query. NtGetNextThread walks this process alone and
+                 * hands back one handle per thread (Windows 7+, Wine 6+). */
+                typedef LONG (NTAPI *next_thread_fn)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+                static next_thread_fn next_thread =
+                    getenv("SMALL_CPU_SNAPSHOT") ? NULL :   /* A/B: the old system-wide listing */
+                    (next_thread_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread");
+                const ACCESS_MASK rights = THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION |
+                                           THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+                auto each_thread = [&](auto&& fn) {
+                    if (next_thread) {
+                        HANDLE h = NULL, nx = NULL; bool any = false;
+                        while (next_thread(GetCurrentProcess(), h, rights, 0, 0, &nx) >= 0) {
+                            if (h) CloseHandle(h);
+                            h = nx; any = true;
+                            const DWORD tid = GetThreadId(h);
+                            if (tid && tid != self) fn(tid, h);
+                        }
+                        if (h) CloseHandle(h);
+                        if (any) return;
+                        next_thread = NULL;   /* not implemented here: snapshot from now on */
+                    }
                     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-                    if (snap == INVALID_HANDLE_VALUE) continue;
-                    std::vector<DWORD> alive, cand;
+                    if (snap == INVALID_HANDLE_VALUE) return;
+                    const DWORD pid = GetCurrentProcessId();
                     THREADENTRY32 te; te.dwSize = sizeof te;
                     for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
                         if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
-                        const DWORD tid = te.th32ThreadID;
+                        HANDLE h = OpenThread(rights, FALSE, te.th32ThreadID);
+                        if (!h) continue;
+                        fn(te.th32ThreadID, h);
+                        CloseHandle(h);
+                    }
+                    CloseHandle(snap);
+                };
+                static const bool pass_log = getenv("SMALL_CPU_PASS_LOG") != NULL;
+                LARGE_INTEGER qf; QueryPerformanceFrequency(&qf);
+                double pass_ms = 0; int npass = 0;
+                for (;;) {
+                    Sleep(period);
+                    LARGE_INTEGER q0, q2; QueryPerformanceCounter(&q0);
+                    { DWORD_PTR p = 0, sys = 0;
+                      if (GetProcessAffinityMask(GetCurrentProcess(), &p, &sys) && p && p != proc) {
+                          fprintf(stderr, "[small-cpu] process mask %llx -> %llx: slots rebuilt\n",
+                                  (unsigned long long)proc, (unsigned long long)p);
+                          for (auto& sl : slots) if (sl.tid)   /* free the isolated threads */
+                              if (HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, sl.tid)) {
+                                  SetThreadAffinityMask(h, p); CloseHandle(h); }
+                          proc = p; applied.clear();   /* the system already narrowed every thread */
+                          build_slots(proc);
+                      } }
+                    DWORD_PTR rest = proc;
+                    for (auto& s : slots) if (s.tid) rest &= ~s.core;
+                    std::vector<DWORD> alive, cand;
+                    each_thread([&](DWORD tid, HANDLE h) {
                         alive.push_back(tid);
                         /* every thread outside a slot stays off the slot cores */
                         if (!in_slot(tid)) {
                             auto ap = std::find_if(applied.begin(), applied.end(), [&](auto& x) { return x.first == tid; });
                             const DWORD_PTR have = ap == applied.end() ? proc : ap->second;
-                            if (have != rest && set_mask(tid, rest)) {
+                            if (have != rest && SetThreadAffinityMask(h, rest)) {
                                 if (ap == applied.end()) applied.push_back({tid, rest}); else ap->second = rest;
                             }
                         }
-                        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
-                        if (!h) continue;
-                        PWSTR d = NULL; bool job = false;
-                        if (SUCCEEDED(GetThreadDescription(h, &d)) && d) { job = !wcscmp(d, L"spu job"); LocalFree(d); }
+                        auto it = std::find_if(seen.begin(), seen.end(), [&](const T& t) { return t.tid == tid; });
+                        if (it == seen.end()) { seen.push_back({tid, 0, 0, 0, false}); it = seen.end() - 1; }
+                        /* a name is set once, early: stop asking after a few passes */
+                        if (!it->named || (!it->job && it->named < 4)) {
+                            PWSTR d = NULL;
+                            if (SUCCEEDED(GetThreadDescription(h, &d)) && d) {
+                                if (d[0]) { it->job = !wcscmp(d, L"spu job"); it->named++; }
+                                LocalFree(d); }
+                        }
+                        if (!it->job) return;
                         FILETIME c, e, k, u; ULONGLONG busy = 0;
-                        if (job && GetThreadTimes(h, &c, &e, &k, &u))
+                        if (GetThreadTimes(h, &c, &e, &k, &u))
                             busy = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) +
                                    (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
-                        CloseHandle(h);
-                        if (!job) continue;
-                        auto it = std::find_if(seen.begin(), seen.end(), [&](const T& t) { return t.tid == tid; });
-                        if (it == seen.end()) { seen.push_back({tid, busy, 0}); continue; }
+                        if (!it->busy) { it->busy = busy; return; }
                         const ULONGLONG used = busy - it->busy;   /* 100 ns units */
                         it->busy = busy;
                         /* Isolate above iso_on% of a core, release after 2 s below
@@ -1903,11 +2035,16 @@ int main(int argc, char** argv)
                             s.cool = used * 100 < (ULONGLONG)period * 10000 * iso_off ? s.cool + 1 : 0;
                         }
                         if (!slotted && it->hot >= 2) cand.push_back(tid);
-                    }
-                    CloseHandle(snap);
+                    });
                     auto gone = [&](DWORD t) { return std::find(alive.begin(), alive.end(), t) == alive.end(); };
                     seen.erase(std::remove_if(seen.begin(), seen.end(), [&](const T& t) { return gone(t.tid); }), seen.end());
                     applied.erase(std::remove_if(applied.begin(), applied.end(), [&](auto& x) { return gone(x.first); }), applied.end());
+                    auto set_mask = [&](DWORD tid, DWORD_PTR m) {
+                        HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid);
+                        if (!h) return false;
+                        const bool ok = SetThreadAffinityMask(h, m) != 0;
+                        CloseHandle(h); return ok;
+                    };
                     for (auto& s : slots) {
                         if (s.tid && (gone(s.tid) || s.cool >= 4)) {   /* exited, or 2 s below iso_off */
                             const bool live = !gone(s.tid);
@@ -1927,6 +2064,11 @@ int main(int argc, char** argv)
                     DWORD_PTR r2 = proc;
                     for (auto& s : slots) if (s.tid) r2 &= ~s.core;
                     SetThreadAffinityMask(GetCurrentThread(), r2);
+                    if (pass_log) { QueryPerformanceCounter(&q2);
+                        pass_ms += (q2.QuadPart - q0.QuadPart) * 1e3 / qf.QuadPart;
+                        if (++npass == 20) { fprintf(stderr, "[small-cpu] pass %.2f ms avg, %zu threads (%s)\n",
+                                                     pass_ms / 20, alive.size(), next_thread ? "own threads" : "snapshot");
+                                             npass = 0; pass_ms = 0; } }
                 }
             }, NULL, 0, NULL);
         }
@@ -2002,6 +2144,8 @@ int main(int argc, char** argv)
      * the toolkit; a no-op unless the env var is set. Called on this thread so
      * "main" means the guest main thread. */
     { extern void ps3_sampler_start(void); ps3_sampler_start(); }
+    { const char* e = getenv("SMALL_CPU_PRIO");
+      if (e && *e == '1') SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
     int rc = run_guest(entry, STACK_TOP);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
 

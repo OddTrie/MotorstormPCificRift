@@ -182,7 +182,52 @@ void lockdiag_acq(ppu_context* ctx) {
     extern unsigned long long ps3_qpc_us(void);
     e->tid = (uint32_t)ctx->thread_id; e->site = site; e->contended = 0; e->t = ps3_qpc_us();
 }
+/* GUEST_LOCK_WAKE: a thread backing off from the guest spinlock (func_004B63F0,
+ * usleep(250)) sleeps on an event that the releasing thread sets, instead of on
+ * a timer alone. With 4 or fewer logical processors every sub-ms sleep blocks on
+ * a timer that lasts 0.5-0.9 ms, so main overslept every job-batch lock: ~3.5 ms
+ * of a slow frame passed with main asleep and no SPU work running.
+ * lockdiag_rel runs just before the guest's own store of 0, so a woken waiter
+ * watches the word for that store. A release that slips in between a waiter's
+ * check and its sleep is caught by the timer. The guest re-tests the lock. */
+volatile int g_lat_flags = 0;   /* 1 lock wake, 2 job poll event */
+#ifdef _WIN32
+#define LKW_N 8
+static struct { volatile LONG ea; HANDLE ev; } s_lkw[LKW_N];
+static volatile LONG s_lkw_n;
+static void lkw_release(uint32_t ea)
+{
+    for (int i = 0; i < LKW_N; i++)
+        if ((uint32_t)s_lkw[i].ea == ea && s_lkw[i].ev) SetEvent(s_lkw[i].ev);
+}
+/* 1 = waited, 0 = no free slot */
+static int lkw_wait(uint32_t ea, HANDLE timer)
+{
+    volatile const uint32_t* w = (volatile const uint32_t*)(vm_base + ea);
+    for (int i = 0; i < LKW_N; i++) {
+        if (InterlockedCompareExchange(&s_lkw[i].ea, (LONG)ea, 0) != 0) continue;
+        if (!s_lkw[i].ev) s_lkw[i].ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        InterlockedIncrement(&s_lkw_n);
+        if (*w) {
+            LARGE_INTEGER due; due.QuadPart = -10000;   /* 1 ms at most */
+            HANDLE hs[2] = { s_lkw[i].ev, timer };
+            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+            if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0) {
+                CancelWaitableTimer(timer);
+                for (int n = 0; *w && n < 400; n++) YieldProcessor();
+            }
+        }
+        InterlockedDecrement(&s_lkw_n);
+        InterlockedExchange(&s_lkw[i].ea, 0);
+        return 1;
+    }
+    return 0;
+}
+#endif
 void lockdiag_rel(ppu_context* ctx) {
+#ifdef _WIN32
+    if (s_lkw_n) lkw_release((uint32_t)ctx->gpr[3]);
+#endif
     if (!ld_on()) return;
     ld_lock_t* e = ld_find((uint32_t)ctx->gpr[3], 0);
     if (!e || !e->contended) return;
@@ -239,6 +284,113 @@ static void ld_wait(ppu_context* ctx, uint32_t a, unsigned long long us) {
     }
     fflush(stderr);
 }
+
+#ifdef _WIN32
+static uint32_t box_rd(uint32_t a)
+{
+    const uint8_t* p = vm_base + a;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+/* A body whose position is not a number goes back to the last state it had with a valid collision box, at rest.
+ * Its motion state is +0xE0..+0x1C0: rotation (three columns), position +0x110, centre of mass before/after the
+ * step +0x120/+0x130, the same for the rotation +0x140/+0x150, centre of mass in the body +0x160, turn of the step
+ * +0x170, mass and damping, speed +0x1A0, spin +0x1B0. */
+#define BOX_N 1024u
+static struct box_keep { uint32_t body, id, w[56]; } s_box[BOX_N];
+static uint32_t box_body(uint32_t h) /* 1 = a body, 0xEC = -20: its collidable starts 20 bytes before the handle */
+{
+    return h >= 0x10000u && h < 0x40000000u && (box_rd(h + 4u) >> 16) == 0x01ECu ? h - 0x24u : 0u;
+}
+static int box_bad_word(uint32_t v) { return (v & 0x0000807Fu) == 0x0000807Fu; } /* infinite or NaN, big-endian */
+/* The sort has object h with a valid box: keep its state. */
+void ms_box_ok(uint32_t h)
+{
+    const uint32_t b = box_body(h);
+    if (!b) return;
+    struct box_keep* k = &s_box[(b >> 7) % BOX_N];
+    uint32_t w[56], bad = 0;
+    memcpy(w, vm_base + b + 0xE0u, sizeof w);
+    for (int i = 0; i < 40; i++) bad |= (uint32_t)box_bad_word(w[i]);
+    if (bad) return;
+    k->body = b; k->id = box_rd(h); memcpy(k->w, w, sizeof w);
+}
+static int box_heal(uint32_t h)
+{
+    const uint32_t b = box_body(h);
+    const struct box_keep* k = &s_box[(b >> 7) % BOX_N];
+    if (!b || k->body != b || k->id != box_rd(h)) return 0;
+    uint32_t w[56], now[56];
+    memcpy(w, k->w, sizeof w); memcpy(now, vm_base + b + 0xE0u, sizeof now);
+    memcpy(w + 16, w + 20, 12); memcpy(w + 24, w + 28, 16);   /* before the step = after it */
+    memset(w + 36, 0, 12); memset(w + 48, 0, 12); memset(w + 52, 0, 12);
+    for (int i = 19; i < 24; i += 4) if (!box_bad_word(now[i])) w[i] = now[i]; /* the step's times */
+    memcpy(vm_base + b + 0xE0u, w, sizeof w);
+    return 1;
+}
+
+/* The physics engine's sort met an object with no valid position (regen_ppu.py patch_sweep): put it back, and
+ * name the first few.
+ * Called inside func_00BD3E00: r14 = its box, r1+0x78 = the list of handles, a handle is part of its body. */
+void ms_box_bad(ppu_context* ctx)
+{
+    static volatile LONG n;
+    const uint32_t box = (uint32_t)ctx->gpr[14], h = box_rd(box_rd((uint32_t)ctx->gpr[1] + 0x78u));
+    const int log = InterlockedIncrement(&n) <= 6;
+    if (log) {
+        fprintf(stderr, "[physics] object with no valid position: handle 0x%08X tid %llu box", h, (unsigned long long)ctx->thread_id);
+        for (uint32_t i = 0; i < 32u; i += 4u) fprintf(stderr, " %08X", box_rd(box + i));
+        fprintf(stderr, "\n");
+        if (h >= 0x10000u && h < 0x40000000u)
+            for (uint32_t a = h - 0x24u, e = a + 0x1C0u; a < e; a += 32u) {
+                fprintf(stderr, "[physics]  %08X:", a);
+                for (uint32_t i = 0; i < 32u; i += 4u) fprintf(stderr, " %08X", box_rd(a + i));
+                fprintf(stderr, "\n");
+            }
+    }
+    const int ok = box_heal(h);
+    if (log) fprintf(stderr, "[physics] %s\n", ok ? "put back where it was" : "could not be put back");
+}
+
+/* Is the game behind its frame rate? Called by the renderer after each present
+ * (one thread). Over each window of a second or more: below 97% of the target
+ * (MOTORSTORM_FPS) with more than 4 usable logical processors means behind, and
+ * it stays so for 5 s after the last such window, so a race that hovers around
+ * the target does not flip back and forth. Read by the JobBatchHandler poll. */
+static volatile LONG s_jobpoll_behind;
+void sys_timer_note_present(void)
+{
+    static LARGE_INTEGER fq, w0;
+    static unsigned n;
+    static double target;
+    static ULONGLONG until;
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    if (!fq.QuadPart) {
+        const char* e = getenv("MOTORSTORM_FPS");
+        QueryPerformanceFrequency(&fq);
+        target = e && atoi(e) == 60 ? 60.0 : 30.0;
+        w0 = t;
+        return;
+    }
+    n++;
+    const double s = (double)(t.QuadPart - w0.QuadPart) / (double)fq.QuadPart;
+    if (s < 1.0) return;
+    const double fps = n / s;
+    n = 0; w0 = t;
+    int cpus = 0;   /* read each window: the affinity can change after start */
+    DWORD_PTR pm = 0, sm = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm))
+        for (; pm; pm &= pm - 1) cpus++;
+    const ULONGLONG now = GetTickCount64();
+    if (cpus > 4 && fps < target * 0.97) until = now + 5000;
+    const LONG behind = now < until;
+    if (behind != s_jobpoll_behind) {
+        static int lg;
+        s_jobpoll_behind = behind;
+        if (PS3_LOG_FIRST(lg, 12)) fprintf(stderr, "[jobpoll] %.1f of %.0f fps: job poll %s\n", fps, target, behind ? "spins" : "sleeps");
+    }
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * sys_timer_usleep
@@ -499,16 +651,20 @@ int64_t sys_timer_usleep(ppu_context* ctx)
 
     if (pt_slot >= 0) { extern unsigned long long ps3_qpc_us(void); pt_t0 = ps3_qpc_us(); }
 #ifdef _WIN32
-    /* USLEEP_JOBPOLL_SLEEP (default 1; 0 restores the spin): the JobBatchHandler poll (lr 0x004AF6D0) sleeps
-     * on the high-resolution timer instead of the yield spin below. The spin
-     * keeps that thread runnable for its whole wait, which on a 4-core CPU
-     * takes a core share from the SPU workers it is waiting for.
+    /* USLEEP_JOBPOLL_SLEEP: the JobBatchHandler poll (lr 0x004AF6D0) either
+     * sleeps on the high-resolution timer (1) or yield-spins below (0). The
+     * timer's ~0.5 ms floor makes the main thread wait longer for its job
+     * batches; the spin costs 0.4-0.65 of a core. Default 2: spin only while
+     * the game is behind its frame rate and has more than 4 logical
+     * processors (jobpoll_behind). Race mean, 60 mode, 2026-12-22, sleep/spin:
+     * 6 E-cores 39.5/40.1, 8 E-cores 44.0/51.5, 4 P-cores + SMT 53.2/58.1,
+     * 12 E-cores 54.1/57.1.
      * USLEEP_SUBMS_SLEEP=<us>: same for every sub-ms sleep of at least <us>. */
     static int s_jps = -1, s_sms = -1;
-    if (s_jps < 0) { const char* e = getenv("USLEEP_JOBPOLL_SLEEP"); s_jps = e ? atoi(e) : 1; }
+    if (s_jps < 0) { const char* e = getenv("USLEEP_JOBPOLL_SLEEP"); s_jps = e ? atoi(e) : 2; }
     if (s_sms < 0) { const char* e = getenv("USLEEP_SUBMS_SLEEP"); s_sms = e ? atoi(e) : 0; }
     const int sub_sleep = usec > 0 && usec < 1000 &&
-        ((s_jps && (uint32_t)ctx->lr == 0x004AF6D0u) || (s_sms > 0 && usec >= (uint64_t)s_sms));
+        ((s_jps && (uint32_t)ctx->lr == 0x004AF6D0u && !(s_jps == 2 && s_jobpoll_behind)) || (s_sms > 0 && usec >= (uint64_t)s_sms));
     /* USLEEP_WINE_DELAY (default 1 under Wine/Proton, 0 on Windows): sleeps
      * under 2 ms go through NtDelayExecution, which Wine implements in-process
      * with select() (microsecond timeouts, no wineserver call). A waitable
@@ -565,6 +721,26 @@ int64_t sys_timer_usleep(ppu_context* ctx)
           }
           goto wine_done;
       } }
+    /* GCM_REF_WAIT (default 1, =0 restores the old path): the frame-fence
+     * poll in func_0072E1E0 { while ((int)(ctrl->ref - target) < 0)
+     * usleep(30); } (r8 = the GCM control block 0x20002000, read from [r30];
+     * r10 = target; r11 = 0x8D) sleeps until the FIFO walker drains or
+     * publishes a fence (cellGcm_ref_wait) instead of yield-spinning. Above
+     * 8 logical CPUs (6-core/12-thread laptops included) the spin kept ppu
+     * main ~0.9 core busy in 30 FPS mode, ~55% of it in this loop. */
+    if (usec == 30 && vm_base && ctx->gpr[11] == 0x8D &&
+        (uint32_t)ctx->gpr[8] == (VM_HLE_INJECT_BASE + 0x2000u)) {
+        static int s_rw = -1;
+        if (s_rw < 0) { const char* e = getenv("GCM_REF_WAIT"); s_rw = !(e && e[0] == '0'); }
+        const uint32_t p30 = (uint32_t)ctx->gpr[30];
+        if (s_rw && p30 >= 0x10000u && !(p30 & 3u) &&
+            (((uint32_t)vm_base[p30] << 24) | ((uint32_t)vm_base[p30 + 1] << 16) |
+             ((uint32_t)vm_base[p30 + 2] << 8) | (uint32_t)vm_base[p30 + 3]) == (uint32_t)ctx->gpr[8]) {
+            extern int cellGcm_ref_wait(uint32_t target, unsigned max_us);
+            cellGcm_ref_wait((uint32_t)ctx->gpr[10], 2000);
+            goto wine_done;
+        }
+    }
     /* Use high-resolution sleep via waitable timer for better precision */
     if (usec >= 1000 || sub_sleep) {
         /* A plain waitable timer fires on the system timer tick, and Windows 11
@@ -584,6 +760,11 @@ int64_t sys_timer_usleep(ppu_context* ctx)
                               TIMER_ALL_ACCESS) : NULL;
             if (!timer) timer = CreateWaitableTimerW(NULL, TRUE, NULL);
             t_timer = timer;
+        }
+        if (timer && (g_lat_flags & 1) && usec == 250 && vm_base && ctx->gpr[29] == ctx->gpr[31]) {
+            const uint32_t a = (uint32_t)ctx->gpr[29];
+            if (a >= 0x10000u && !(a & 3u) && usleep_lock_word_matches(ld_be32(a), ctx->gpr[6], 0) &&
+                lkw_wait(a, timer)) goto wine_done;
         }
         if (timer) {
             LARGE_INTEGER due;
@@ -608,7 +789,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
                 s_jev = nc >= 8; s_jev_t = GetTickCount64();
             }
             extern volatile long g_jobwake_waiting; extern void* g_jobwake_evt;
-            if (s_jev && (uint32_t)ctx->lr == 0x004AF6D0u) {
+            if ((s_jev || (g_lat_flags & 2)) && (uint32_t)ctx->lr == 0x004AF6D0u) {
                 if (!g_jobwake_evt) {
                     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
                     if (InterlockedCompareExchangePointer(&g_jobwake_evt, ev, NULL)) CloseHandle(ev);

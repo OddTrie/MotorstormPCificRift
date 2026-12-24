@@ -32,7 +32,7 @@ idps*
 
 # --- Generated (contains the title's code; regenerate locally) ---
 recompiled/
-spu/
+/spu/
 build/
 analysis/
 backups/

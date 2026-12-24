@@ -448,7 +448,6 @@ typedef struct {
     uint32_t            taskid;
     double              t_disp;       /* SPU_ASYNCPROF: dispatch time */
     uint64_t            ft_disp;      /* PS3_FTRACE: dispatch time (ns) */
-    void*               pool_next;    /* SPU_POOL: queue link */
 } spu_async_job;
 
 /* SPU_ASYNCPROF=<secs>: per image, host time from dispatch to thread start,
@@ -1176,6 +1175,8 @@ static void spu_async_run(spu_async_job* j)
 #ifdef _WIN32
 static DWORD WINAPI spu_async_thread(LPVOID p) {
     ps3_thread_name("spu job");
+    { const char* e = getenv("SMALL_CPU_PRIO");   /* main.cpp: 4 logical processors or fewer */
+      if (e && *e == '1') SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
      * instead of killing the process silently with 0x80000001. */
@@ -1197,12 +1198,15 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
  * same stack, name and stack guarantee. A job hands off to an idle worker; if
  * none is idle a new worker is spawned (jobs can block on each other, so a
  * fixed pool could deadlock), up to SPU_POOL_MAX (default 64), above which
- * the old thread-per-job path runs. SPU_POOL=0 disables the pool. */
+ * the old thread-per-job path runs. SPU_POOL=0 disables the pool.
+ * The job goes to the worker that became idle last: one shared queue passed the
+ * jobs round all ~12 workers, each with its own 256 KB local store and stack, so
+ * nearly every task started on cold memory. 4 E-cores, switched within 5 races:
+ * frame time -1.0% +-0.2 (the worker that last ran the same image: -0.5%). */
+typedef struct spu_pool_w { struct spu_pool_w* next; spu_async_job* job; CONDITION_VARIABLE cv; } spu_pool_w;
 static SRWLOCK            s_pool_lk = SRWLOCK_INIT;
-static CONDITION_VARIABLE s_pool_cv = CONDITION_VARIABLE_INIT;
-static spu_async_job*     s_pool_head;
-static spu_async_job*     s_pool_tail;
-static unsigned           s_pool_queued, s_pool_idle, s_pool_total;
+static spu_pool_w*        s_pool_idle;    /* most recently idle first */
+static unsigned           s_pool_total;
 
 static int spu_pool_enabled(void) {
     static int v = -1;
@@ -1225,20 +1229,20 @@ static void spu_async_job_done_on_stack(void)
 
 static DWORD WINAPI spu_pool_worker(LPVOID p) {
     ps3_thread_name("spu job");
+    { const char* e = getenv("SMALL_CPU_PRIO");   /* main.cpp: 4 logical processors or fewer */
+      if (e && *e == '1') SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
     spu_async_job* j = (spu_async_job*)p;     /* first job: handed over at spawn */
+    spu_pool_w w; w.next = NULL; w.job = NULL;
+    InitializeConditionVariable(&w.cv);
     for (;;) {
         spu_async_run(j);
         spu_async_job_done_on_stack();
         AcquireSRWLockExclusive(&s_pool_lk);
-        s_pool_idle++;
-        while (!s_pool_head)
-            SleepConditionVariableSRW(&s_pool_cv, &s_pool_lk, INFINITE, 0);
-        s_pool_idle--;
-        j = s_pool_head;
-        s_pool_head = (spu_async_job*)j->pool_next;
-        if (!s_pool_head) s_pool_tail = NULL;
-        s_pool_queued--;
+        w.job = NULL; w.next = s_pool_idle; s_pool_idle = &w;
+        while (!w.job)                        /* the submitter takes w off the list */
+            SleepConditionVariableSRW(&w.cv, &s_pool_lk, INFINITE, 0);
+        j = w.job;
         ReleaseSRWLockExclusive(&s_pool_lk);
     }
 }
@@ -1246,14 +1250,14 @@ static DWORD WINAPI spu_pool_worker(LPVOID p) {
 /* 1 = handed to the pool; 0 = caller takes the old thread-per-job path. */
 static int spu_pool_submit(spu_async_job* j)
 {
-    j->pool_next = NULL;
     AcquireSRWLockExclusive(&s_pool_lk);
-    if (s_pool_idle > s_pool_queued) {      /* an unclaimed idle worker exists */
-        if (s_pool_tail) s_pool_tail->pool_next = j; else s_pool_head = j;
-        s_pool_tail = j;
-        s_pool_queued++;
+    if (s_pool_idle) {
+        spu_pool_w* const w = s_pool_idle;
+        s_pool_idle = w->next;
+        w->job = j;
+        /* Woken under the lock: w lives on the worker's stack. */
+        WakeConditionVariable(&w->cv);
         ReleaseSRWLockExclusive(&s_pool_lk);
-        WakeConditionVariable(&s_pool_cv);
         return 1;
     }
     if (s_pool_total >= spu_pool_max()) {

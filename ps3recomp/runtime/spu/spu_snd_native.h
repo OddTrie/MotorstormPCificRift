@@ -220,8 +220,107 @@ static int snd_verify(spu_context* ctx, int (*ref)(spu_context*), int (*fast)(sp
     return rf;
 }
 
+/* ---- both biquad loops, one lane (SND_BIQUAD, default on) ----
+ * The loops filter one sample at a time: only word 0 of each float register is stored
+ * or fed back. The other words hold leftovers whose results leave the single-precision
+ * range, so nearly every multiply-add of the lifted loops takes the slow fix. This runs
+ * word 0 alone, with the same fused ops (y = b*s2 + (a*s1 + x)), for every pass but the
+ * last; the lifted loop does that one, and any pass with a result past FLT_MAX.
+ * Words 1..3 of the float registers then differ from the lifted code's; nothing reads
+ * them. SND_BIQUAD=0: off. =2: also run the lifted loop on a copy and compare. */
+static inline int snd_biquad_mode(void) {
+    static int m = -1;
+    if (__builtin_expect(m < 0, 0)) { const char* e = getenv("SND_BIQUAD"); m = (e && *e) ? atoi(e) : 1; }
+    return m;
+}
+
+/* up to n passes of four samples at p; returns the passes done and updates the state */
+static __attribute__((noinline)) uint32_t snd_biquad_run(uint8_t* ls, uint32_t p, uint32_t n, uint32_t a_, uint32_t b_, uint32_t* s1_, uint32_t* s2_) {
+    const __m128i sw = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12), ab = _mm_set1_epi32(0x7FFFFFFF);
+    const __m128 a = _mm_castsi128_ps(_mm_cvtsi32_si128((int)a_)), b = _mm_castsi128_ps(_mm_cvtsi32_si128((int)b_));
+    __m128 s1 = _mm_castsi128_ps(_mm_cvtsi32_si128((int)*s1_)), s2 = _mm_castsi128_ps(_mm_cvtsi32_si128((int)*s2_));
+    uint32_t k = 0;
+#define BQ_ABS(v) _mm_and_si128(_mm_castps_si128(v), ab)
+#define BQ_STEP(y, x, s1, s2) const __m128 t##y = spu__xq_madd(a, s1, x), y = spu__xq_pz(spu__xq_madd(b, s2, t##y)); \
+        hi = _mm_max_epu32(hi, _mm_max_epu32(BQ_ABS(t##y), BQ_ABS(y)));
+    for (; k < n; k++, p += 16) {
+        const __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + p)), sw);
+        const __m128i z = _mm_setzero_si128(); __m128i hi = z;
+        const __m128 x0 = _mm_castsi128_ps(_mm_blend_epi16(z, x, 3)), x1 = _mm_castsi128_ps(_mm_blend_epi16(z, _mm_srli_si128(x, 4), 3));
+        const __m128 x2 = _mm_castsi128_ps(_mm_blend_epi16(z, _mm_srli_si128(x, 8), 3)), x3 = _mm_castsi128_ps(_mm_srli_si128(x, 12));
+        BQ_STEP(y0, x0, s1, s2)
+        BQ_STEP(y1, x1, y0, s1)
+        BQ_STEP(y2, x2, y1, y0)
+        BQ_STEP(y3, x3, y2, y1)
+        if (__builtin_expect((uint32_t)_mm_cvtsi128_si32(hi) >= 0x7F7FFFFFu, 0)) break;
+        const __m128i y = _mm_castps_si128(_mm_movelh_ps(_mm_unpacklo_ps(y0, y1), _mm_unpacklo_ps(y2, y3)));
+        _mm_storeu_si128((__m128i*)(ls + p), _mm_shuffle_epi8(y, sw));
+        s2 = y2; s1 = y3;
+    }
+#undef BQ_STEP
+#undef BQ_ABS
+    *s1_ = (uint32_t)_mm_cvtsi128_si32(_mm_castps_si128(s1)); *s2_ = (uint32_t)_mm_cvtsi128_si32(_mm_castps_si128(s2));
+    return k;
+}
+
+/* fmod_dsp_A at 0x38998: samples at r17 (r16 = r17 + 4), r20 counts up to r23. */
+static inline void snd_biquad_a(spu_context* ctx) {
+    const uint32_t p = ctx->gpr[17]._u32[0];
+    const int32_t left = (int32_t)ctx->gpr[23]._u32[0] - (int32_t)ctx->gpr[20]._u32[0];
+    if (left <= 4 || left > 0x10000 || (p & 3) || ctx->gpr[16]._u32[0] != p + 4) return;
+    const uint32_t n = ((uint32_t)left + 3u) / 4u - 1u;
+    if (p >= SPU_LS_SIZE || p + n * 16u > SPU_LS_SIZE || (ctx->int_enable && (ctx->event_status & ctx->event_mask))) return;
+    uint32_t s1 = ctx->gpr[18]._u32[0], s2 = ctx->gpr[19]._u32[0];
+    const uint32_t k = snd_biquad_run(ctx->ls, p, n, ctx->gpr[22]._u32[0], ctx->gpr[21]._u32[0], &s1, &s2);
+    if (!k) return;
+    ctx->gpr[18] = spu_zero(); ctx->gpr[18]._u32[0] = s1; ctx->gpr[19] = spu_zero(); ctx->gpr[19]._u32[0] = s2;
+    for (int i = 0; i < 4; i++) { ctx->gpr[17]._u32[i] += 16u * k; ctx->gpr[16]._u32[i] += 16u * k; ctx->gpr[20]._u32[i] += 4u * k; }
+}
+
+/* fmod_dsp_B at 0x36A40: samples at r12 - 16, a pass follows while r21 > r17. */
+static inline void snd_biquad_b(spu_context* ctx) {
+    const uint32_t p = ctx->gpr[12]._u32[0] - 16u;
+    const int32_t left = (int32_t)ctx->gpr[21]._u32[0] - (int32_t)ctx->gpr[17]._u32[0];
+    if (left <= 0 || left > 0x10000 || (p & 3) || ctx->gpr[19]._u32[0] != (uint32_t)-12 ||
+        ctx->gpr[20]._u32[0] != (uint32_t)-8 || ctx->gpr[22]._u32[0] != (uint32_t)-4) return;
+    const uint32_t n = ((uint32_t)left + 3u) / 4u;
+    if (p >= SPU_LS_SIZE || p + n * 16u > SPU_LS_SIZE || (ctx->int_enable && (ctx->event_status & ctx->event_mask))) return;
+    uint32_t s1 = ctx->gpr[13]._u32[0], s2 = ctx->gpr[14]._u32[0];
+    const uint32_t k = snd_biquad_run(ctx->ls, p, n, ctx->gpr[16]._u32[0], ctx->gpr[15]._u32[0], &s1, &s2);
+    if (!k) return;
+    ctx->gpr[13] = spu_zero(); ctx->gpr[13]._u32[0] = s1; ctx->gpr[14] = spu_zero(); ctx->gpr[14]._u32[0] = s2;
+    for (int i = 0; i < 4; i++) { ctx->gpr[12]._u32[i] += 16u * k; ctx->gpr[17]._u32[i] += 4u * k; }
+}
+
+/* SND_BIQUAD=2: every 16th call, both loops to their end from the same state: all of the local
+ * store, every register, only word 0 of the float ones. */
+static void snd_biquad_check(spu_context* ctx, int (*ref)(spu_context*), void (*fast)(spu_context*), const int* fr, const char* name) {
+    static _Thread_local spu_context *c1, *c2; static _Thread_local uint8_t *l1, *l2; static _Thread_local unsigned calls;
+    static _Thread_local long runs, bad, passes;
+    if (calls++ & 15) return;
+    if (!c1) { c1 = (spu_context*)malloc(sizeof *c1); c2 = (spu_context*)malloc(sizeof *c2);
+               l1 = (uint8_t*)malloc(SPU_LS_SIZE + 64); l2 = (uint8_t*)malloc(SPU_LS_SIZE + 64); }
+    *c1 = *ctx; *c2 = *ctx; memcpy(l1, ctx->ls, SPU_LS_SIZE); memcpy(l2, ctx->ls, SPU_LS_SIZE); c1->ls = l1; c2->ls = l2;
+    const uint32_t w0 = ctx->gpr[17]._u32[0];
+    const int r1 = ref(c1); fast(c2); passes += c2->gpr[17]._u32[0] != w0; const int r2 = ref(c2);
+    int nb = r1 != r2 || memcmp(l1, l2, SPU_LS_SIZE);
+    for (int i = 0; i < 128; i++) {
+        int f = 0; for (int j = 0; j < 8; j++) f |= fr[j] == i;
+        if (memcmp(&c1->gpr[i], &c2->gpr[i], f ? 4 : 16)) nb++;
+    }
+    runs++; bad += nb != 0;
+    if ((runs & (runs - 1)) == 0 || (nb && bad < 8))
+        fprintf(stderr, "[snd-biquad] %s: %ld runs compared, %ld different, %ld took the short loop\n", name, runs, bad, passes);
+}
+
 static inline int snd_fmodA_38998(spu_context* ctx) {
     const int m = snd_native_mode();
+    const int bq = snd_biquad_mode();
+    if (bq && !m && g_spu_native_rz_active) {
+        if (bq == 2) { static const int fr[8] = { 40, 34, 5, 74, 15, 19, 75, 18 }; snd_biquad_check(ctx, snd_fmodA_38998_ref, snd_biquad_a, fr, "fmodA_38998"); }
+        snd_biquad_a(ctx);
+        return 2;
+    }
     if (!m || !g_spu_native_rz_active) return 2;
     if (m == 5) { static unsigned n5; if ((n5++ & 15) == 0) return snd_time(ctx, snd_fmodA_38998_ref, snd_fmodA_38998_fast, "fmodA_38998"); return snd_fmodA_38998_fast(ctx); }
     if (m == 2) { static unsigned n; if ((n++ & 15) == 0) return snd_verify(ctx, snd_fmodA_38998_ref, snd_fmodA_38998_fast, "fmod_dsp_A 38998"); return snd_fmodA_38998_fast(ctx); }
@@ -357,6 +456,12 @@ static inline int snd_fmodB_36A40_fast(spu_context* ctx) {
 
 static inline int snd_fmodB_36A40(spu_context* ctx) {
     const int m = snd_native_mode();
+    const int bq = snd_biquad_mode();
+    if (bq && !m && g_spu_native_rz_active) {
+        if (bq == 2) { static const int fr[8] = { 76, 61, 70, 52, 62, 14, 53, 13 }; snd_biquad_check(ctx, snd_fmodB_36A40_ref, snd_biquad_b, fr, "fmodB_36A40"); }
+        snd_biquad_b(ctx);
+        return 2;
+    }
     if (!m || !g_spu_native_rz_active) return 2;
     if (m == 5) { static unsigned n5; if ((n5++ & 15) == 0) return snd_time(ctx, snd_fmodB_36A40_ref, snd_fmodB_36A40_fast, "fmodB_36A40"); return snd_fmodB_36A40_fast(ctx); }
     if (m == 2) { static unsigned n; if ((n++ & 15) == 0) return snd_verify(ctx, snd_fmodB_36A40_ref, snd_fmodB_36A40_fast, "fmod_dsp_B 36A40"); return snd_fmodB_36A40_fast(ctx); }

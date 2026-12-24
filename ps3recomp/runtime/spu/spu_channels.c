@@ -32,6 +32,8 @@ static SPU_THREAD_LOCAL int spu_t_jb_selfwrote;
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <setjmp.h>
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one
  * sigprocmask system call per halt, stack reset or task resume. These frames
@@ -649,6 +651,22 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
  * completion. Chosen above the context/descriptor we park near the top of LS. */
 #define SPU_JOB_RETURN_LS   0x3FF00u
 
+/* One 128-byte lock line against another (inline: this runs for every PUTLLC). */
+static inline int mfc_line_same(const void* a, const void* b)
+{
+#if defined(__AVX2__)
+    const __m256i *x = (const __m256i*)a, *y = (const __m256i*)b;
+    const __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256(x), _mm256_loadu_si256(y));
+    const __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256(x + 1), _mm256_loadu_si256(y + 1));
+    const __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256(x + 2), _mm256_loadu_si256(y + 2));
+    const __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256(x + 3), _mm256_loadu_si256(y + 3));
+    const __m256i d = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+    return _mm256_testz_si256(d, d);
+#else
+    return memcmp(a, b, 128) == 0;
+#endif
+}
+
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
 static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
@@ -992,7 +1010,7 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
          * let it, so the compare below sees it (spu_coherency.h). */
         spu_coh_ppu_cas_drain(ea);
         if (ctx->resv_valid && ctx->resv_ea == ea &&
-            memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+            mfc_line_same(mem, ctx->resv_line)) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
             memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */

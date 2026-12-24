@@ -7,6 +7,18 @@
    ]
   ],
   [
+   6297,
+   [
+    "        if (edgezlib_table_enter(ctx)) SPU_RET(ctx);"
+   ]
+  ],
+  [
+   6443,
+   [
+    "        edgezlib_table_leave(ctx);"
+   ]
+  ],
+  [
    7007,
    [
     "        { int ezm = edgezlib_hle_mode(); if (ezm == 1) { edgezlib_inflate_fast_ls(ctx->ls, ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0]); SPU_RET(ctx); } if (ezm == 2) edgezlib_validate_begin(ctx); }"
@@ -97,6 +109,40 @@
     "                if (_rb) ctx->gpr[4] = ctx->gpr[2];",
     "            }",
     "        }"
+   ]
+  ]
+ ],
+ "jobmod_8c74aed5f4da_e1DA0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_verlet.h\""
+   ]
+  ],
+  [
+   1087,
+   [
+    "        SPU_VERLET(ctx, 23);"
+   ]
+  ],
+  [
+   1183,
+   [
+    "        SPU_VERLET(ctx, 21);"
+   ]
+  ]
+ ],
+ "jobmod_bca5fcb9f4ce_e13D0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_ripple.h\""
+   ]
+  ],
+  [
+   169,
+   [
+    "        SPU_RIPPLE(ctx);"
    ]
   ]
  ]

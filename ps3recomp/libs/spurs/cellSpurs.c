@@ -484,6 +484,7 @@ static struct SpursInst {
     u8 active[16], idle[16];
     u32 cursor, pass_no;
     unsigned long long probe_t[16];  /* SPURS_PROBE_US: last idle probe, us */
+    unsigned long long move_t;       /* SPURS_LANE_LIMIT: last time a lane took or finished work, us */
 } s_inst[MAX_SPURS_INST];
 static SRWLOCK s_inst_directory_lock = SRWLOCK_INIT;
 
@@ -1850,6 +1851,21 @@ static void spurs_wake_everyone(struct SpursInst* si)
 static unsigned spurs_idle_max(void) { static int v = -1; if (v < 0) { const char* e = getenv("SPURS_IDLE_MAX"); v = e ? atoi(e) : 6; if (v < 0) v = 0; if (v > 12) v = 12; } return (unsigned)v; }
 static unsigned spurs_probe_us(void) { static int v = -1; if (v < 0) { const char* e = getenv("SPURS_PROBE_US"); v = e ? atoi(e) : 250; if (v < 0) v = 0; } return (unsigned)v; }
 
+/* SPURS_LANE_LIMIT=n (default 0 = off; main.cpp sets 4 with 4 logical processors
+ * or fewer): give work to the first n lanes only. More lanes than cores only
+ * preempt each other and spread the same jobs over more cold local stores. The
+ * other lanes still open when the first n have all been busy for 4 ms with none
+ * finishing, so jobs that wait for each other cannot lock up. */
+static u32 spurs_lane_limit(struct SpursInst* si)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("SPURS_LANE_LIMIT"); v = e ? atoi(e) : 0; if (v < 0) v = 0; }
+    const int lim = v;
+    if (!lim || (u32)lim >= si->nlanes) return si->nlanes;
+    for (int i = 0; i < lim; i++) if (!si->slots[i].busy) return (u32)lim;
+    return ps3_qpc_us() - si->move_t > 4000u ? si->nlanes : (u32)lim;
+}
+
 /* SPURS_STICKY=n (default 0 = off): a lane whose policy module just found
  * work re-admits the same workload itself, up to n times in a row, the way
  * the real SPU kernel picks its next workload on the SPU without a PPU hop.
@@ -1968,7 +1984,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
             if (stuck) { slot->sticky_n++; continue; }
         }
         slot->sticky_n = 0;
-        slot->busy = 0;
+        slot->busy = 0; si->move_t = ps3_qpc_us();
         if (spurs_slot_wake()) WakeConditionVariable(&si->wake);   /* the coordinator */
         else WakeAllConditionVariable(&si->wake);
     }
@@ -2011,7 +2027,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
         const unsigned probe_us = spurs_probe_us();
         const unsigned long long pass_t = probe_us ? ps3_qpc_us() : 0;
-        for (u32 sn = 0; sn < si->nlanes; sn++) {
+        const u32 lanes = spurs_lane_limit(si);
+        for (u32 sn = 0; sn < lanes; sn++) {
             struct SpursPmSlot* slot = &si->slots[sn];
             if (slot->busy) continue;
             for (u32 checked = 0; checked < 16; checked++) {
@@ -2060,7 +2077,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 spu_lockline_lock();
                 vm_base[ea + SPURS_WKL_CURCONT + wid] = si->active[wid];
                 ef_line_end(ea);
-                slot->busy = 1;
+                slot->busy = 1; si->move_t = ps3_qpc_us();
                 if (spurs_slot_wake()) WakeConditionVariable(&slot->cv);
                 else WakeAllConditionVariable(&si->wake);
                 break;

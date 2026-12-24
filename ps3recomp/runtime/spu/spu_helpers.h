@@ -1307,6 +1307,11 @@ void spu_fixdiag_note(void* ra, const char* file, unsigned op, __m128i ok, __m12
 #endif
 SPU__X8_SLOW __m128i SPU__XQ_VC spu__xq_fixv(__m128i r,__m128i ok,__m128i a,__m128i b,__m128i c,unsigned op,uint32_t negp,uint32_t negc) {
  SPU__FIXDIAG_NOTE(op, ok, a, b, c);
+#if defined(__AVX2__) && !defined(SPU_XR_FIX_SCALAR)
+ /* Under RZ the double-precision form does every lane: stay in registers (the
+  * struct-passing call below went through memory for each operand). */
+ if(__builtin_expect(g_spu_native_rz_active,1)) { __m128i v; (void)spu__xe_fix(a,b,c,op,negp,negc,&v); return _mm_blendv_epi8(v,r,ok); }
+#endif
  return spu__x8_ld(spu__xr_fix(spu__x8_st(r),ok,spu__x8_st(a),spu__x8_st(b),spu__x8_st(c),op,negp,negc));
 }
 #define SPU__XQ_RET(rv,ok,a,b,c,op,negp,negc) \

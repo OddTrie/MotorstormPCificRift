@@ -200,12 +200,27 @@ def reachable(raw, entries, hi, base=BASE):
     return seen
 
 
+def direct_targets(raw, end, base=BASE):
+    """Targets of the relative branches in [base + 0x30, end)."""
+    out = set()
+    for pc in range(base + 0x30, end, 4):
+        w = struct.unpack_from(">I", raw, pc - base)[0]
+        if w >> 23 in _RELATIVE_JUMP or w >> 23 in _RELATIVE_CONT:
+            i16 = (w >> 7) & 0xFFFF
+            out.add((pc + ((i16 - 0x10000 if i16 & 0x8000 else i16) << 2)) & 0x3FFFF)
+    return out
+
+
 def module_code_end(raw, name, base=BASE):
     """End of a module's code: one past the highest instruction reachable from
     its seeded entries, never past its CODE_END entry. The entry, +0x30 and
     $LBP_JOBMOD_EXTRA_FUNCS seed it directly; a manual link or switch table
     target seeds it once the `ila`/`bi` that names it is itself reachable, so a
-    pattern decoded from the data tail cannot pull the end into the data. The
+    pattern decoded from the data tail cannot pull the end into the data. Code
+    reached only through indirect branches is not seen, but the code around it
+    is lifted (the lifter sweeps up to the end), so a direct branch there to a
+    place past the end seeds that place too: the static constructor and
+    destructor loop closes every module this way, and was interpreted. The
     lifter is then given only the seeds below this end, so every seeded entry
     it lifts lies inside the registered span."""
     hi = min(base + len(raw), CODE_END.get(name, base + len(raw)))
@@ -215,6 +230,9 @@ def module_code_end(raw, name, base=BASE):
     while True:
         seen = reachable(raw, seeds, hi, base)
         new = {t for site, t in derived if site in seen} - seeds
+        if not new and seen:
+            end = max(seen) + 4
+            new = {t for t in direct_targets(raw, end, base) if end <= t < hi} - seeds
         if not new:
             break
         seeds |= new

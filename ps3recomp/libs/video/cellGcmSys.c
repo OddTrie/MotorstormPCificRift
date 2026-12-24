@@ -1530,6 +1530,8 @@ static u32 s_tr_i = 0;
  * are lost, but the next frame is written from a clean boundary and the
  * FIFO lives. */
 static void gcm_ref_push_at(u32 v, u32 getoff);
+static void gcm_ref_wake(void);
+static volatile LONGLONG s_ref_push_qpc, s_ref_pub_qpc;   /* last fence push / publish (GCM_REF_STATS) */
 
 /* ---- SPU-built pushbuffers ------------------------------------------------
  * Some titles do not build the RSX command stream on the PPU at all. The
@@ -1748,6 +1750,8 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
     }
     s_ref_q[t % GCM_REF_QLEN] = v;
     s_ref_qtail = t + 1;
+    { LARGE_INTEGER q; QueryPerformanceCounter(&q); s_ref_push_qpc = q.QuadPart; }
+    gcm_ref_wake();
 }
 
 /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
@@ -1779,6 +1783,8 @@ static void gcm_ref_publish_one(void)
                 s_ref_q[h % GCM_REF_QLEN], vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
     s_ref_qhead = h + 1;
     g_gcm_ref_pub_count++;
+    { LARGE_INTEGER q; QueryPerformanceCounter(&q); s_ref_pub_qpc = q.QuadPart; }
+    gcm_ref_wake();
 }
 
 /* Read-driven fence publication. cellGcmFinish / FIFO-space waits spin-read the
@@ -1829,6 +1835,36 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     g_gcm_kickwait_ticks += t1.QuadPart - t0.QuadPart;
 }
 
+#ifdef _WIN32
+/* As cellGcm_fifo_kick_wait, in microseconds, on a high-resolution timer.
+ * The frame clock waits here until its next 60 Hz tick. A millisecond
+ * WaitForSingleObject timeout lands up to ~1-2 ms late; that was hidden while
+ * a guest thread spin-polling a fence kicked the walker every few
+ * microseconds, and showed as looser 30 FPS present pacing once that poll
+ * sleeps (GCM_REF_WAIT). GCM_TICK_HRT=0 restores the millisecond wait. */
+void cellGcm_fifo_kick_wait_us(unsigned us)
+{
+    static int hrt = -1;
+    if (hrt < 0) { const char* e = getenv("GCM_TICK_HRT"), *k = getenv("GCM_FIFO_KICK");
+                   hrt = !(e && *e == '0') && !(k && *k == '0'); }
+    static __declspec(thread) HANDLE t_tmr;
+    if (hrt && us && !t_tmr) t_tmr = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    HANDLE ev = (HANDLE)cellGcm_fifo_kick_event();
+    LARGE_INTEGER due; due.QuadPart = -10LL * (LONGLONG)us;
+    if (!hrt || !us || !t_tmr || !ev || !SetWaitableTimer(t_tmr, &due, 0, NULL, NULL, FALSE)) {
+        cellGcm_fifo_kick_wait((us + 999u) / 1000u);
+        return;
+    }
+    LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+    HANDLE hs[2] = { ev, t_tmr };
+    if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) CancelWaitableTimer(t_tmr);
+    QueryPerformanceCounter(&t1);
+    g_gcm_kickwait_ticks += t1.QuadPart - t0.QuadPart;
+}
+#else
+void cellGcm_fifo_kick_wait_us(unsigned us) { cellGcm_fifo_kick_wait((us + 999u) / 1000u); }
+#endif
+
 
 /* Serializes fence publication between the present ticker and every guest
  * thread poll-reading the ref register (REFPOLL default-on made this path
@@ -1860,7 +1896,121 @@ void cellGcm_ref_on_poll(void)
         SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
 }
 
-static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
+/* Fence wake for guest threads that poll the ref register with a short
+ * usleep (sys_timer.c, GCM_REF_WAIT). Bumped whenever a fence is drained into
+ * the queue or published; a waiter parks on it with WaitOnAddress. */
+static volatile LONG s_ref_seq;
+static volatile LONG s_ref_waiters;
+static HANDLE s_ref_ev;                 /* auto-reset; set on a wake while someone waits */
+/* Nonzero while a guest thread is parked in cellGcm_ref_wait (frame clock). */
+int cellGcm_ref_parked(void) { return s_ref_waiters > 0; }
+static void gcm_ref_wake(void)
+{
+    InterlockedIncrement(&s_ref_seq);
+    if (s_ref_waiters && s_ref_ev) SetEvent(s_ref_ev);
+}
+
+#ifdef _WIN32
+/* Wait until the ref register (GCM_CONTROL+8) reaches target, compared as
+ * (int32)(ref - target) >= 0 like the guest's own loop, or max_us passes.
+ * Returns 1 when it passed, 0 on timeout (the guest re-checks either way).
+ *
+ * Pacific Rift's main thread waits for the frame fence N-1 in func_0072E1E0
+ * with { while (ref - target < 0) usleep(30); }. On a host with more than
+ * 8 logical CPUs every sub-ms usleep yield-spins, so in 30 FPS mode main kept
+ * a whole core busy (~55% of its time in this loop, 12-LP proxy, 12-18).
+ * Each pass runs cellGcm_ref_on_poll, as a guest read does (publishes a queued
+ * fence as the spin did, and kicks the walker when the queue is dry), yields
+ * while a queued fence waits for its ~200 us pacing gap, and otherwise sleeps
+ * until the walker drains or publishes the next fence.
+ *
+ * The spin also re-kicked the walker on every read while the queue was dry,
+ * so the walker picked up new FIFO words at once instead of on its 1 ms idle
+ * wait. Sleeping without that loosened 30 FPS frame pacing (frames over
+ * 36 ms ~475 -> ~640 per 185 s). So the sleep is cut every GCM_REF_KICK_US
+ * (default 100; a high-resolution timer) to read and kick
+ * again. */
+int cellGcm_ref_wait(u32 target, unsigned max_us)
+{
+    static LARGE_INTEGER f;
+    static int kick_us = -1, spin_us = -1, stats = -1;
+    static __declspec(thread) HANDLE t_tmr;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    if (kick_us < 0) { const char* e = getenv("GCM_REF_KICK_US"); kick_us = e ? atoi(e) : 100;   /* 100: 30 FPS pacing matched the spin (12-18); 200 did not */ if (kick_us < 0) kick_us = 0; }
+    if (spin_us < 0) { const char* e = getenv("GCM_REF_SPIN_US"); spin_us = e ? atoi(e) : 0; if (spin_us < 0) spin_us = 0; }
+    if (stats < 0) { const char* e = getenv("GCM_REF_STATS"); stats = e && *e == '1'; }
+    if (!s_ref_ev) {
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (InterlockedCompareExchangePointer((PVOID volatile*)&s_ref_ev, ev, NULL)) CloseHandle(ev);
+    }
+    if (!t_tmr && kick_us) t_tmr = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    /* Pending vblank / flip handlers are delivered at a guest thread's next
+     * timer sleep or HLE call (ppu_gcm_pump). The spinning poll entered a
+     * usleep every ~30 us, so it delivered them at once; Pacific Rift's vblank
+     * handler releases the display fence every second tick, so a late delivery
+     * shifts the 30 FPS frame. Pump here too, and wake when one is posted, as
+     * sys_semaphore_wait does. */
+    void (*pump)(void) = NULL;
+    HANDLE pump_ev = (HANDLE)ppu_gcm_wait_pump(&pump);
+    LARGE_INTEGER t0, now; QueryPerformanceCounter(&t0);
+    const LONGLONG end = t0.QuadPart + (LONGLONG)max_us * f.QuadPart / 1000000;
+    const LONGLONG spin_end = t0.QuadPart + (LONGLONG)spin_us * f.QuadPart / 1000000;
+    unsigned n_ev = 0, n_tmr = 0;
+    int rc;
+    for (;;) {
+        LONG seq = s_ref_seq;
+        if (pump) pump();
+        /* This file's vm_read32 is ppu_memory.h's plain load, not the loader's
+         * hooked one, so do what a guest read of the register does: publish a
+         * queued fence (paced) and kick the walker when the queue is dry. */
+        cellGcm_ref_on_poll();
+        const u32 v = vm_read32(GCM_CONTROL_GUEST_ADDR + 8);
+        QueryPerformanceCounter(&now);
+        if ((int32_t)(v - target) >= 0) { rc = 1; break; }
+        if (now.QuadPart >= end) { rc = 0; break; }
+        if (s_ref_qhead != s_ref_qtail || now.QuadPart < spin_end) { SwitchToThread(); continue; }   /* queued: pacing gap */
+        InterlockedIncrement(&s_ref_waiters);
+        if (s_ref_seq == seq && s_ref_qhead == s_ref_qtail) {
+            LARGE_INTEGER due; due.QuadPart = -10LL * (kick_us ? kick_us : 1000);
+            if (t_tmr && SetWaitableTimer(t_tmr, &due, 0, NULL, NULL, FALSE)) {
+                HANDLE hs[3] = { s_ref_ev, t_tmr, pump_ev };
+                const DWORD w = WaitForMultipleObjects(pump_ev ? 3 : 2, hs, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0 + 1) { CancelWaitableTimer(t_tmr); n_ev++; } else n_tmr++;
+            } else
+                WaitForSingleObject(s_ref_ev, 1);
+        }
+        InterlockedDecrement(&s_ref_waiters);
+    }
+    /* GCM_REF_STATS=1: every 10 s, how long the waits were and how late the
+     * return came after the last fence push / publish (diagnostic). */
+    if (stats) {
+        static LONGLONG win0; static unsigned long long n, n_slept, sum_us, ev_n, tmr_n, push_lat, pub_lat, lat_n, push_max, pub_max, b[6];
+        const unsigned long long us = (unsigned long long)((now.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
+        n++; sum_us += us; ev_n += n_ev; tmr_n += n_tmr;
+        if (n_ev + n_tmr) {
+            n_slept++;
+            if (rc) {
+                const unsigned long long a = (unsigned long long)((now.QuadPart - s_ref_push_qpc) * 1000000 / f.QuadPart);
+                const unsigned long long c = (unsigned long long)((now.QuadPart - s_ref_pub_qpc) * 1000000 / f.QuadPart);
+                push_lat += a; pub_lat += c; lat_n++;
+                if (a > push_max) push_max = a; if (c > pub_max) pub_max = c;
+            }
+        }
+        b[us < 50 ? 0 : us < 200 ? 1 : us < 500 ? 2 : us < 1000 ? 3 : us < 1900 ? 4 : 5]++;
+        if (!win0) win0 = now.QuadPart;
+        if (now.QuadPart - win0 >= 10 * f.QuadPart) {
+            fprintf(stderr, "[refwait] 10s: calls=%llu slept=%llu wait=%llums ev=%llu tmr=%llu | since push avg=%lluus max=%llu | since pub avg=%lluus max=%llu | <50:%llu <200:%llu <500:%llu <1k:%llu <1.9k:%llu max:%llu\n",
+                    n, n_slept, sum_us / 1000, ev_n, tmr_n, lat_n ? push_lat / lat_n : 0, push_max, lat_n ? pub_lat / lat_n : 0, pub_max,
+                    b[0], b[1], b[2], b[3], b[4], b[5]);
+            win0 = now.QuadPart; n = n_slept = sum_us = ev_n = tmr_n = push_lat = pub_lat = lat_n = push_max = pub_max = 0;
+            for (int i = 0; i < 6; i++) b[i] = 0;
+        }
+    }
+    return rc;
+}
+#endif
+
+static uint64_t s_ft_sema_t0;         /* PS3_FTRACE: when the walker began waiting on the current acquire */
 
 /* RSX_WALKER_PROF=<file>: an in-process sampling profile of the FIFO walker
  * thread, for hosts where an external sampler cannot attach. Once

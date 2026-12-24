@@ -139,6 +139,46 @@ void spu_direct_init(void)
 /* Native SPU regions (tools/spu_region.py, spu_context.h). SPU_REGION=0 runs
  * the lifted code, =2 checks each region against it. */
 int g_spu_region = -1;
+/* spu_verlet.h */
+int g_spu_verlet = -1;
+int spu_verlet_init(void)
+{
+    const char* e = getenv("SPU_VERLET");
+    int m = (e && *e) ? atoi(e) : 1;
+    if (m < 0 || m > 2) m = 1;
+    if (m != 1) fprintf(stderr, "[spu-verlet] mode %d\n", m);
+    return g_spu_verlet = m;
+}
+void spu_verlet_note(int kind, uint32_t at)
+{
+    static volatile long n[3];
+    if (kind < 0 || kind > 2) return;
+    n[kind]++;
+    if (kind == 1 && n[1] <= 20) fprintf(stderr, "[spu-verlet] MISMATCH before pair 0x%05X\n", at);
+    if (kind != 1 && (n[0] + n[2]) % 200000 == 0)
+        fprintf(stderr, "[spu-verlet] %ld steps equal, %ld different, %ld left to the lifted code\n", n[0], n[1], n[2]);
+}
+
+/* spu_ripple.h: the batched ripple loop (Riptide). SPU_RIPPLE=0 off, 2 compare. */
+int g_spu_ripple = -1;
+int spu_ripple_init(void)
+{
+    const char* e = getenv("SPU_RIPPLE");
+    int m = (e && *e) ? atoi(e) : 1;
+    if (m < 0 || m > 2) m = 1;
+    if (m != 1) fprintf(stderr, "[spu-ripple] mode %d\n", m);
+    return g_spu_ripple = m;
+}
+void spu_ripple_note(int kind, uint32_t at)
+{
+    static volatile long n[3];
+    if (kind < 0 || kind > 2) return;
+    __atomic_fetch_add(&n[kind], 1, __ATOMIC_RELAXED);
+    if (kind == 1 && n[1] <= 20) fprintf(stderr, "[spu-ripple] MISMATCH at 0x%05X\n", at);
+    if (kind != 1 && (n[0] + n[2]) % 200000 == 0)
+        fprintf(stderr, "[spu-ripple] %ld points equal, %ld different, %ld left to the lifted code\n", n[0], n[1], n[2]);
+}
+
 int spu_region_init(void)
 {
     const char* e = getenv("SPU_REGION");

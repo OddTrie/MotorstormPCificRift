@@ -4,7 +4,7 @@ decrypted EBOOT.elf. Nothing lifted from the game ships with the installer.
   1. Lift with ppu_lifter.py (functions/imports JSON ship; they hold addresses only).
   2. Generate the HLE NID table with gen_hle_nids.py.
   3. Re-apply the port's hand edits (inline helpers, FASTMEM paths, 60 fps ring gate, lock diag, Options entry,
-     driving-control getters).
+     driving-control getters, keyframe player, NaN collision boxes).
   4. Check every file against ppu_hashes.json.
 
     python regen_ppu.py <root> <EBOOT.elf> <sdk tools dir> <ps3recomp tools dir>
@@ -206,6 +206,71 @@ def patch_lock(s):
     at = m[-1].end() if m else first
     return s[:at] + "extern \"C\" void lockdiag_acq(ppu_context* ctx);\nextern \"C\" void lockdiag_rel(ppu_context* ctx);\n" + s[at:]
 
+# func_000E3600 plays a keyframe track: r29 = state (+4 time, +0xC rate), f11 = the new time, r30/r31 = last key.
+# Past the last key it wraps (loop) or reflects (back and forth) the time and calls itself. On a back-and-forth
+# track a time exactly on the last key reflects onto itself, so it called itself until the stack overflowed
+# (0xC00000FD, a race crash about 1 in 80). Such a time now lands just before the last key, on the way back.
+# A track or time that can never get inside the track (length 0, NaN, inf) ends with 2, "finished", as a play-once track does.
+KEYS_END = "{ ctx->gpr[10] = (int64_t)(int32_t)(2); goto loc_000E39B0; } /* never inside the track */\n"
+
+def patch_keys(s):
+    a = s.index("void func_000E3600(ppu_context* ctx) {")
+    b = s.index("\nvoid func_", a)
+    body = s[a:b]
+    loop = "        ctx->fpr[7] = ppu_fp_single(ppu_fsub(ctx->fpr[11], ctx->fpr[8]));\n        { float"
+    swing = "        ctx->fpr[12] = ppu_fp_single(ppu_fadd(ctx->fpr[9], ctx->fpr[10]));\n        { float"
+    body = once(body, loop, loop[:-len("        { float")] +
+                "        if (!(ctx->fpr[8] > 0.0 && ctx->fpr[11] >= ctx->fpr[8] && ctx->fpr[7] < ctx->fpr[11])) " + KEYS_END +
+                "        { float")
+    body = once(body, swing, swing[:-len("        { float")] +
+                "        if (!(ctx->fpr[9] > 0.0 && ctx->fpr[11] >= ctx->fpr[9] && -ctx->fpr[12] < ctx->fpr[11])) " + KEYS_END +
+                "        if (!(ctx->fpr[12] < ctx->fpr[9])) ctx->fpr[12] = __builtin_nextafterf((float)ctx->fpr[9], 0.0f); /* exactly on the last key */\n"
+                "        { float")
+    return s[:a] + body + s[b:]
+
+# The game's prefetch into its disk cache: skipped once the cache is full (ms_prefetch in ppu_fs.cpp).
+def patch_prefetch(s):
+    s = once(s, "void func_003C2270(ppu_context* ctx) {\n    PPU_MM_SNAP\n",
+             "extern \"C\" int ms_prefetch(ppu_context* ctx);\n"
+             "void func_003C2270(ppu_context* ctx) {\n    PPU_MM_SNAP\n"
+             "    if (ms_prefetch(ctx)) return; /* the files are in the disk cache already */\n")
+    return once(s, "void func_003C0890(ppu_context* ctx) {\n    PPU_MM_SNAP\n",
+                "extern \"C\" void ms_prefetch_note(ppu_context* ctx);\n"
+                "void func_003C0890(ppu_context* ctx) {\n    PPU_MM_SNAP\n"
+                "    ms_prefetch_note(ctx);\n")
+
+# func_0044D5E8 collects what lies in the grid cells around a set of points. For every cell it searches the whole
+# list of cells already done, 4 bytes at a time (Razorback: 5% of the main thread). ms_cells_seen does all but the
+# last entry of that search at once; the lifted loop does the last, so every register ends as it would have.
+CELLS = '''static __attribute__((noinline)) void ms_cells_seen(ppu_context* ctx) {
+    const int n = (int32_t)ctx->gpr[12] - 1;
+    if (n < 4) return;
+    const uint32_t* list = (const uint32_t*)(vm_base + (uint32_t)ctx->gpr[11]);
+    const uint32_t cell = __builtin_bswap32((uint32_t)ctx->gpr[3]);
+    uint32_t hit = 0;
+    for (int i = 0; i < n; i++) hit |= (uint32_t)(list[i] == cell);
+    if (hit) ctx->gpr[8] = 1;
+    ctx->gpr[10] += (uint64_t)n; ctx->gpr[11] += 4 * (uint64_t)n;
+}
+'''
+
+def patch_cells(s):
+    head = "void func_0044D5E8(ppu_context* ctx) {\n"
+    s = once(s, head, CELLS + head)
+    return once(s, "loc_0044DAE0:\n", "loc_0044DAE0:\n        if (!ctx->gpr[10]) ms_cells_seen(ctx);\n")
+
+# An object with no valid position (NaN) crashed the race: its collision box is 0x80000000 then, which is past the
+# end mark (0xFFFF) of the physics engine's sorted lists, so the sort in func_00BD3E00 ran on through memory and
+# overwrote the allocator (GitHub #7). The box is taken as 0 now, a value the sort can handle; valid boxes never
+# get here. ms_box_ok keeps the last good state of each object, ms_box_bad puts it back (sys_timer.c).
+def patch_sweep(s):
+    at, regs = "loc_00BD3F14:\n", (22, 18, 16)
+    big = " | ".join(f"(uint32_t)ctx->gpr[{r}]" for r in regs)
+    s = once(s, "void func_00BD3E00(ppu_context* ctx) {\n", "extern \"C\" void ms_box_bad(ppu_context* ctx);\nextern \"C\" void ms_box_ok(uint32_t handle);\nvoid func_00BD3E00(ppu_context* ctx) {\n")
+    return once(s, at, at + f"        if (__builtin_expect(({big}) > 0xFFFFu, 0)) {{\n            ms_box_bad(ctx);\n" +
+                "".join(f"            if ((uint32_t)ctx->gpr[{r}] > 0xFFFFu) ctx->gpr[{r}] = 1;\n" for r in regs) +
+                "        } else ms_box_ok(vm_read32(vm_read32(ctx->gpr[1] + 0x78)));\n")
+
 def main(root, elf, sdk_tools, src_tools):
     out = os.path.join(root, "recompiled")
     if os.path.isdir(out):
@@ -232,7 +297,11 @@ def patch_dir(out):
                       ("void func_0003FE90(ppu_context* ctx) {", patch_ai_loop),
                       ("void func_00040A28(ppu_context* ctx) {", patch_ai_count2),
                       ("void func_000ACD90(ppu_context* ctx) {", patch_ai_update),
-                      ("void func_007DE4C0(ppu_context* ctx) {", patch_boost)):
+                      ("void func_007DE4C0(ppu_context* ctx) {", patch_boost),
+                      ("void func_000E3600(ppu_context* ctx) {", patch_keys),
+                      ("void func_0044D5E8(ppu_context* ctx) {", patch_cells),
+                      ("void func_003C2270(ppu_context* ctx) {", patch_prefetch),
+                      ("void func_00BD3E00(ppu_context* ctx) {", patch_sweep)):
         hit = [n for n in sorted(os.listdir(out)) if n.endswith(".cpp") and fn in open(os.path.join(out, n), encoding="latin-1").read()]
         if len(hit) != 1:
             sys.exit(f"{fn}: found in {len(hit)} files")

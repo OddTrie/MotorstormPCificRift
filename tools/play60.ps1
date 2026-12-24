@@ -87,8 +87,8 @@ try {
     $env:VTX_DECODE_SIMD='1'; $env:VTX_DECODE_WHOLE='1'
     $env:VTX_PAGE_CACHE='1'
     $env:FIFOCALL='1'; $env:GCM_SEMA_ACQUIRE='1'; $env:GCM_SEMA_ACQUIRE_MS='2000'
-    $env:RSX_VP_BULK='0'; $env:GCM_FAST_FLIP='1'; $env:GCM_TICK_LEGACY='0'; $env:GCM_IDLE_WAIT_MS='1'
-    $env:VTX_STAGE='1'; $env:SRV_USED='0'; $env:VP_CB_USED='0'
+    $env:RSX_VP_BULK='1'; $env:GCM_FAST_FLIP='1'; $env:GCM_TICK_LEGACY='0'; $env:GCM_IDLE_WAIT_MS='1'
+    $env:VTX_STAGE='1'; $env:SRV_USED='0'; $env:VP_CB_USED='1'
     $env:VTX_GPU_NORMAL='1'
     # PSO_DISK_CACHE gave no measurable gain; leave it at the engine default (off).
     Remove-Item Env:PSO_DISK_CACHE -ErrorAction SilentlyContinue
@@ -97,7 +97,7 @@ try {
     $env:PS3_DEBUG=Join-Path $logs 'debug.txt'
     $env:RSX_CAP_DIR=Join-Path $logs 'rsxcap'
     $game=Start-Process -FilePath $exe -ArgumentList ('"'+$elf+'"') -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logs 'play.out.log') -RedirectStandardError (Join-Path $logs 'play.err.log') -PassThru
-    @{pid=$game.Id;started=(Get-Date).ToUniversalTime().ToString('o');monitor=$screen.DeviceName;fps_target=$Fps;spu_float_rz=1;gpu_normal=1;vtx_stage=1;vp_cb_sparse=0;volume=$Volume;res_scale=$ResScale;fxc_o3=$FxcO3;recomp_logo=$RecompLogo;fullscreen=$Fullscreen} | ConvertTo-Json | Set-Content (Join-Path $logs 'run.json') -Encoding utf8
+    @{pid=$game.Id;started=(Get-Date).ToUniversalTime().ToString('o');monitor=$screen.DeviceName;fps_target=$Fps;spu_float_rz=1;gpu_normal=1;vtx_stage=1;vp_cb_sparse=1;volume=$Volume;res_scale=$ResScale;fxc_o3=$FxcO3;recomp_logo=$RecompLogo;fullscreen=$Fullscreen} | ConvertTo-Json | Set-Content (Join-Path $logs 'run.json') -Encoding utf8
     # Put the renderer in the foreground for gameplay. Benchmarks use their own
     # no-focus launch path so they do not interrupt a user's desktop work.
     $windowReady=$false
