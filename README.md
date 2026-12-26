@@ -31,6 +31,7 @@ It boots, it loads races, and you can drive a full race at a steady 30 fps.
 - ✅ Performance: a steady 30 fps (the game's native cap) on all 16 tracks, with
   only a brief dip in the first seconds of a race
 - ✅ Mods and cheats, with an in-game menu
+- ✅ Trophies, with progress
 - 🚧 Optional 60 fps mode: close, not steady yet. On Kanaloa Bay a race averages about 59 fps
   and holds 59-60 most of the time; other tracks may be lower. The start of a race is the
   weakest part, and the camera can stutter
@@ -39,8 +40,8 @@ Frame rates above were measured on a high-end PC: Intel Core i9-14900K, NVIDIA G
 RTX 4070, 64 GB DDR4-2133, Windows 11, at 1280x720. The recomp is mostly CPU-bound (PPU and SPU
 code run on the host CPU), so slower CPUs will see lower numbers.
 
-**Steam Deck:** about 22-24 fps on average in a race (lows around 16), at the default
-settings. It's playable, but below the game's 30 fps target; the Deck's CPU is the limit.
+**Steam Deck:** about 26-27 fps on average in a race (lows around 20), at the default
+settings, measured on a Steam Deck OLED on Kanaloa Bay. It's playable, but below the game's 30 fps target; the Deck's CPU is the limit.
 Setting Shadows and Effects to Low (in the game's Options > Settings) makes races about a
 quarter faster.
 
@@ -111,8 +112,8 @@ folder, and the image can then be deleted.
 
 ## Launcher
 
-Start the game with `MotorStormLauncher.exe`. Its three tabs, **Game**, **Mods and cheats**
-and **Saves**, let you:
+Start the game with `MotorStormLauncher.exe`. Its four tabs, **Game**, **Mods and cheats**,
+**Saves** and **Trophies**, let you:
 
 - turn mods on or off and choose which one wins when two change the same thing
 - turn cheats on or off
@@ -129,6 +130,9 @@ and **Saves**, let you:
   a PS3 are encrypted and can't be used), delete it to start over, or go back to a backup.
   The launcher backs up your save before each Play when it has changed, and before every
   import, delete and restore, in the `save-backups` folder (the newest 10 of each).
+- see your trophies and how far along you are, and import the ones you earned in RPCS3
+
+It also tells you when a new version is out. Untick **Check for updates** to turn that off.
 
 It remembers your choices for next time.
 
@@ -150,6 +154,12 @@ entry, and the one Setup adds to Steam, start the game straight away.
 
 The launcher needs a small Linux helper for Build game, Play and mod builds, which those entries and `MotorStormPR.sh --launcher` start with it. Opened any other way (umu-run or Proton on `MotorStormLauncher.exe`, a Lutris or Heroic entry), it says so and shows the commands to use. To update an install by unpacking a newer `-linux-x64.tar.xz` over it, run `./MotorStormPR.sh --rebuild` in its folder (it needs the disc you set the game up with), or open the launcher with `./MotorStormPR.sh --launcher` and press **Build game**.
 
+## Trophies
+
+The game's own trophies work. A notice shows when you earn one, and the list is under
+**Trophies** in the main menu and in the launcher. The names and icons come from your own
+disc. Trophies aren't earned while mods are on.
+
 ## Mods
 
 Mods live in the `mods` folder, one folder per mod. Your game files are never changed, so
@@ -160,7 +170,7 @@ mods that replace files, textures or shaders take effect the next time you start
 Online play is mod-free: turn every mod and cheat off to play online. You can also pick them in the
 launcher before playing.
 
-Some example mods to try:
+Some example mods to try (they start switched off):
 
 - **Trainer**: infinite boost (F6) and super boost (F5), for you only
 - **Evening race**: the first Kanaloa Bay race at sunset
