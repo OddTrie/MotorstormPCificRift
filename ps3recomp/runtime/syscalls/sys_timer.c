@@ -53,6 +53,36 @@ int lv2_deadline_passed(int64_t deadline)
 }
 #endif
 
+#ifdef _WIN32
+/* Clock hold: while the renderer keeps a picture on screen to compile a new
+ * scene's shaders (PSO_HOLD, rsx_d3d12_backend.c), both guest clocks stand
+ * still, or the race clock runs on behind it (the game steps by elapsed time).
+ * One holder at a time (the render thread). The sequence number lets readers
+ * see the start and the sum change together, so time never runs backwards. */
+static volatile LONG s_hold_seq;
+static volatile LONGLONG s_hold_at, s_hold_sum;
+void ps3_clock_hold(int on)
+{
+    LARGE_INTEGER n; QueryPerformanceCounter(&n);
+    if (!on == !s_hold_at) return;
+    InterlockedIncrement(&s_hold_seq);
+    if (on) s_hold_at = n.QuadPart;
+    else { s_hold_sum += n.QuadPart - s_hold_at; s_hold_at = 0; }
+    InterlockedIncrement(&s_hold_seq);
+}
+static LONGLONG clock_held(LONGLONG r)
+{
+    for (;;) {
+        const LONG q = s_hold_seq; MemoryBarrier();
+        const LONGLONG at = s_hold_at, sum = s_hold_sum; MemoryBarrier();
+        if (!(q & 1) && q == s_hold_seq) return (at && r > at ? at : r) - sum;
+        YieldProcessor();
+    }
+}
+/* The time both guest clocks go by. */
+LONGLONG ps3_clock_guest(LONGLONG r) { return s_hold_seq ? clock_held(r) : r; }
+#endif
+
 /* ---------------------------------------------------------------------------
  * PPU timebase (mftb/mftbu) -- THE guest clock.
  *
@@ -71,6 +101,7 @@ uint64_t ppu_timebase_now(void)
     ensure_qpc_init();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    now.QuadPart = ps3_clock_guest(now.QuadPart);
     if (!t0) t0 = now.QuadPart;   /* benign race: same anchor either way */
     uint64_t d = (uint64_t)(now.QuadPart - t0);
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;

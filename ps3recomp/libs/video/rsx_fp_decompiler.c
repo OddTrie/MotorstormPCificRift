@@ -9,13 +9,66 @@
  * below so this file is self-documenting.
  */
 
+#ifdef _WIN32
+#include <tmmintrin.h>
+#include <windows.h>
+#endif
 #include <stdlib.h>
 #include "rsx_fp_decompiler.h"
 #include <stdio.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
+#include "../input/cellPad_ui.h"   /* MS_SPLIT_EXTRAS */
 
-static unsigned s_scale2;
+#ifdef _WIN32
+/* Split screen on several monitors (MS_MULTISCREEN, rsx_multiscreen.inc): each
+ * player sees only part of the frame, stretched to a whole monitor. Raise the
+ * scale so a player's part is about as tall as the tallest monitor: two players
+ * (one extra monitor) get halves 720 tall, three or four get quarters 360 tall.
+ * Capped at 2x for two players, 2.5x for three or four (below). A higher RSX_RES_SCALE wins. */
+static BOOL CALLBACK ms_tallest(HMONITOR m, HDC dc, LPRECT r, LPARAM lp)
+{
+    (void)m; (void)dc;
+    LONG* h = (LONG*)lp; const LONG t = r->bottom - r->top;
+    if (t > h[0]) h[0] = t;
+    h[1]++;
+    return TRUE;
+}
+/* halves: true = two players (each half the frame), false = quarters. */
+static int ms_scale2_for(int halves)
+{
+    LONG h[2] = { 0, 0 };                                 /* tallest monitor, monitor count */
+    EnumDisplayMonitors(NULL, NULL, ms_tallest, (LPARAM)h);
+    /* The single-monitor test layout (small tiles beside the main window) keeps
+     * the normal scale: nothing there is stretched to a whole monitor. */
+    if (getenv("MS_MULTISCREEN_TEST") && atoi(getenv("MS_MULTISCREEN_TEST")) == 1) return 2;
+    if (h[0] <= 0) return 2;
+    const int extra = halves ? 1 : 2;
+    const int part = extra == 1 ? 720 : 360;
+    int need = (int)((h[0] * 2 + part - 1) / part);
+    if (extra == 1 && need < 4) need = 4;
+    /* Two players: at most 2x. Three or four (quarters): at most 2.5x, a little
+     * sharper than 2x with GPU room left; 3x is 4K's GPU work (3- and 4-player
+     * tests at 3x ran the GPU near 90%). The launcher's Resolution can still pick more. */
+    const int cap = extra == 1 ? 4 : 5;
+    return need > cap ? cap : need;
+}
+/* At boot only for the old launcher way (MS_MULTISCREEN=<screen list>, windows
+ * from the start): the in-game pop-up raises it live (rsx_res_scale2_split). */
+static int ms_auto_scale2(void)                         /* in halves: 5 = 2.5x */
+{
+    const char* e = MS_SPLIT_EXTRAS ? getenv("MS_MULTISCREEN") : 0;
+    if (!e || !*e || (e[0] == '0' && !e[1]) || !getenv("MS_MULTISCREEN_TEST") || atoi(getenv("MS_MULTISCREEN_TEST")) < 2) return 2;
+    int extra = 0;
+    if (!strcmp(e, "1")) { LONG h[2] = { 0, 0 }; EnumDisplayMonitors(NULL, NULL, ms_tallest, (LPARAM)h); extra = (int)h[1] - 1; }
+    else for (const char* c = e; *c; c++) if (*c >= '1' && *c <= '9') extra++;
+    if (extra < 1) return 2;
+    return ms_scale2_for(extra == 1);
+}
+#endif
+
+static unsigned s_scale2, s_scale2_base;      /* now; the player's own (Resolution) */
+static volatile unsigned s_scale2_want;       /* asked for, applied between frames */
 
 /* RSX_RES_SCALE: 1-4 in steps of 0.5 ("1.5", "2.5"). Kept in halves. */
 unsigned rsx_res_scale2(void)
@@ -26,6 +79,11 @@ unsigned rsx_res_scale2(void)
         int v = e && *e ? (int)(atof(e) * 2.0 + 0.5) : 2;
         if (v < 2) v = 2;
         if (v > 8) v = 8;
+        s_scale2_base = (unsigned)v;
+#ifdef _WIN32
+        { const int ms = ms_auto_scale2();
+          if (ms > v) { fprintf(stderr, "[resscale] split screen on several monitors: x%g (was x%g)\n", ms * 0.5, v * 0.5); v = ms; } }
+#endif
         scale2 = (unsigned)v;
         if (scale2 > 2) {
             fprintf(stderr, "[resscale] internal resolution x%g\n", scale2 * 0.5);
@@ -36,6 +94,26 @@ unsigned rsx_res_scale2(void)
     return scale2;
 }
 
+/* Live change: the split-screen pop-up asks (any thread), the renderer applies
+ * it between frames (rsx_res_scale2_wanted / _set) and rebuilds what is sized
+ * by it. need2: the scale (in halves) at which each player's part has as many
+ * pixels as the screen showing it (rsx_multiscreen.inc ms_need_scale2), up to 4x;
+ * never below the player's own Resolution; 0 = back to that. */
+void rsx_res_scale2_split(int need2)
+{
+    rsx_res_scale2();
+    unsigned v = s_scale2_base;
+    if (need2 > 8) need2 = 8;
+    if (need2 > (int)v) v = (unsigned)need2;
+    s_scale2_want = v;
+}
+unsigned rsx_res_scale2_wanted(void) { return s_scale2_want; }
+void rsx_res_scale2_set(unsigned v)
+{
+    s_scale2 = v;
+    fprintf(stderr, "[resscale] internal resolution now x%g\n", v * 0.5);
+    fflush(stderr);
+}
 /* Whole-number scale for code that only handles those (the opt-in live draw
  * engine): 1.5x reads as 2. */
 unsigned rsx_res_scale(void)
@@ -737,8 +815,18 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
 
 /* EXP_TEX overrides gamma on compatible normalized color formats. Metadata
  * has already excluded formats without gamma support. */
+static int fp_layout_units(const u8* ucode, u32 max_bytes, u32* units);
+static u32 fp_gamma_units_walk(const u8* ucode, u32 max_bytes, const u8 gamma_masks[16]);
 u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
                                 const u8 gamma_masks[16])
+{
+    u32 u, m = 0;
+    if (!ucode || !gamma_masks) return 0;
+    if (!fp_layout_units(ucode, max_bytes, &u)) return fp_gamma_units_walk(ucode, max_bytes, gamma_masks);
+    for (u32 i = 0; i < 16; i++) if (gamma_masks[i]) m |= 1u << i;
+    return u & m;
+}
+static u32 fp_gamma_units_walk(const u8* ucode, u32 max_bytes, const u8 gamma_masks[16])
 {
     if (!ucode || !gamma_masks) return 0;
     u32 units = 0;
@@ -1922,14 +2010,92 @@ int rsx_fp_apply_alpha_test_buffered(
  * constants. The live-draw engine does not need them, so they are absent
  * upstream in caner's fork. */
 
+/* FP_LAYOUT (default 1, =0 off): the walk of a program, kept per thread and program address: its
+ * instruction words, where its constants sit, and the answers that depend on the instructions
+ * alone. The title patches constants every frame and rarely an instruction, so a use compares the
+ * instruction words and reads the constants; equal instructions give an equal walk. */
+#define FP_LAY_N 4096u
+typedef struct {
+    const u8* p; u32 end, hash, gunits; u16 ni, nk;
+    u16* off;                /* ni instruction offsets, then nk constant offsets (0xFFFF: cut off) */
+    u8*  code;               /* ni x 16 bytes */
+} fp_layout;
+static FP_TLS fp_layout* t_fp_lay;
+static u32 fp_code_hash_walk(const u8* ucode, u32 max_bytes);
+static const fp_layout* fp_layout_get(const u8* p, u32 max)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("FP_LAYOUT"); on = !(e && e[0] == '0'); }
+    if (!on || max < 65536u) return NULL;
+    if (!t_fp_lay && !(t_fp_lay = (fp_layout*)calloc(FP_LAY_N, sizeof(fp_layout)))) return NULL;
+    fp_layout* const l = &t_fp_lay[((u32)((uintptr_t)p >> 4) * 2654435761u) >> 20];
+    if (l->p == p) {
+        __m128i d = _mm_setzero_si128();
+        for (u32 i = 0; i < l->ni; i++)
+            d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(p + l->off[i])), _mm_loadu_si128((const __m128i*)(l->code + i * 16u))));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xFFFF) return l;
+    }
+    enum { NI = 1024 };
+    static FP_TLS u16 io[NI], ko[NI]; static FP_TLS u8 code[NI * 16];
+    u32 off = 0, ni = 0, nk = 0; int end = 0;
+    while (!end && ni < NI && off + 32 <= 65536u) {
+        memcpy(code + ni * 16u, p + off, 16);
+        const u8* const c = code + ni * 16u;
+        const u32 w0 = rsx_fp_read_word(c), w1 = rsx_fp_read_word(c + 4), w2 = rsx_fp_read_word(c + 8), w3 = rsx_fp_read_word(c + 12);
+        io[ni++] = (u16)off; off += 16;
+        if (!(w2 & FP_BRANCH) && fp_instruction_has_constant(w1, w2, w3)) { ko[nk++] = (u16)off; off += 16; }
+        end = (w0 & FP_END) != 0;
+    }
+    if (!end) return NULL;
+    static const u8 all[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
+    const u32 hash = fp_code_hash_walk(p, max), gu = fp_gamma_units_walk(p, max, all);
+    for (u32 i = 0; i < ni; i++) if (memcmp(p + io[i], code + i * 16u, 16)) return NULL;   /* being rewritten */
+    free(l->off); free(l->code); l->p = NULL;
+    l->off = (u16*)malloc((size_t)(ni + nk) * 2); l->code = (u8*)malloc((size_t)ni * 16);
+    if (!l->off || !l->code) return NULL;
+    memcpy(l->off, io, (size_t)ni * 2); memcpy(l->off + ni, ko, (size_t)nk * 2); memcpy(l->code, code, (size_t)ni * 16);
+    l->ni = (u16)ni; l->nk = (u16)nk; l->end = off; l->hash = hash; l->gunits = gu; l->p = p;
+    return l;
+}
+
+static int fp_layout_units(const u8* ucode, u32 max_bytes, u32* units)
+{
+    const fp_layout* const l = fp_layout_get(ucode, max_bytes);
+    if (l) *units = l->gunits;
+    return l != NULL;
+}
+
 /* Walk a program the same way the decompiler does and copy out its inline
  * constants in the SAME order the decompiler assigns fp_k[] indices. The backend
  * calls this per draw, so re-patched constants take effect without recompiling. */
+static int fp_extract_consts(const fp_layout* lay, const u8* ucode, u32 max_bytes, float* out, int max_out);
 int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_out)
 {
     if (!ucode || !out) return 0;
+    const fp_layout* const lay = fp_layout_get(ucode, max_bytes);
+    const int n = fp_extract_consts(lay, ucode, max_bytes, out, max_out);
+    static int chk = -1;
+    if (chk < 0) { const char* e = getenv("FP_LAYOUT"); chk = e && e[0] == '2'; }
+    if (chk && lay) {        /* FP_LAYOUT=2: against the plain walk */
+        static FP_TLS float t[1024 * 4]; static unsigned long long calls, bad;
+        const int k = fp_extract_consts(NULL, ucode, max_bytes, t, max_out < 1024 ? max_out : 1024);
+        if (k != n || memcmp(t, out, (size_t)k * 16) || lay->hash != fp_code_hash_walk(ucode, max_bytes)) bad++;
+        if (++calls == 1000 || !(calls % 500000)) fprintf(stderr, "[fp-layout] %llu calls, %llu different\n", calls, bad);
+    }
+    return n;
+}
+static int fp_extract_consts(const fp_layout* lay, const u8* ucode, u32 max_bytes, float* out, int max_out)
+{
     u32 off = 0; int n = 0;
-    while (off + 16 <= max_bytes) {
+    if (lay) {
+        const u16* const ko = lay->off + lay->ni; const __m128i sw = _mm_setr_epi8(1,0,3,2, 5,4,7,6, 9,8,11,10, 13,12,15,14);
+        n = lay->nk < max_out ? lay->nk : max_out;
+        for (int i = 0; i < n; i++) {
+            const __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ucode + ko[i])), sw));
+            /* NaN and beyond 3e38 become 0, as rsx_fp_sanitize_constant_word has it */
+            _mm_storeu_ps(&out[i * 4], _mm_and_ps(v, _mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), v), _mm_set1_ps(3.0e38f))));
+        }
+    } else while (off + 16 <= max_bytes) {
         u32 w0 = rsx_fp_read_word(ucode + off + 0);
         u32 w1 = rsx_fp_read_word(ucode + off + 4);
         u32 w2 = rsx_fp_read_word(ucode + off + 8);
@@ -1970,6 +2136,11 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
  * time the title re-patched a constant -- which is exactly what thrashed the
  * cache. */
 u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
+{
+    const fp_layout* const l = ucode ? fp_layout_get(ucode, max_bytes) : NULL;
+    return l ? l->hash : fp_code_hash_walk(ucode, max_bytes);
+}
+static u32 fp_code_hash_walk(const u8* ucode, u32 max_bytes)
 {
     u32 h = 2166136261u;
     if (!ucode) return h;

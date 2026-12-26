@@ -80,6 +80,20 @@ function Join-SplitDump([string]$Dir) {
         foreach ($p in $parts) { Remove-Item -LiteralPath $p -Force }
     }
 }
+# The newest RPCS3 build's .7z. GitHub's API answers 60 questions an hour per internet connection, which
+# RecompLauncher, a shared connection or a VPN can use up: then its download page says the same.
+function Get-Rpcs3Url {
+    try {
+        $rel = Invoke-RestMethod $Rpcs3Api -UseBasicParsing -Headers @{ "User-Agent" = "recomp-installer" }
+        $a = $rel.assets | Where-Object { $_.name -like "*.7z" } | Select-Object -First 1
+        if ($a) { return $a.browser_download_url }
+    } catch { Write-Host "GitHub's API did not answer ($($_.Exception.Message)): using its download page." }
+    $r = Invoke-WebRequest "https://github.com/RPCS3/rpcs3-binaries-win/releases/latest" -UseBasicParsing
+    $tag = ($r.BaseResponse.ResponseUri.AbsolutePath -split "/")[-1]
+    $page = (Invoke-WebRequest "https://github.com/RPCS3/rpcs3-binaries-win/releases/expanded_assets/$tag" -UseBasicParsing).Content
+    if ($page -match 'href="(/RPCS3/rpcs3-binaries-win/releases/download/[^"]+\.7z)"') { return "https://github.com" + $Matches[1] }
+    throw "No RPCS3 Windows build found in the latest release."
+}
 $work = Join-Path $Root "installer\work"
 New-Item -ItemType Directory -Force $work, "$Root\game" | Out-Null
 if ($Background) { (Get-Process -Id $PID).PriorityClass = "BelowNormal" }
@@ -97,6 +111,9 @@ if ($Disc) {
             Stop-Input "That folder holds no PS3_GAME\USRDIR\EBOOT.BIN. Pick the disc folder (the one with PS3_GAME in it) or a decrypted .iso."
         }
     }
+    # A disc drive (an .iso the player mounted, or a real one) is copied like an .iso: its letter is
+    # gone after a restart.
+    if (-not $iso -and $Disc -match '^[A-Za-z]:' -and (New-Object IO.DriveInfo $Disc.Substring(0, 1)).DriveType -eq "CDRom") { $CopyDisc = $true }
     # A .iso (or, with -CopyDisc, a folder): copy only PS3_GAME (the game's data) into game\disc, so
     # the game plays without the player's copy. PS3_UPDATE (Sony's console firmware) is not needed.
     $copy = Join-Path $Root "game\disc"
@@ -248,10 +265,8 @@ if (-not ((Test-Path $elf) -and (Test-Eboot $elf))) {
     if ($selfType -eq 8) { Stop-Input "This EBOOT.BIN is from a PSN (download) copy. The port is built from the European disc, BCES00129." }
 
     Step "Downloading RPCS3 to decrypt EBOOT.BIN" 2
-    $rel = Invoke-RestMethod $Rpcs3Api -UseBasicParsing -Headers @{ "User-Agent" = "recomp-installer" }
-    $asset = $rel.assets | Where-Object { $_.name -like "*.7z" } | Select-Object -First 1
-    if (-not $asset) { throw "No RPCS3 Windows build found in the latest release." }
-    Invoke-WebRequest $asset.browser_download_url -OutFile "$dec\rpcs3.7z" -UseBasicParsing
+    $url = Get-Rpcs3Url
+    Invoke-WebRequest $url -OutFile "$dec\rpcs3.7z" -UseBasicParsing
     Invoke-WebRequest $SevenZipUrl -OutFile "$dec\7zr.exe" -UseBasicParsing
     & "$dec\7zr.exe" x -y "-o$dec\rpcs3" "$dec\rpcs3.7z" | Out-Null
     if ($LASTEXITCODE) { throw "Unpacking RPCS3 failed" }
@@ -361,15 +376,36 @@ if (Test-Path $log) { Move-Item $log (Join-Path $work "build.previous.log") -For
 # "ERROR: could not load" was reported as the build error in GitHub #14.
 $errPat = '(^|[\s:])(fatal )?error( [A-Z]+\d+)? ?:|LLVM ERROR|^FAILED:|out of memory|bad_alloc|crash backtrace|PLEASE submit a bug'
 $srcLine = '^\s*\d*\s*\|'
+# The log stays open for the whole build, shared with readers. Add-Content opened it for every line,
+# and failed (ending the build with no compiler error) whenever RecompLauncher, antivirus or an
+# editor was reading it at that moment. A log that cannot be written never stops the build.
+function Open-BuildLog {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            $f = New-Object IO.FileStream $script:log, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]"ReadWrite, Delete")
+            $w = New-Object IO.StreamWriter $f, ([Text.Encoding]::Default)
+            $w.AutoFlush = $true
+            return $w
+        } catch { Start-Sleep -Milliseconds 250 }
+        # Still held after 2 s: use a name of its own.
+        if ($i -eq 8) { $script:log = Join-Path $work ("build-" + (Get-Date -Format "yyyyMMddHHmmss") + ".log") }
+    }
+    Write-Host "Could not write $($script:log): building without a log."
+    return $null
+}
 function Invoke-GameBuild {
+    $w = Open-BuildLog
+    try {
     cmd /c "call `"$Root\tools\vsenv.cmd`" && cmake --build `"$b`" -j $jobs --target MotorStormPR 2>&1" | ForEach-Object {
-        Add-Content $log $_
+        if ($w) { try { $w.WriteLine([string]$_) } catch {} }
         if ($_ -match '^\[(\d+)/(\d+)\]') {
             $p = 27 + [int](72 * [int]$Matches[1] / [int]$Matches[2])
             if ($p -ne $script:last) { Prog $p; $script:last = $p }
         } elseif ($_ -notmatch $srcLine -and $_ -cmatch $errPat) { Write-Host $_ }
     }
-    return [int]$LASTEXITCODE
+    $code = [int]$LASTEXITCODE
+    } finally { if ($w) { try { $w.Dispose() } catch {} } }
+    return $code
 }
 $rc = Invoke-GameBuild
 # The icon and version info (app.rc) are the only step the game can do without. If the resource

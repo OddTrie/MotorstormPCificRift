@@ -95,6 +95,13 @@ int64_t sys_timer_disconnect_event_queue(ppu_context* ctx);
 /* Registration */
 void sys_timer_init(lv2_syscall_table* tbl);
 
+#ifdef _WIN32
+/* QPC value as the guest clocks see it, and the switch that stops them while
+ * the renderer holds the picture (PSO_HOLD, rsx_d3d12_backend.c). */
+long long ps3_clock_guest(long long real_qpc);
+void ps3_clock_hold(int on);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

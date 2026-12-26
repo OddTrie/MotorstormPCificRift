@@ -68,12 +68,16 @@ static void sys_initialize_tls(ppu_context* ctx)
  * lands here) paced the intro at ~1/10th speed: video decoded at <1 fps,
  * the audio preload threshold took forever to fill (movie stayed silent),
  * and every frontend animation timed off it crawled. */
+#ifdef _WIN32
+extern "C" long long ps3_clock_guest(long long real_qpc);   /* sys_timer.c */
+#endif
 static void sys_time_get_system_time(ppu_context* ctx)
 {
 #ifdef _WIN32
     static LARGE_INTEGER s_freq, s_base;
     if (!s_freq.QuadPart) { QueryPerformanceFrequency(&s_freq); QueryPerformanceCounter(&s_base); }
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    now.QuadPart = ps3_clock_guest(now.QuadPart);
     ctx->gpr[3] = (uint64_t)((now.QuadPart - s_base.QuadPart) * 1000000ull / (uint64_t)s_freq.QuadPart);
 #else
     /* The same host clock as the timebase (sys_timer.h), so guest code that

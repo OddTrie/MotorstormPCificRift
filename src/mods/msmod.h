@@ -1,4 +1,4 @@
-/* msmod.h -- plugin API for MotorStorm PC-ific Rift mods.
+/* msmod.h -- plugin API for MotorStorm PCific Rift mods.
  *
  * A plugin is a native DLL in a mod's folder (mods/<name>/*.dll). The loader
  * calls its exports with C linkage:

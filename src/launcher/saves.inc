@@ -331,7 +331,11 @@ static void saves_import_from(const wstring& src, const wstring& label)
                     L"Import save", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
     if (!backup_save(L"before import")) { set_status(L"Could not back up your save, so nothing was imported."); return; }
     const wstring troph = is_dir(src + L"\\trophies") ? src + L"\\trophies" : L"";
-    set_status(put_save(found, troph) ? L"Save imported. It loads the next time you play." : L"The import did not finish: restore the newest backup.");
+    if (!put_save(found, troph)) { set_status(L"The import did not finish: restore the newest backup."); saves_refresh(); return; }
+    /* an RPCS3 save: its trophies too (they are next to savedata\ in dev_hdd0\home\<user>) */
+    const int nt = troph.empty() ? tr_import_from(found) : -1;
+    set_status(nt > 0 ? L"Save imported with " + std::to_wstring(nt) + (nt == 1 ? L" trophy" : L" trophies") + L" from RPCS3. It loads the next time you play."
+                      : wstring(L"Save imported. It loads the next time you play."));
     saves_refresh();
 }
 

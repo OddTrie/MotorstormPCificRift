@@ -26,12 +26,15 @@
 #include "win32_compat.h"
 #ifdef _WIN32
 #include <windows.h>
+#include "ui_font.h"
 #undef min
 #undef max
 #include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <time.h>
+#include <vector>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +60,20 @@ extern int (*volatile cellSaveData_host_foreign_prompt)(const char* dir);
 #include "keybinds.h"
 #include "pad_glyphs.h"
 
+/* Trophies: the set read from the player's disc (sceNpTrophy.c) and the icon
+ * and grade helpers of the unlock pop-up (src/trophy_popup.cpp). */
+extern "C" {
+int sceNpTrophy_host_count(void);
+int sceNpTrophy_host_info(int id, const char** name, const char** detail, int* grade,
+                          int* hidden, int* unlocked, unsigned long long* when);
+int trophy_icon_bgra(int id, int w, int h, uint32_t* out);
+const char* trophy_grade_name(int g);
+unsigned trophy_grade_rgb(int g);
+}
+bool trophy_progress_get(int id, int earned_others, int total, double* frac, std::string* text);   /* trophy_progress.cpp */
+extern "C" void update_notice_menu(void);   /* trophy_popup.cpp */
+extern "C" int ms_mods_any_on(void);   /* mod_loader.cpp: no trophies (or online) while it is 1 */
+
 #define SLOG(...) do { fprintf(stderr, "[settings] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 /* ---- settings ---- */
@@ -71,7 +88,8 @@ struct Setting {
 enum { S_FPS, S_RES, S_FULL, S_SHADOWS, S_EFFECTS, S_DETAIL, S_BLUR, S_DEBRIS, S_SHAKE, S_ZOOM, S_VOL, S_O3, S_LOGO, S_COUNT };
 static Setting g_set[S_COUNT] = {
     { "fps", "Frame rate", "30 is the original speed. 60 is optional and not steady yet.", 30, 60, 30, 30, false, 0, 0 },
-    { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 1, 4, 1, 1, false, 0, 0 },
+    /* res_scale is held in halves (3 = 1.5x); launcher.ini keeps "1.5". */
+    { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 2, 8, 1, 2, false, 0, 0 },
     { "fullscreen", "Fullscreen", "Fills the screen the game is on.", 0, 1, 1, 0, true, 0, 0 },
     /* Graphics: read by the mod loader at boot (src/mods/mod_loader.cpp, gfx_*). High is the game's own. */
     { "gfx_shadows", "Shadows", "Shadow sharpness and distance. Lower is faster; Ultra is sharpest.", 0, 3, 1, 2, false, 0, 0 },
@@ -86,7 +104,7 @@ static Setting g_set[S_COUNT] = {
     { "fxc_o3", "Faster shaders", "Takes longer to prepare shaders the first time they are used.", 0, 1, 1, 1, false, 0, 0 },
     { "recomp_logo", "PCific logo", "Shows the PCific logo when the game starts.", 0, 1, 1, 1, false, 0, 0 },
 };
-enum { R_NAME = S_COUNT, R_KEYS, R_PAD, R_COUNT };  /* the last rows: the online name, the keys and controller pages */
+enum { R_NAME = S_COUNT, R_KEYS, R_PAD, R_TROPHY, R_COUNT };  /* the last rows: the online name, the keys, controller and trophy pages */
 static std::mutex g_lock;
 static char g_ini[MAX_PATH];
 static std::atomic<bool> g_open{false};
@@ -100,6 +118,25 @@ static bool g_qpage;
  * load waits in cellSaveData (foreign_prompt). g_fans: -1 waiting, 1 delete, 0 quit. */
 static bool g_fpage;
 static std::atomic<int> g_fans{-1};
+/* Split screen on several monitors (ps3recomp/libs/video/rsx_multiscreen.inc): asked
+ * after the game's 2/3/4 PLAYERS choice (SplitScreenSetNumPlayers) when more than one
+ * monitor is connected. g_mstep 0: each controller (or the keyboard) takes a player
+ * number with Cross, plugged in now or before (cellPad_claim); 1: one screen or a
+ * screen each (g_msel); 2: which screen each player is on (g_mscreen). The answer is
+ * kept in launcher.ini multiscreen, which at the next start also raises the
+ * resolution for the bigger views (MS_MULTISCREEN). */
+static bool g_mpage, g_ms_booted;
+static int g_msel, g_mplayers, g_mmons, g_mstep, g_mrow;
+static int g_mclaim[4];                        /* controller key per player, -1 free, -2 keyboard */
+static int g_mscreen[4];                       /* screen per player, 0 = this one */
+static int g_mnscr;
+static float g_mdx[4], g_mdy[4];               /* each screen's place beside this one */
+static unsigned g_mprev[40], g_mkbprev, g_mfprev[4];   /* buttons last seen, per controller key (+8); tests' PAD_FILE ports */
+static int g_mctl_n = -1;
+extern "C" void rsx_multiscreen_request(int on, int players, const int* screen_of);
+extern "C" int rsx_multiscreen_monitors(void);
+extern "C" int rsx_multiscreen_active(void);
+extern "C" int rsx_multiscreen_screens(float* dx, float* dy, int max);
 static std::atomic<unsigned> g_input_at{0};    /* GetTickCount of the last menu_input call */
 extern "C" void ps3_host_quit(const char* why);   /* cellSysutil.c */
 static int g_sel, g_first;                     /* selected row, first row shown */
@@ -329,6 +366,22 @@ static int keys_input(unsigned btn, unsigned edge)
 enum { P_RESET = CELLPAD_PB_COUNT, P_COUNT };   /* the last row: back to the defaults */
 static int g_pad[CELLPAD_PB_COUNT];             /* game button -> physical button */
 static bool g_ppage, g_pcap, g_pwait, g_pad_dirty;
+static bool g_tpage, g_tdirect;                /* the trophy list; opened from the main menu */
+static int g_tsel, g_tfirst;
+static int trophy_page_input(unsigned edge)
+{
+    const int n = std::max(1, sceNpTrophy_host_count());
+    if (edge & B_UP)   { g_tsel = (g_tsel + n - 1) % n; g_version++; }
+    if (edge & B_DOWN) { g_tsel = (g_tsel + 1) % n; g_version++; }
+    if (edge & B_LEFT)  { g_tsel = std::max(0, g_tsel - 5); g_version++; }
+    if (edge & B_RIGHT) { g_tsel = std::min(n - 1, g_tsel + 5); g_version++; }
+    if (edge & (B_CIRCLE | B_START)) {
+        g_tpage = false;
+        if (g_tdirect) { g_open = false; g_deaf = true; g_tdirect = false; }
+        g_version++;
+    }
+    return 1;
+}
 static int g_psel, g_pfirst;
 static unsigned g_pcap_at;
 static std::string g_pmsg;
@@ -470,6 +523,64 @@ static void change(int dir)
     if (g_sel == S_FULL) rsx_host_set_fullscreen(v);
 }
 
+/* The split-screen question's answer (g_lock held). */
+static void ms_choose(int on)
+{
+    g_open = false; g_mpage = false; g_deaf = true; g_version++;
+    cellPad_block_others = 0;
+    rsx_multiscreen_request(on, g_mplayers, on && g_mstep == 2 ? g_mscreen : nullptr);
+    if ((int)GetPrivateProfileIntA("launcher", "multiscreen", 0, g_ini) != on &&
+        !WritePrivateProfileStringA("launcher", "multiscreen", on ? "1" : "0", g_ini))
+        SLOG("could not write multiscreen to %s (%lu)", g_ini, GetLastError());
+    SLOG("split screen: %d players %s", g_mplayers, on ? "across the monitors" : "on one screen");
+}
+
+/* Players' default screens: in order, the last screens shared (rsx_multiscreen.inc ms_assign). */
+static void ms_default_screens()
+{
+    const int n = g_mplayers, scr = std::max(1, g_mnscr);
+    const int used = std::min(n, scr), shared = std::min(n - used, used);
+    for (int s = 0, p = 0; s < used; s++)
+        for (int k = 0; k < (s >= used - shared ? 2 : 1) && p < n; k++) g_mscreen[p++] = s;
+}
+static bool ms_screens_ok()
+{
+    int c[4] = {0};
+    for (int p = 0; p < g_mplayers; p++) if (++c[g_mscreen[p]] > 2) return false;
+    return true;
+}
+/* Step 0: who presses Cross takes the first free player; Circle gives it back. All
+ * players taken, player 1's Cross (or Start) goes on; Triangle from anyone skips. */
+static void ms_claims_input(unsigned btn)
+{
+    const int n = cellPad_ctl_n;
+    if (n != g_mctl_n) { g_mctl_n = n; g_version++; }
+    int full = 1; for (int p = 0; p < g_mplayers; p++) full &= g_mclaim[p] != -1;
+    static const int files = getenv("PAD_FILE") ? 4 : 0;   /* tests: PAD_FILE ports act as controllers 100+ */
+    for (int i = -1 - files; i < n; i++) {
+        const int f = i < -1 ? -2 - i : -1;
+        const int key = f >= 0 ? 100 + f : i < 0 ? -2 : cellPad_ctl_key[i];
+        const unsigned b = f >= 0 ? cellPad_file_btn[f] : i < 0 ? cellPad_ctl_kb : cellPad_ctl_btn[i];
+        unsigned& pv = f >= 0 ? g_mfprev[f] : i < 0 ? g_mkbprev : g_mprev[(key + 8) & 31];
+        const unsigned e = b & ~pv; pv = b;
+        if (!e) continue;
+        int mine = -1; for (int p = 0; p < g_mplayers; p++) if (g_mclaim[p] == key) mine = p;
+        if (e & 0x1000) { ms_choose(rsx_multiscreen_active()); g_mstep = 0; return; }   /* Triangle: as it is */
+        if (e & (B_CROSS | B_START)) {
+            if (mine < 0) {
+                for (int p = 0; p < g_mplayers; p++) if (g_mclaim[p] == -1) { g_mclaim[p] = key; g_version++; break; }
+            } else if (mine == 0 && full) {
+                for (int p = 0; p < 4; p++) cellPad_claim[p] = p < g_mplayers ? g_mclaim[p] : -1;
+                for (int p = 0; p < g_mplayers; p++) if (g_mclaim[p] == -2) cellPad_kb_player = p + 1;
+                SLOG("split screen: players' controllers %d %d %d %d", g_mclaim[0], g_mclaim[1], g_mclaim[2], g_mclaim[3]);
+                g_mstep = 1; g_deaf = true; g_version++;
+                return;
+            }
+        } else if ((e & B_CIRCLE) && mine >= 0) { g_mclaim[mine] = -1; g_version++; }
+    }
+    (void)btn;
+}
+
 /* ---- input (guest pad thread) ---- */
 static int menu_input(unsigned btn)
 {
@@ -497,6 +608,23 @@ static int menu_input(unsigned btn)
         if (g_fans >= 0) { g_open = false; g_fpage = false; g_deaf = true; g_version++; }
         return 1;
     }
+    if (g_mpage) {                             /* split screen (port 0 = player 1 after step 0) */
+        if (g_mstep == 0) ms_claims_input(btn);
+        else if (g_mstep == 1) {
+            if (edge & (B_UP | B_DOWN)) { g_msel ^= 1; g_version++; }
+            else if ((edge & B_CROSS) && !g_msel) ms_choose(0);
+            else if (edge & B_CROSS) { g_mstep = 2; g_mrow = 0; g_version++; }
+            else if (edge & B_CIRCLE) { g_mstep = 0; g_version++; }
+        } else {
+            if (edge & B_UP) { g_mrow = (g_mrow + g_mplayers - 1) % g_mplayers; g_version++; }
+            else if (edge & B_DOWN) { g_mrow = (g_mrow + 1) % g_mplayers; g_version++; }
+            else if (edge & (B_LEFT | B_RIGHT)) {
+                g_mscreen[g_mrow] = (g_mscreen[g_mrow] + ((edge & B_LEFT) ? g_mnscr - 1 : 1)) % g_mnscr; g_version++; }
+            else if ((edge & (B_CROSS | B_START)) && ms_screens_ok()) ms_choose(1);
+            else if (edge & B_CIRCLE) { g_mstep = 1; g_version++; }
+        }
+        return 1;
+    }
     if (g_qpage) {                             /* Exit Game: Cross quits, Circle goes back */
         if (edge & B_CROSS) { SLOG("exit game"); ps3_host_quit("main menu: Exit Game"); }
         else if (edge & (B_CIRCLE | B_START)) { g_open = false; g_qpage = false; g_deaf = true; g_version++; }
@@ -504,6 +632,7 @@ static int menu_input(unsigned btn)
     }
     if (g_kpage) return keys_input(btn, edge);
     if (g_ppage) return pad_page_input(btn, edge);
+    if (g_tpage) return trophy_page_input(edge);
     if (g_editing) {
         static bool kb_was;
         const bool kb = edit_keyboard();
@@ -535,6 +664,11 @@ static int menu_input(unsigned btn)
             g_ppage = true; g_psel = 0; g_pfirst = 0; g_pmsg.clear(); g_version++;
             return 1;
         }
+    } else if (g_sel == R_TROPHY) {
+        if (edge & (B_CROSS | B_RIGHT)) {
+            g_tpage = true; g_tsel = 0; g_tfirst = 0; g_version++;
+            return 1;
+        }
     } else {
         if (edge & B_LEFT) change(-1);
         if (edge & (B_RIGHT | B_CROSS)) change(+1);
@@ -561,7 +695,7 @@ static void paint(int w, int h)
 {
     const int u = std::max(1, h / 100);        /* sizes follow the page height */
     auto font = [&](int size, int weight) {
-        return CreateFontA(-size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); };
+        return CreateFontA(-size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name()); };
     HFONT big = font(7 * u, FW_BOLD), row = font(5 * u, FW_SEMIBOLD), small_ = font(4 * u, FW_NORMAL);
     HGDIOBJ old = SelectObject(g_dc, big);
     auto fill = [&](int l, int t, int r, int b, COLORREF c) {
@@ -622,6 +756,83 @@ static void paint(int w, int h)
     }
     fill(0, 0, w, h, RGB(14, 14, 14));
     fill(0, 0, w, u, lava);
+    if (g_mpage) {
+        text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "SPLIT SCREEN", DT_LEFT);
+        static const COLORREF pcol[4] = { RGB(235, 50, 40), RGB(90, 215, 220), RGB(225, 225, 60), RGB(235, 235, 235) };
+        if (g_mstep == 0) {
+            SelectObject(g_dc, row);
+            text(5 * u, 16 * u, w - 5 * u, 24 * u, white, "Each player: press join on your own controller.", DT_CENTER);
+            int full = 1;
+            for (int p = 0; p < g_mplayers; p++) {
+                const int y = 28 * u + p * 11 * u, k = g_mclaim[p];
+                full &= k != -1;
+                fill(20 * u, y, w - 20 * u, y + 9 * u, k != -1 ? RGB(44, 44, 44) : RGB(26, 26, 26));
+                char pn[16]; snprintf(pn, sizeof pn, "Player %d", p + 1);
+                SelectObject(g_dc, row);
+                text(23 * u, y + u, w / 2, y + 8 * u, pcol[p], pn, DT_LEFT);
+                char who[48];
+                if (k == -1) snprintf(who, sizeof who, "waiting...");
+                else if (k == -2) snprintf(who, sizeof who, "Keyboard");
+                else if (k >= 100) snprintf(who, sizeof who, "Test pad %d", k - 99);
+                else if (k < 16) snprintf(who, sizeof who, "Controller %d", k + 1);
+                else snprintf(who, sizeof who, "Controller %d", k - 16 + 5);
+                text(w / 2, y + u, w - 23 * u, y + 8 * u, k == -1 ? dim : white, who, DT_RIGHT);
+            }
+            SelectObject(g_dc, small_);
+            char st[96];
+            snprintf(st, sizeof st, full ? "Everyone is in. Player 1: press join again to go on." : "%d controller%s connected. Plug in more at any time.",
+                     g_mctl_n < 0 ? 0 : g_mctl_n, g_mctl_n == 1 ? "" : "s");
+            text(5 * u, 74 * u, w - 5 * u, 80 * u, full ? white : dim, st, DT_CENTER);
+            hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "join" }, { PG_EAST, CELLPAD_KB_CIRCLE, "leave" },
+                             { PG_NORTH, CELLPAD_KB_TRIANGLE, "skip" } });
+        } else if (g_mstep == 1) {
+            SelectObject(g_dc, row);
+            char q[96]; snprintf(q, sizeof q, "%d players, %d screens. How do you want to play?", g_mplayers, g_mmons);
+            text(5 * u, 17 * u, w - 5 * u, 25 * u, white, q, DT_CENTER);
+            const char* const title[2] = { "All on this screen", "Each player on a screen" };
+            const char* const sub[2] = { "The game's own split screen.", "Choose who is on which screen next." };
+            for (int i = 0; i < 2; i++) {
+                const int y = 31 * u + i * 19 * u;
+                const bool sel = i == g_msel;
+                fill(12 * u, y, w - 12 * u, y + 16 * u, sel ? lava : RGB(44, 44, 44));
+                SelectObject(g_dc, row);
+                text(16 * u, y + u, w - 16 * u, y + 8 * u, sel ? RGB(0, 0, 0) : white, title[i], DT_LEFT);
+                SelectObject(g_dc, small_);
+                text(16 * u, y + 8 * u, w - 16 * u, y + 15 * u, sel ? RGB(40, 30, 0) : dim, sub[i], DT_LEFT);
+            }
+            hints(nullptr, { { PG_DPAD_UD, CELLPAD_KB_UP, "choose" }, { PG_SOUTH, CELLPAD_KB_CROSS, "OK" },
+                             { PG_EAST, CELLPAD_KB_CIRCLE, "back" } });
+        } else {
+            SelectObject(g_dc, row);
+            text(5 * u, 16 * u, w - 5 * u, 24 * u, white, "Which screen is each player on?", DT_CENTER);
+            for (int p = 0; p < g_mplayers; p++) {
+                const int y = 28 * u + p * 11 * u;
+                const bool sel = p == g_mrow;
+                fill(20 * u, y, w - 20 * u, y + 9 * u, sel ? lava : RGB(44, 44, 44));
+                char pn[16]; snprintf(pn, sizeof pn, "Player %d", p + 1);
+                SelectObject(g_dc, row);
+                text(23 * u, y + u, w / 2, y + 8 * u, sel ? RGB(0, 0, 0) : pcol[p], pn, DT_LEFT);
+                const int sc = g_mscreen[p];
+                const float dx = g_mdx[sc], dy = g_mdy[sc];
+                char where[64];
+                if (!sc) snprintf(where, sizeof where, "\u25C0  This screen  \u25B6");
+                else snprintf(where, sizeof where, "\u25C0  Screen %d (%s)  \u25B6", sc + 1,
+                              dx <= -0.5f ? (dx <= -1.5f ? "2nd to the left" : "left") : dx >= 0.5f ? (dx >= 1.5f ? "2nd to the right" : "right")
+                              : dy < 0 ? "above" : "below");
+                text(23 * u + (w - 46 * u) * 3 / 10, y + u, w - 23 * u, y + 8 * u, sel ? RGB(0, 0, 0) : white, where, DT_RIGHT);
+            }
+            SelectObject(g_dc, small_);
+            const bool ok = ms_screens_ok();
+            text(5 * u, 72 * u, w - 5 * u, 78 * u, ok ? dim : RGB(235, 80, 60),
+                 ok ? "Two players on a screen share it side by side." : "At most two players on a screen.", DT_CENTER);
+            hints(nullptr, { { PG_DPAD_UD, CELLPAD_KB_UP, "player" }, { PG_DPAD_LR, CELLPAD_KB_LEFT, "screen" },
+                             { PG_SOUTH, CELLPAD_KB_CROSS, "play" }, { PG_EAST, CELLPAD_KB_CIRCLE, "back" } });
+        }
+        SelectObject(g_dc, old);
+        DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+        GdiFlush();
+        return;
+    }
     if (g_qpage) {
         text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "EXIT GAME", DT_LEFT);
         SelectObject(g_dc, row);
@@ -629,6 +840,98 @@ static void paint(int w, int h)
         SelectObject(g_dc, small_);
         text(5 * u, 50 * u, w - 5 * u, 56 * u, dim, "A race that is not finished is not saved.", DT_CENTER);
         hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "exit" }, { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+        SelectObject(g_dc, old);
+        DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+        GdiFlush();
+        return;
+    }
+    if (g_tpage) {                             /* the trophy list: icon, grade, name, what to do, when earned */
+        text(5 * u, 3 * u, w - 5 * u, 13 * u, lava, "TROPHIES", DT_LEFT);
+        const int n = sceNpTrophy_host_count();
+        int got[5] = {0}, all[5] = {0};
+        for (int t = 0; t < n; t++) {
+            int g = 4, un = 0;
+            sceNpTrophy_host_info(t, nullptr, nullptr, &g, nullptr, &un, nullptr);
+            g = g >= 1 && g <= 4 ? g : 4;
+            all[g]++; all[0]++; if (un) { got[g]++; got[0]++; }
+        }
+        SelectObject(g_dc, small_);
+        if (n <= 0) {
+            text(5 * u, 20 * u, w - 5 * u, 30 * u, white, "No trophy list yet: it is read from the game disc once a game has started.", DT_LEFT);
+            hints(nullptr, { { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
+            SelectObject(g_dc, old);
+            DeleteObject(big); DeleteObject(row); DeleteObject(small_);
+            GdiFlush();
+            return;
+        }
+        char prog[64]; snprintf(prog, sizeof prog, "%d / %d earned   %d%%", got[0], all[0], all[0] ? got[0] * 100 / all[0] : 0);
+        text(w / 2, 3 * u, w - 5 * u, 13 * u, white, prog, DT_RIGHT);
+        const int top = 15 * u, rh = 11 * u, shown = 6;
+        g_tsel = std::clamp(g_tsel, 0, n - 1);
+        if (g_tsel < g_tfirst) g_tfirst = g_tsel;
+        if (g_tsel >= g_tfirst + shown) g_tfirst = g_tsel - shown + 1;
+        g_tfirst = std::clamp(g_tfirst, 0, std::max(0, n - shown));
+        HFONT detail_f = font(4 * u, FW_NORMAL);
+        for (int t = g_tfirst; t < n && t < g_tfirst + shown; t++) {
+            const char* name = ""; const char* det = ""; int g = 4, hid = 0, un = 0; unsigned long long when = 0;
+            sceNpTrophy_host_info(t, &name, &det, &g, &hid, &un, &when);
+            const int y = top + (t - g_tfirst) * rh, yb = y + rh - u;
+            const bool sel = t == g_tsel;
+            const COLORREF bg = sel ? RGB(70, 60, 20) : RGB(44, 44, 44);
+            fill(4 * u, y, w - 4 * u, yb, bg);
+            const unsigned gc = trophy_grade_rgb(g);
+            COLORREF gcol = RGB(gc >> 16 & 255, gc >> 8 & 255, gc & 255);
+            if (!un) gcol = RGB((GetRValue(gcol) + 90) / 3, (GetGValue(gcol) + 90) / 3, (GetBValue(gcol) + 90) / 3);
+            fill(4 * u, y, 5 * u, yb, gcol);
+            /* icon, composited over the row (locked ones darkened) */
+            const int ic = rh - 3 * u, ix = 7 * u, iy = y + u, dsz = ic * 2;
+            static std::vector<uint32_t> buf; buf.assign((size_t)dsz * dsz, 0);
+            if (trophy_icon_bgra(t, dsz, dsz, buf.data())) {
+                for (uint32_t& c : buf) {
+                    const uint32_t a = c >> 24, ia = 255 - a;
+                    uint32_t b = (c & 255) + (GetBValue(bg) * ia + 127) / 255, gg = (c >> 8 & 255) + (GetGValue(bg) * ia + 127) / 255,
+                             r = (c >> 16 & 255) + (GetRValue(bg) * ia + 127) / 255;
+                    if (!un) { const uint32_t l = (r * 3 + gg * 6 + b) / 10; r = gg = b = (l + GetRValue(bg)) / 3; }
+                    c = std::min(255u, b) | std::min(255u, gg) << 8 | std::min(255u, r) << 16;
+                }
+                BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = dsz; bi.bmiHeader.biHeight = -dsz;
+                bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+                SetStretchBltMode(g_dc, HALFTONE);
+                StretchDIBits(g_dc, ix, iy, ic, ic, 0, 0, dsz, dsz, buf.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+            }
+            const int tx = ix + ic + 2 * u, rx = w - 7 * u;
+            double pf = 0; std::string pt;
+            const bool has_p = !un && trophy_progress_get(t, got[0], n, &pf, &pt);
+            const bool masked = hid && !un;
+            SelectObject(g_dc, row);
+            text(tx, y, rx - 24 * u, y + 5 * u + u / 2, un ? white : dim, masked ? "Hidden trophy" : name, DT_LEFT);
+            SelectObject(g_dc, detail_f);
+            text(tx, y + 5 * u, rx - (has_p ? 31 * u : 0), yb, dim, masked ? "Keep playing to find out." : det, DT_LEFT);
+            char right[64];
+            if (un && when) { time_t tt = (time_t)when; struct tm lt; localtime_s(&lt, &tt); char d[24]; strftime(d, sizeof d, "%Y-%m-%d", &lt); snprintf(right, sizeof right, "%s   %s", trophy_grade_name(g), d); }
+            else snprintf(right, sizeof right, "%s", trophy_grade_name(g));
+            SetTextColor(g_dc, gcol);
+            RECT rr = { rx - 24 * u, y, rx, y + 5 * u + u / 2 };
+            DrawTextA(g_dc, right, -1, &rr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            if (has_p) {   /* how far along: text over a thin bar */
+                const int bx0 = rx - 24 * u, by = yb - u - u / 2, bh = std::max(2, u / 2);
+                fill(bx0, by, rx, by + bh, RGB(70, 70, 70));
+                fill(bx0, by, bx0 + (int)((rx - bx0) * std::clamp(pf, 0.0, 1.0)), by + bh, lava);
+                SelectObject(g_dc, detail_f);
+                text(bx0 - 6 * u, y + 5 * u - u / 2, rx, by - u / 2, white, pt.c_str(), DT_RIGHT);   /* wider than the bar: Arial (Wine) needs it for "57.6 / 500 km" */
+            }
+        }
+        DeleteObject(detail_f);
+        SelectObject(g_dc, small_);
+        char by[128];
+        snprintf(by, sizeof by, "Platinum %d/%d     Gold %d/%d     Silver %d/%d     Bronze %d/%d",
+                 got[1], all[1], got[2], all[2], got[3], all[3], got[4], all[4]);
+        text(5 * u, 82 * u, w - 5 * u, 88 * u, white, by, DT_LEFT);
+        char pos[32]; snprintf(pos, sizeof pos, "%d / %d", g_tsel + 1, n);
+        text(5 * u, 88 * u, w - 5 * u, 93 * u, dim, pos, DT_LEFT);
+        if (ms_mods_any_on())
+            text(15 * u, 88 * u, w - 5 * u, 93 * u, RGB(255, 110, 80), "Mods are on: no trophies are earned until they are off (F10).", DT_LEFT);
+        hints(nullptr, { { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
         SelectObject(g_dc, old);
         DeleteObject(big); DeleteObject(row); DeleteObject(small_);
         GdiFlush();
@@ -730,14 +1033,22 @@ static void paint(int w, int h)
     bool restart = false;
     for (int i = 0; i < R_COUNT; i++) {
         const bool is_name = i == R_NAME;
-        if (i == R_KEYS || i == R_PAD) {       /* open the keys / controller pages; nothing to restart for */
+        if (i == R_KEYS || i == R_PAD || i == R_TROPHY) {   /* open the keys / controller / trophy pages; nothing to restart for */
             if (i < g_first || i >= g_first + shown) continue;
             const int y = top + (i - g_first) * rh;
             const bool sel = i == g_sel;
             fill(4 * u, y, w - 4 * u, y + rh - u, sel ? lava : RGB(44, 44, 44));
             SelectObject(g_dc, row);
-            text(7 * u, y, w / 2, y + rh - u, sel ? RGB(0, 0, 0) : white, i == R_KEYS ? "Keyboard controls" : "Controller buttons", DT_LEFT);
-            text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, sel ? "Change  >" : "Change", DT_RIGHT);
+            text(7 * u, y, w / 2, y + rh - u, sel ? RGB(0, 0, 0) : white,
+                 i == R_KEYS ? "Keyboard controls" : i == R_PAD ? "Controller buttons" : "Trophies", DT_LEFT);
+            char tv[48] = "Change";
+            if (i == R_TROPHY) {
+                const int tn = sceNpTrophy_host_count(); int tg = 0;
+                for (int t = 0; t < tn; t++) { int un = 0; sceNpTrophy_host_info(t, nullptr, nullptr, nullptr, nullptr, &un, nullptr); tg += un; }
+                if (tn > 0) snprintf(tv, sizeof tv, "%d / %d", tg, tn); else snprintf(tv, sizeof tv, "View");
+            }
+            std::string tvs = sel ? std::string(tv) + "  >" : std::string(tv);
+            text(w / 2, y, w - 7 * u, y + rh - u, sel ? RGB(0, 0, 0) : white, tvs.c_str(), DT_RIGHT);
             continue;
         }
         const Setting* s = is_name ? nullptr : &g_set[i];
@@ -764,6 +1075,7 @@ static void paint(int w, int h)
                       : "Your name in the game, as on Choose Your Driver, and in online lobbies and races.")
         : g_sel == R_KEYS ? "Choose the keys for driving and menus. They change right away."
         : g_sel == R_PAD ? "Choose which controller button does what. They change right away."
+        : g_sel == R_TROPHY ? "The trophies you have earned, and the ones still to get."
         : g_set[g_sel].help;
     text(5 * u, 82 * u, w - 5 * u, 88 * u, g_name_bad && g_sel == R_NAME ? RGB(255, 110, 80) : white, help, DT_LEFT);
     text(5 * u, 88 * u, w - 5 * u, 93 * u, restart ? lava : dim,
@@ -775,7 +1087,7 @@ static void paint(int w, int h)
         hints(nullptr, { { PG_DPAD_UD, -1, "letter" }, { PG_DPAD_LR, -1, "move" }, { PG_WEST, -1, "delete" },
                          { PG_SOUTH, -1, "done" }, { PG_EAST, -1, "cancel" } });
     else if (g_sel == R_NAME) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "edit" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
-    else if (g_sel == R_KEYS || g_sel == R_PAD) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "open" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
+    else if (g_sel == R_KEYS || g_sel == R_PAD || g_sel == R_TROPHY) hints(nullptr, { { PG_SOUTH, CELLPAD_KB_CROSS, "open" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
     else hints(nullptr, { { PG_DPAD_LR, CELLPAD_KB_LEFT, "change" }, { PG_EAST, CELLPAD_KB_PAUSE, "save and go back" } });
     SelectObject(g_dc, old);
     DeleteObject(big); DeleteObject(row); DeleteObject(small_);
@@ -835,7 +1147,7 @@ static int foreign_prompt(const char* dir)
     {
         std::lock_guard<std::mutex> lk(g_lock);
         g_open = true; g_fpage = true; g_deaf = true; g_fans = -1;
-        g_qpage = g_kpage = g_ppage = g_editing = false; g_version++;
+        g_qpage = g_kpage = g_ppage = g_tpage = g_editing = false; g_version++;
     }
     SLOG("save %s was made by another user: asking", dir);
     /* The game may not read the pad on its loading screen: when nothing has
@@ -867,7 +1179,9 @@ enum : uint32_t { OPD_SHOW = 0x0107C390u, FN_SHOW = 0x0076E4C8u,    /* DisplayLa
                   OPD_OURS = 0x0107C3E0u, FN_OURS = 0x0076E8D8u,    /* GameTypeSetDemoSplitScreen */
                   OPD_OTHER = 0x0107C3F0u, FN_OTHER = 0x0076E9A8u,  /* GameTypeSetGui */
                   /* no page of the game calls it; it returns nothing */
-                  OPD_QUIT = 0x0107C2F0u, FN_QUIT = 0x0076DC08u };  /* SetJustRacedMotorstorm */
+                  OPD_QUIT = 0x0107C2F0u, FN_QUIT = 0x0076DC08u,    /* SetJustRacedMotorstorm */
+                  OPD_TROPHY = 0x0107C328u, FN_TROPHY = 0x0076DEF8u, /* InitPlayerRankProgress, also unused */
+                  EA_TROPHY = 0x0102F070u };
 
 static uint32_t rd32(uint32_t a)
 {
@@ -1018,28 +1332,30 @@ static bool add_pause_row(uint32_t base, uint32_t end)
     return false;
 }
 
-/* The main menu (mainmenu.lyt) gets a fifth row under OPTIONS: Exit Game.
+/* The main menu (mainmenu.lyt) gets two rows under OPTIONS: Trophies and Exit Game.
  * Main_menu is a widget with four children (THE FESTIVAL, WRECKREATION,
  * GARAGE, OPTIONS; records as in add_pause_row, +44 = unhighlight event).
- * The five rows go to EA_MAIN: the four as they are and a copy of OPTIONS
- * one row lower, with the game's own "Exit Game" text (3246, in every
- * language) and its own events:
- *   Cross:     OPTIONS' select sound, ExecuteFunction(SetJustRacedMotorstorm),
- *              which is ours (guest_quit: the Yes / No page). No game script
- *              calls that function, and it returns nothing (one that returns a
- *              string, like GetSpinnerItemAtNegativeOffset, crashes the menu);
+ * The six rows go to EA_MAIN: the four as they are and two copies of OPTIONS,
+ * each a row lower, with the game's own texts (2860 "Trophies", 3246 "Exit Game",
+ * in every language) and their own events:
+ *   Cross:     OPTIONS' select sound, ExecuteFunction(<ours>): InitPlayerRankProgress
+ *              (guest_trophies: the trophy list) or SetJustRacedMotorstorm (guest_quit:
+ *              the Yes / No page). No game script calls those, and they return
+ *              nothing (one that returns a string, like GetSpinnerItemAtNegativeOffset,
+ *              crashes the menu);
  *   highlight: OPTIONS' highlight sound, ScrollTextReset and SetTranslatedText
- *              of the info bar, with 3246;
- *   unhighlight: none (OPTIONS' hides OPTIONS' pictures, which this row never shows).
+ *              of the info bar, with the row's text;
+ *   unhighlight: none (OPTIONS' hides OPTIONS' pictures, which these rows never show).
  * MOTORSTORE, the PlayStation Store, is a separate widget the game keeps hidden.
  * Everything is checked before the first write. */
 static int add_main_row(uint32_t base, uint32_t end)   /* 1 added, 0 not the main menu, -1 unexpected */
 {
-    enum : uint32_t { REC = 0x8C, ROWS = EA_MAIN, XF = ROWS + 5 * REC, TEXT = XF + 0x30,
-                      CEV = TEXT + 0x40, CACT = CEV + 0x10, CARG = CACT + 2 * 0x14, CNEXT = CARG + 4,
-                      HEV = CNEXT + 8, HACT = HEV + 0x10, HARG = HACT + 3 * 0x14, HNEXT = HARG + 8,
-                      STR = HNEXT + 12 };
-    static_assert(STR + 0x60 <= 0x0102F000u, "main menu data runs into the host functions");
+    enum : uint32_t { REC = 0x8C, ROWS = EA_MAIN, NROWS = 6, EXTRA = ROWS + NROWS * REC,
+                      /* one block per new row */
+                      XF = 0, TEXT = XF + 0x30, CEV = TEXT + 0x40, CACT = CEV + 0x10, CARG = CACT + 2 * 0x14,
+                      CNEXT = CARG + 4, HEV = CNEXT + 8, HACT = HEV + 0x10, HARG = HACT + 3 * 0x14,
+                      HNEXT = HARG + 8, STR = HNEXT + 12, BLOCK = STR + 0x50 };
+    static_assert(EXTRA + 2 * BLOCK <= 0x0102F000u, "main menu data runs into the host functions");
     auto in = [&](uint32_t a, uint32_t n) { return a >= base && a < end && n <= end - a; };
     auto is = [&](uint32_t a, const char* s) {
         const uint32_t n = (uint32_t)strlen(s) + 1;
@@ -1050,7 +1366,7 @@ static int add_main_row(uint32_t base, uint32_t end)   /* 1 added, 0 not the mai
     for (uint32_t w = top; w < top + n * REC; w += REC) {
         if (!is(rd32(w + 0x88), "Main_menu")) continue;
         const uint32_t rows = rd32(w + 0x30);
-        if (rd32(w + 0x2C) == 5 && rows == ROWS) return 1;          /* done already */
+        if (rd32(w + 0x2C) == NROWS && rows == ROWS) return 1;      /* done already */
         if (rd32(w + 0x2C) != 4 || !in(rows, 4 * REC)) return -1;
         const uint32_t o = rows + 3 * REC;                             /* OPTIONS */
         const uint32_t xf = rd32(o), text = rd32(o + 0x84), cev = rd32(o + 0x3C), hev = rd32(o + 0x40);
@@ -1072,44 +1388,56 @@ static int add_main_row(uint32_t base, uint32_t end)   /* 1 added, 0 not the mai
 
         uint8_t* const m = vm_base;
         memcpy(m + ROWS, m + rows, 4 * REC);
-        const uint32_t r = ROWS + 4 * REC;
-        memcpy(m + r, m + o, REC);
-        memcpy(m + XF, m + xf, 0x30);
-        memcpy(m + TEXT, m + text, 0x40);
-        {   /* one row below OPTIONS, as GARAGE -> OPTIONS */
+        float step[2], at[2];                  /* GARAGE -> OPTIONS, and OPTIONS */
+        {
             const uint32_t gxf = rd32(rows + 2 * REC);
-            float gx, gy, ox, oy;
             uint32_t v;
-            v = rd32(gxf); memcpy(&gx, &v, 4); v = rd32(gxf + 4); memcpy(&gy, &v, 4);
-            v = rd32(xf);  memcpy(&ox, &v, 4); v = rd32(xf + 4);  memcpy(&oy, &v, 4);
-            const float nx = ox + (ox - gx), ny = oy + (oy - gy);
-            memcpy(&v, &nx, 4); wr32(XF, v); memcpy(&v, &ny, 4); wr32(XF + 4, v);
+            for (int k = 0; k < 2; k++) {
+                float g, op;
+                v = rd32(gxf + 4 * k); memcpy(&g, &v, 4);
+                v = rd32(xf + 4 * k);  memcpy(&op, &v, 4);
+                step[k] = op - g; at[k] = op;
+            }
         }
-        wr32(TEXT, 3246);                                              /* "Exit Game" */
-        static const char kAct[] = "ExecuteFunction", kFn[] = "SetJustRacedMotorstorm",
-                          kName[] = "EXITGAME", kId[] = "3246";
-        memcpy(m + STR, kAct, sizeof kAct);
-        memcpy(m + STR + 0x10, kFn, sizeof kFn);
-        memcpy(m + STR + 0x30, kName, sizeof kName);
-        memcpy(m + STR + 0x40, kId, sizeof kId);
-        /* Cross: 0 the sound -> 1 ExecuteFunction */
-        memcpy(m + CACT, m + ca + 0x14, 0x14);
-        wr32(CACT + 12, 1); wr32(CACT + 16, CNEXT);
-        wr32(CACT + 0x14, STR); wr32(CACT + 0x18, 1); wr32(CACT + 0x1C, CARG); wr32(CACT + 0x20, 1); wr32(CACT + 0x24, CNEXT + 4);
-        wr32(CARG, STR + 0x10);
-        wr32(CNEXT, 1); wr32(CNEXT + 4, 0xFFFFFFFFu);
-        wr32(CEV, 0); wr32(CEV + 4, 2); wr32(CEV + 8, 0); wr32(CEV + 12, CACT);
-        /* highlight: 0 the sound -> 1 ScrollTextReset -> 2 SetTranslatedText 3246 */
-        memcpy(m + HACT, m + ha + 2 * 0x14, 3 * 0x14);
-        wr32(HACT + 12, 1); wr32(HACT + 16, HNEXT);
-        wr32(HACT + 0x14 + 12, 1); wr32(HACT + 0x14 + 16, HNEXT + 4);
-        wr32(HACT + 0x28 + 8, HARG); wr32(HACT + 0x28 + 12, 1); wr32(HACT + 0x28 + 16, HNEXT + 8);
-        wr32(HARG, rd32(targ)); wr32(HARG + 4, STR + 0x40);
-        wr32(HNEXT, 1); wr32(HNEXT + 4, 2); wr32(HNEXT + 8, 0xFFFFFFFFu);
-        wr32(HEV, 0); wr32(HEV + 4, 3); wr32(HEV + 8, 0); wr32(HEV + 12, HACT);
-        wr32(r, XF); wr32(r + 0x3C, CEV); wr32(r + 0x40, HEV); wr32(r + 0x44, 0);
-        wr32(r + 0x84, TEXT); wr32(r + 0x88, STR + 0x30);
-        wr32(w + 0x30, ROWS); wr32(w + 0x2C, 5);
+        static const struct { int text; const char* fn; const char* name; const char* id; } kRow[2] = {
+            { 2860, "InitPlayerRankProgress", "TROPHIES", "2860" },   /* "Trophies" */
+            { 3246, "SetJustRacedMotorstorm", "EXITGAME", "3246" },   /* "Exit Game" */
+        };
+        for (uint32_t j = 0; j < 2; j++) {
+            const uint32_t b = EXTRA + j * BLOCK, r = ROWS + (4 + j) * REC;
+            memcpy(m + r, m + o, REC);
+            memcpy(m + b + XF, m + xf, 0x30);
+            memcpy(m + b + TEXT, m + text, 0x40);
+            for (int k = 0; k < 2; k++) {
+                const float p = at[k] + step[k] * (float)(j + 1);
+                uint32_t v; memcpy(&v, &p, 4); wr32(b + XF + 4 * k, v);
+            }
+            wr32(b + TEXT, (uint32_t)kRow[j].text);
+            memcpy(m + b + STR, "ExecuteFunction", 16);
+            memcpy(m + b + STR + 0x10, kRow[j].fn, strlen(kRow[j].fn) + 1);
+            memcpy(m + b + STR + 0x30, kRow[j].name, strlen(kRow[j].name) + 1);
+            memcpy(m + b + STR + 0x40, kRow[j].id, strlen(kRow[j].id) + 1);
+            /* Cross: 0 the sound -> 1 ExecuteFunction */
+            const uint32_t c = b + CACT;
+            memcpy(m + c, m + ca + 0x14, 0x14);
+            wr32(c + 12, 1); wr32(c + 16, b + CNEXT);
+            wr32(c + 0x14, b + STR); wr32(c + 0x18, 1); wr32(c + 0x1C, b + CARG); wr32(c + 0x20, 1); wr32(c + 0x24, b + CNEXT + 4);
+            wr32(b + CARG, b + STR + 0x10);
+            wr32(b + CNEXT, 1); wr32(b + CNEXT + 4, 0xFFFFFFFFu);
+            wr32(b + CEV, 0); wr32(b + CEV + 4, 2); wr32(b + CEV + 8, 0); wr32(b + CEV + 12, c);
+            /* highlight: 0 the sound -> 1 ScrollTextReset -> 2 SetTranslatedText <text> */
+            const uint32_t h = b + HACT;
+            memcpy(m + h, m + ha + 2 * 0x14, 3 * 0x14);
+            wr32(h + 12, 1); wr32(h + 16, b + HNEXT);
+            wr32(h + 0x14 + 12, 1); wr32(h + 0x14 + 16, b + HNEXT + 4);
+            wr32(h + 0x28 + 8, b + HARG); wr32(h + 0x28 + 12, 1); wr32(h + 0x28 + 16, b + HNEXT + 8);
+            wr32(b + HARG, rd32(targ)); wr32(b + HARG + 4, b + STR + 0x40);
+            wr32(b + HNEXT, 1); wr32(b + HNEXT + 4, 2); wr32(b + HNEXT + 8, 0xFFFFFFFFu);
+            wr32(b + HEV, 0); wr32(b + HEV + 4, 3); wr32(b + HEV + 8, 0); wr32(b + HEV + 12, h);
+            wr32(r, b + XF); wr32(r + 0x3C, b + CEV); wr32(r + 0x40, b + HEV); wr32(r + 0x44, 0);
+            wr32(r + 0x84, b + TEXT); wr32(r + 0x88, b + STR + 0x30);
+        }
+        wr32(w + 0x30, ROWS); wr32(w + 0x2C, NROWS);
         return 1;
     }
     return 0;
@@ -1141,7 +1469,8 @@ extern "C" void ms_menu_layout(ppu_context* ctx)
         if (std::search(b, e2, kMain, kMain + sizeof kMain) != e2) {
             const int r = add_main_row(at, (uint32_t)(e2 - vm_base));
             static int said_main;
-            if (r && said_main++ < 3) SLOG("main menu Exit Game: %s", r > 0 ? "added" : "not as expected");
+            if (r && said_main++ < 3) SLOG("main menu Trophies and Exit Game: %s", r > 0 ? "added" : "not as expected");
+            if (r > 0) update_notice_menu();   /* a newer release is told here */
             if (r) return;
         }
     }
@@ -1172,6 +1501,67 @@ static void guest_hide(ppu_context* ctx)
 }
 
 /* SetJustRacedMotorstorm: the main menu's Exit Game. */
+/* SplitScreenSetNumPlayers, the 2/3/4 PLAYERS page's function (GUI function table:
+ * OPD 0x0107CBC8 -> 0x00774EC8, r4 = players). After the game's own work, ask how the
+ * players are shown when there is more than one monitor (g_mpage). */
+enum : uint32_t { OPD_SSNUM = 0x0107CBC8u, FN_SSNUM = 0x00774EC8u, EA_SSNUM = 0x0102F060u };
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+/* The game's own record: +26D4 game type (3 = split screen, GameTypeSetWreckreationSplitScreen),
+ * +23C4 players. SplitScreenSetNumPlayers gets it in r3; it stays where it is. */
+static std::atomic<uint32_t> g_ssobj{0};
+static uint32_t ss_u32(uint32_t ea)
+{
+    const volatile uint8_t* m = vm_base + ea;
+    return (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
+}
+static int split_on(void)
+{
+    const uint32_t o = g_ssobj;
+    const int on = o && vm_base && ss_u32(o + 0x26D4u) == 3 && ss_u32(o + 0x23C4u) >= 2;
+    static int last = -1;
+    const int key = o && vm_base ? (int)(ss_u32(o + 0x26D4u) << 8 | (ss_u32(o + 0x23C4u) & 0xFF)) : 0;
+    if (key != last) { last = key; SLOG("game type %d, %d players: split screen %s", key >> 8, key & 0xFF, on ? "on" : "off"); }
+    return on;
+}
+static void guest_ssnum(ppu_context* ctx)
+{
+    g_ssobj = (uint32_t)ctx->gpr[3];
+    const int n = (int)(uint32_t)ctx->gpr[4];
+    func_00774EC8(ctx);
+    while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+    const int mons = rsx_multiscreen_monitors();
+    SLOG("split screen: %d players chosen, %d monitor%s", n, mons, mons == 1 ? "" : "s");
+    if (n < 2 || n > 4) return;
+    std::lock_guard<std::mutex> lk(g_lock);
+    g_mplayers = n;
+    if (mons < 2) {                            /* nothing to ask; a monitor was unplugged since */
+        if (rsx_multiscreen_active()) rsx_multiscreen_request(0, n, nullptr);
+        return;
+    }
+    if (g_open) return;
+    g_mmons = mons;
+    g_mnscr = std::min(4, rsx_multiscreen_screens(g_mdx, g_mdy, 4));
+    g_msel = rsx_multiscreen_active() || GetPrivateProfileIntA("launcher", "multiscreen", 0, g_ini) == 1;
+    g_mstep = 0; g_mrow = 0; g_mctl_n = -1;
+    for (int p = 0; p < 4; p++) g_mclaim[p] = -1;
+    for (int k = 0; k < 40; k++) g_mprev[k] = ~0u;   /* a button held now is not a press */
+    g_mkbprev = ~0u;
+    for (int k = 0; k < 4; k++) g_mfprev[k] = ~0u;
+    ms_default_screens();
+    cellPad_block_others = 1;
+    g_open = true; g_mpage = true; g_deaf = true;
+    g_qpage = g_fpage = g_kpage = g_ppage = g_tpage = g_editing = false; g_version++;
+}
+
+/* InitPlayerRankProgress: the main menu's Trophies. Back from the list goes to the menu. */
+static void guest_trophies(ppu_context*)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    g_open = true; g_deaf = true; g_qpage = g_kpage = g_ppage = g_editing = false;
+    g_tpage = true; g_tdirect = true; g_tsel = 0; g_tfirst = 0; g_sel = R_TROPHY; g_version++;
+    SLOG("trophies opened");
+}
+
 static void guest_quit(ppu_context*)
 {
     std::lock_guard<std::mutex> lk(g_lock);
@@ -1182,17 +1572,50 @@ static void guest_quit(ppu_context*)
 static void guest_open(ppu_context*)
 {
     std::lock_guard<std::mutex> lk(g_lock);
-    g_open = true; g_deaf = true; g_qpage = false; g_sel = 0; g_first = 0; g_kpage = g_capture = g_kwait = false; g_ppage = g_pcap = g_pwait = false; g_version++;
+    g_open = true; g_deaf = true; g_qpage = false; g_sel = 0; g_first = 0; g_kpage = g_capture = g_kwait = false; g_ppage = g_pcap = g_pwait = false; g_tpage = g_tdirect = false; g_version++;
     SLOG("opened");
 }
 
 extern "C" int settings_menu_is_open() { return g_open; }
+
+/* The launcher's volume slider, moved while the game runs: it writes launcher.ini, and a volume
+ * there that differs from the last one read is taken over at once. */
+static DWORD WINAPI volume_watch(LPVOID)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a = {}; FILETIME last = {};
+    int seen = (int)GetPrivateProfileIntA("launcher", "volume", -1, g_ini);
+    if (GetFileAttributesExA(g_ini, GetFileExInfoStandard, &a)) last = a.ftLastWriteTime;
+    for (;;) {
+        Sleep(500);
+        if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &a) || !CompareFileTime(&a.ftLastWriteTime, &last)) continue;
+        last = a.ftLastWriteTime;
+        const int v = (int)GetPrivateProfileIntA("launcher", "volume", -1, g_ini);
+        if (v < 0 || v > 100 || v == seen) continue;
+        seen = v;
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (g_set[S_VOL].value == v) continue;
+        g_set[S_VOL].value = v; cellAudio_host_volume = v / 100.0f; g_version++;
+        SLOG("volume %d%% (launcher.ini)", v);
+    }
+}
 
 extern "C" void settings_menu_init()
 {
     if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
     keys_load();             /* the keyboard's keys, with or without this page */
     pad_load();              /* and the controller's buttons */
+    if (MS_SPLIT_EXTRAS) cellPad_split_on = split_on;       /* the keyboard is a player of its own only in split screen */
+    /* MS_TROPHY_PAGE=<n>: open the trophy list on trophy n once the set is read (testing). */
+    if (const char* tp = getenv("MS_TROPHY_PAGE")) {
+        static int at; at = atoi(tp);
+        CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            for (int i = 0; i < 600 && sceNpTrophy_host_count() <= 0; i++) Sleep(500);
+            Sleep(5000);
+            std::lock_guard<std::mutex> lk(g_lock);
+            g_open = true; g_deaf = true; g_sel = R_TROPHY; g_tpage = true; g_tsel = at; g_tfirst = 0; g_version++;
+            return 0;
+        }, nullptr, 0, nullptr));
+    }
     const char* off = getenv("MS_SETTINGS_MENU");
     if (off && *off == '0') return;
     if (FILE* vf = fopen("version.txt", "r")) {
@@ -1212,6 +1635,7 @@ extern "C" void settings_menu_init()
         s.value = s.booted = i == S_FULL ? (getenv(env[i]) && *getenv(env[i]) == '1') : boot_value(s, env[i]);
     }
     g_set[S_FPS].value = g_set[S_FPS].booted = g_set[S_FPS].value >= 60 ? 60 : 30;
+    CloseHandle(CreateThread(nullptr, 0, volume_watch, nullptr, 0, nullptr));
     {   /* main has put launcher.ini's name in PS3_NP_ONLINE_ID, unless it was set */
         const char* id = getenv("PS3_NP_ONLINE_ID");
         char nm[64] = "";
@@ -1222,7 +1646,8 @@ extern "C" void settings_menu_init()
         g_os_name = os ? os : "";
     }
     if (rd32(OPD_SHOW) != FN_SHOW || rd32(OPD_OPEN) != FN_OPEN || rd32(OPD_HIDE) != FN_HIDE ||
-        rd32(OPD_OURS) != FN_OURS || rd32(OPD_OTHER) != FN_OTHER || rd32(OPD_QUIT) != FN_QUIT) {
+        rd32(OPD_OURS) != FN_OURS || rd32(OPD_OTHER) != FN_OTHER || rd32(OPD_QUIT) != FN_QUIT ||
+        rd32(OPD_TROPHY) != FN_TROPHY) {
         SLOG("unexpected game executable: no Options entry");
         return;
     }
@@ -1232,12 +1657,18 @@ extern "C" void settings_menu_init()
     ppu_register_function(EA_OURS, guest_ours);
     ppu_register_function(EA_OTHER, guest_other);
     ppu_register_function(EA_QUIT, guest_quit);
+    ppu_register_function(EA_TROPHY, guest_trophies);
     wr32(OPD_SHOW, EA_SHOW);
     wr32(OPD_OPEN, EA_OPEN);
     wr32(OPD_HIDE, EA_HIDE);
     wr32(OPD_OURS, EA_OURS);
     wr32(OPD_OTHER, EA_OTHER);
     wr32(OPD_QUIT, EA_QUIT);
+    wr32(OPD_TROPHY, EA_TROPHY);
+    { const char* m = getenv("MS_MULTISCREEN"); g_ms_booted = m && *m && strcmp(m, "0") != 0; }
+    if (!MS_SPLIT_EXTRAS) {}
+    else if (rd32(OPD_SSNUM) == FN_SSNUM) { ppu_register_function(EA_SSNUM, guest_ssnum); wr32(OPD_SSNUM, EA_SSNUM); }
+    else SLOG("unexpected game executable: no split-screen question");
     cellPad_host_menu_input = menu_input;
     rsx_host_overlay = overlay;
     cellSaveData_host_foreign_prompt = foreign_prompt;

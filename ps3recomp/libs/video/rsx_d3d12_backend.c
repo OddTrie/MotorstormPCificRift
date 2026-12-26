@@ -63,6 +63,9 @@ unsigned rsx_res_scale(void);
  * 1.5x and 2.5x work. Every host size and edge is RSZ: guest px x scale,
  * rounded up, so a region's edges and a target's size always agree. */
 unsigned rsx_res_scale2(void);
+void rsx_res_scale2_split(int need2);   /* live changes (rsx_fp_decompiler.c) */
+unsigned rsx_res_scale2_wanted(void);
+void rsx_res_scale2_set(unsigned v);
 #define RS2 ((u32)rsx_res_scale2())
 #define RSZ2(v, s2) ((u32)(((u64)(v) * (u64)(s2) + 1u) >> 1))
 #define RSZ(v) RSZ2((v), RS2)
@@ -105,6 +108,33 @@ _Static_assert((VP_FPCB_ALPHA + 4) * sizeof(float) == VP_FPCB_STRIDE,
 
 #define NTEX 16   /* RSX texture units carried per draw; see SRV_HEAP_SIZE */
 
+/* One texture unit as a draw saw it. */
+typedef struct {
+    u32 off;        /* resolved vm offset (guest upload source), 0 = none */
+    u32 raw;        /* raw RSX offset (offscreen-RT matching) */
+    u32 w, h, fmt;  /* dims + RSX base format */
+    u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
+    u32 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count.
+                     * Cube faces sit one whole mip pyramid apart, so this
+                     * is what sets the face stride. */
+    int cube;       /* SET_TEXTURE_FORMAT bit 2: a cube texture. Sampled
+                     * with a 3-component direction, not a 2D uv -- treating
+                     * one as 2D is what makes an environment-mapped chrome
+                     * surface come out with black patches and banding. */
+    int set;
+    u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
+    u32 vdepth;     /* 3D (volume) texture depth from CONTROL3[31:20], 0 = not 3D */
+} DrawTex;
+/* All units of a draw. ep..samp: answers that depend on nothing else, valid while
+ * ep == s_fpm_epoch (render thread only). */
+typedef struct {
+    DrawTex t[NTEX];
+    u32 shd_ep, shk, samp_ep;
+    u8  shd[64];
+    s16 samp[NTEX];
+} DrawTexState;
+static DrawTexState s_tex_none;      /* clears and plain quads: nothing bound */
+
 typedef struct {
     u32 vb_byte_offset; /* offset into vb_mapped where this draw's verts live */
     u32 vertex_count;
@@ -131,25 +161,15 @@ typedef struct {
                          * (wave's sim passes write single lanes of the height
                          * maps; ignoring the mask stomped persistent state) */
     /* Per-unit textures (t0-t3): decompiled FPs sample up to 4 units
-     * (demosaic's interpolation passes read 3). Captured at draw time. */
-    struct {
-        u32 off;        /* resolved vm offset (guest upload source), 0 = none */
-        u32 raw;        /* raw RSX offset (offscreen-RT matching) */
-        u32 w, h, fmt;  /* dims + RSX base format */
-        u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
-        u32 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count.
-                         * Cube faces sit one whole mip pyramid apart, so this
-                         * is what sets the face stride. */
-        int cube;       /* SET_TEXTURE_FORMAT bit 2: a cube texture. Sampled
-                         * with a 3-component direction, not a 2D uv -- treating
-                         * one as 2D is what makes an environment-mapped chrome
-                         * surface come out with black patches and banding. */
-        int set;
-        u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
-        u32 vdepth;     /* 3D (volume) texture depth from CONTROL3[31:20], 0 = not 3D */
-    } tex[NTEX];
+     * (demosaic's interpolation passes read 3). Captured at draw time.
+     * Draws with the same textures in a row share one state (rec_tex_state). */
+    DrawTex* tex;       /* [NTEX], never NULL */
     int tex_rt[NTEX];      /* pre-pass: OffRT index sampled by unit, -1 = none */
     u32 self_cp;           /* pre-pass: units reading their own colour target via s_selfcp */
+    u32 sub_cp;            /* pre-pass: units reading a region of an RT via s_subcp */
+    s8  sub_rt[NTEX];      /*   that RT's slot */
+    u16 sub_x[NTEX];       /*   and the region's left edge, in guest pixels */
+    u16 sub_y[NTEX];       /*   and its top row (4-player split: the lower half) */
     u32 srv_win;           /* pre-pass: draw index whose SRV window this draw binds (SRV_REUSE) */
     u32 srv_used;          /* current-code sampler mask, also part of SRV reuse identity */
     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
@@ -198,9 +218,12 @@ typedef struct {
      * 3 get (query_ea = guest report address). */
     int   query_op;
     u32   query_a, query_ea;
-    /* DR_MEMO: dr_shadow / dr_cube_mask results, valid while mz_*_ep == s_fpm_epoch (render thread only). */
-    u32 mz_shd_ep, mz_shk, mz_cube_ep, mz_cube;
-    u8 mz_shd[64];
+    /* DR_MEMO: dr_cube_mask result, valid while mz_*_ep == s_fpm_epoch (render thread only). */
+    u32 mz_cube_ep, mz_cube;
+    u8  pview;              /* split screen: 1 + the player whose view this 2D draw is in, 0 none (button prompts) */
+    u8  mdup;               /* split across monitors, paused: a menu draw to repeat in every view (ms_menu_expand); 2 = fills the frame, 3/4 = one strip from the left/right edge, 5 = one right across */
+    float mdx0, mdx1;       /* 3/4: its x extent, -1..1 */
+    u32 mdvb[4];            /* mdup: each view's own vertices (vb_byte_offset), 0 = the same for all */
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -218,6 +241,8 @@ typedef struct {
     u32             composite_src;      /* snapshot of s_composite_src */
     u64             gpu_fence;          /* RSX_PIPE_TEST: fence the job's submission signals */
     D3D12DrawRecord draws[MAX_DRAWS];
+    u32             tex_n;              /* states used in texs[] */
+    DrawTexState    texs[MAX_DRAWS];
 } DrawBatch;
 /* RSX_PIPE_TEST (default on, =0 disables): the render thread no longer waits for the GPU after each
  * job; the drain waits on a batch's own fence before re-recording into its
@@ -266,10 +291,13 @@ typedef struct {
     u64                   last_frame;  /* frame_count of the last get/find */
     u64                   self_clr_frame; /* REFL_CLEAR: frame it was last cleared on bind */
     u32                   sc;          /* host scale of this target in halves (POST_1X: 2), 0 = RS2 */
+    u32                   aa_x;        /* guest samples per pixel across (SURFACE_FORMAT
+                                        * antialias), 0 = not rendered to yet */
 } OffRT;
 /* 32: MotorStorm PR's post flush creates ~14 targets of its own; with 16 they
  * evicted the scene RT (0x00750000) the post chain samples in the same frame. */
-#define MAX_OFF_RTS  32
+#define MAX_OFF_RTS  64   /* split-screen runs two post chains a frame: 32 ran out and player 2's
+                            * bloom targets fell back to the backbuffer (black half, olive block) */
 
 /* Depth surface, one per guest zeta offset. The pass chain keeps several
  * (God of War HD: the scene's 2x-AA depth at 0x17F0000 and the resolved depth
@@ -284,10 +312,12 @@ typedef struct {
     u32                   conv_gen;    /* gen its colour copy was made from */
     int                   conv_rt;     /* offscreen RT that colour copy lives in */
     u64                   last_frame;  /* frame_count of the last pass that bound it */
+    u32                   aa_x;        /* guest samples per pixel across, 0 = unknown */
+    u32                   clip_w, clip_h;   /* the guest's own surface clip (the resource can differ: s_ds_big) */
 } OffDS;
 #define MAX_OFF_DS   6
-#define DS_SRV_BASE  (RT_SRV_BASE + MAX_OFF_RTS)  /* 37..48: depth + stencil SRVs (2 per OffDS) */
-#define RT_SRV_BASE  5   /* SRV heap slots 5..36 hold offscreen-RT SRVs */
+#define DS_SRV_BASE  (RT_SRV_BASE + MAX_OFF_RTS)  /* depth + stencil SRVs (2 per OffDS) */
+#define RT_SRV_BASE  5   /* SRV heap slots 5.. hold the MAX_OFF_RTS offscreen-RT SRVs */
 /* Texture units per draw: all 16 RSX units (t0-t15, s0-s15). Only 0-3 were
  * carried before, with 4-15 bound to null SRVs -- but MotorStorm PR's terrain
  * FP 0x04D81101 samples units 0-4, 10, 11, 13 (shadow map) and 15, and the
@@ -295,7 +325,7 @@ typedef struct {
  * multiplied by zero and came out black. */
 /* Per-draw SRV windows: each VP draw gets NTEX consecutive descriptors
  * (t0-t15) so multi-unit fragment programs see all their textures. */
-#define DRAW_SRV_BASE0 56   /* above DS_SRV_BASE + 2*MAX_OFF_DS */
+#define DRAW_SRV_BASE0 (DS_SRV_BASE + 2 * MAX_OFF_DS + 7)   /* above those and the 4 host-layer SRVs (56 at 32 RTs) */
 /* PIPE_RF_NOWAIT: the window area is doubled and each batch parity uses its
  * own half, so encode can rewrite descriptors while the GPU still reads the
  * other parity's. s_srv_par stays 0 otherwise; s_srv_hi bounds the scans. */
@@ -387,7 +417,7 @@ typedef struct {
     rsx_vp_copy_plan constants; /* exact literal references in the final HLSL */
     volatile LONG pending;  /* PSO_ASYNC: vs still compiling on a worker */
 } VPVSEntry;
-#define VP_VS_CACHE 128 /* wave uses 5+ distinct VPs; at 4 the cache
+#define VP_VS_CACHE 512 /* wave uses 5+ distinct VPs; at 4 the cache
                          * thrashed every frame and eviction shifted slots
                          * under recorded vs_idx values -- the display mesh
                          * drew with the WRONG vertex program (sub-rect +
@@ -950,6 +980,8 @@ static u32    s_lock_n  = 0;
  * -----------------------------------------------------------------------*/
 
 #define WM_APP_FULLSCREEN (WM_APP + 0x51)   /* wp: 1 = fullscreen, 0 = window */
+#define WM_APP_MULTISCREEN (WM_APP + 0x52)  /* wp: 1 = split across the monitors, 0 = one screen (rsx_multiscreen.inc) */
+static void ms_set(int on);
 static int cursor_hidden(void)
 {
     static int hide = -1;
@@ -966,6 +998,9 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
+        return 0;
+    case WM_APP_MULTISCREEN:
+        ms_set((int)wp);
         return 0;
     case WM_APP_FULLSCREEN: {
         static RECT wnd_rect; static int have_rect;
@@ -2748,6 +2783,28 @@ static u32 step_off_get(void)
  * Sampling a resource bound as a render target is undefined in D3D12 and came
  * out as see-through blue stripes. One copy per OffRT slot. SELF_RT_COPY=0 off. */
 static struct { ID3D12Resource* res; u32 w, h, dxgi; D3D12_RESOURCE_STATES st; } s_selfcp[MAX_OFF_RTS];
+/* A texture whose address is inside an offscreen RT's first row samples that
+ * RT from a column in: split-screen draws each player's scene into one half of
+ * a 1280x720 target, and player 2's post pass binds the target 640 pixels in.
+ * Matching RTs by start address alone missed it, and player 2's view was
+ * black. The region is copied into s_subcp[slot] (at its left edge) right
+ * before the draw. */
+static struct { ID3D12Resource* res; u32 w, h, dxgi; D3D12_RESOURCE_STATES st;
+                u32 kx, ky, kgen, kframe, kw, kh; int kv; } s_subcp[MAX_OFF_RTS];
+/* Draws into each RT slot so far (colour), for s_subcp: a region already copied
+ * this frame, of an RT not drawn to since, is not copied again. 4-player split
+ * screen reads players 2-4's quadrants in many post-pass draws, and each copy
+ * was most of the RT: 10 fps at 3x on an RTX 4070. SUBCP_CACHE=0 off. */
+static u32 s_rt_wgen[MAX_OFF_RTS];
+/* SUBCP_LOG=1 (debug): s_subcp copies, cache hits and writes to their RTs for 2 frames once the
+ * frame count passes SUBCP_LOG_AT (default 3000, mid-race). */
+static int subcp_log_on(void)
+{
+    static int en = -1; static u32 at;
+    if (en < 0) { const char* e = getenv("SUBCP_LOG"); en = e && e[0] == '1';
+                  const char* a = getenv("SUBCP_LOG_AT"); at = a ? (u32)atoi(a) : 3000u; }
+    return en && s_d3d.frame_count >= at && s_d3d.frame_count < at + 2;
+}
 /* Which texture units each fragment program actually samples, filled at
  * compile time. Hundreds of draws bind their target to a unit they never read;
  * copying for those would cost a full-screen copy each. */
@@ -2814,9 +2871,10 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
         fprintf(mf, "frame_count=%llu draws=%u backbuffer=%ux%u\n",
                 (unsigned long long)s_d3d.frame_count, ndraws, s_d3d.width, s_d3d.height);
         for (int i = 0; i < MAX_OFF_RTS; i++)
-            if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].used)
-                fprintf(mf, "offrt[%d] off=0x%08X %ux%u dxgi=%u\n", i, s_d3d.off_rt[i].off,
-                        s_d3d.off_rt[i].w, s_d3d.off_rt[i].h, s_d3d.off_rt[i].dxgi);
+            if (s_d3d.off_rt[i].res)   /* idle ones too: a live idle RT still matches sub-region lookups */
+                fprintf(mf, "offrt[%d] off=0x%08X %ux%u dxgi=%u%s\n", i, s_d3d.off_rt[i].off,
+                        s_d3d.off_rt[i].w, s_d3d.off_rt[i].h, s_d3d.off_rt[i].dxgi,
+                        s_d3d.off_rt[i].used ? "" : " idle");
         fprintf(mf, "--- ops ---\n");
         for (u32 d = 0; d < ndraws && d < MAX_DRAWS; d++) {
             const D3D12DrawRecord* r = &t_batch->draws[d];
@@ -3158,6 +3216,7 @@ static int gpu_normal_on(void)
     return on;
 }
 static int vp_get_vs_impl(const rsx_state* st);
+#include "rsx_shader_list.h"
 static int   pso_async_on(void);
 static void* paj_vs_claim(const char* hlsl, u32 hash);   /* NULL: compile it here */
 static void  paj_vs_submit(void* job);
@@ -3166,6 +3225,7 @@ static void  paj_vs_submit(void* job);
 static int vp_get_vs(const rsx_state* st)
 {
     static u32 gen; static const rsx_state* mst; static int slot; static u32 mclip;
+    sl_warm_guest();
     const u32 clip = st ? st->user_clip_ctl : 0;
     if (gen && gen == s_fp_gen && mst == st && mclip == clip) return slot;
     slot = vp_get_vs_impl(st); gen = s_fp_gen; mst = st; mclip = clip;
@@ -3209,7 +3269,11 @@ static int vp_get_vs_impl(const rsx_state* st)
           if (op == 1u || op == 2u) ucp |= op << (p * 2u); } } }
     if (ucp) hash = (hash ^ (ucp * 0x9E3779B1u)) * 0x85EBCA6Bu + 1u;
     for (int i = 0; i < s_d3d.vp_vs_n; i++)
-        if (s_d3d.vp_vs[i].hash == hash) return i;
+        if (s_d3d.vp_vs[i].hash == hash) {
+            if (s_d3d.vp_vs[i].pending && !s_sl_vs) paj_want_vs(hash);
+            return i;
+        }
+    if (!s_sl_vs) sl_rec_vs(vuc, vlen, hash, st->user_clip_ctl);
 
     static char hlsl[262144];
     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
@@ -3313,6 +3377,8 @@ static int vp_get_vs_impl(const rsx_state* st)
     int slot;
     if (s_d3d.vp_vs_n < VP_VS_CACHE) slot = s_d3d.vp_vs_n++;
     else {  /* evict slot 0 */
+        { static unsigned nev; nev++;
+          if (nev <= 3 || !(nev % 200)) fprintf(stderr, "[VP] vertex shader cache full: eviction %u%c", nev, 10); }
         db_wait_idle();   /* the render thread may still read vp_vs[] for its batch */
         if (s_d3d.vp_vs[0].vs) s_d3d.vp_vs[0].vs->lpVtbl->Release(s_d3d.vp_vs[0].vs);
         memmove(&s_d3d.vp_vs[0], &s_d3d.vp_vs[1], sizeof(VPVSEntry)*(VP_VS_CACHE-1));
@@ -3394,19 +3460,31 @@ static u8 gl_blend_op_d3d(u32 e)
  * same record field and cache key. POLY_OFFSET=0 ignores it (old behaviour). */
 static struct { float scale, bias; } s_poly_off[62];
 static int s_poly_off_n;
+/* Both the guest thread and the shader list's replay add entries. */
+static u32 poly_off_key(float s, float b)
+{
+    if (!(s == s) || !(b == b) || (s == 0.0f && b == 0.0f)) return 0;
+    for (int i = 0; i < s_poly_off_n; i++)
+        if (s_poly_off[i].scale == s && s_poly_off[i].bias == b) return (u32)(i + 1) << 8;
+    sl_recording();                          /* sets the lock up */
+    EnterCriticalSection(&s_sl_cs);
+    u32 k = 0;
+    for (int i = 0; i < s_poly_off_n && !k; i++)
+        if (s_poly_off[i].scale == s && s_poly_off[i].bias == b) k = (u32)(i + 1) << 8;
+    if (!k && s_poly_off_n < 62) {
+        s_poly_off[s_poly_off_n].scale = s; s_poly_off[s_poly_off_n].bias = b;
+        fprintf(stderr, "[POLYOFF] scale=%g bias=%g -> key %d%c", s, b, s_poly_off_n + 1, 10);
+        k = (u32)(++s_poly_off_n) << 8;
+    }
+    LeaveCriticalSection(&s_sl_cs);
+    return k;
+}
 static u32 rsx_poly_offset_key(const rsx_state* st)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("POLY_OFFSET"); on = !(e && e[0] == '0'); }
     if (!on || !st->poly_offset_fill_enable) return 0;
-    const float s = st->poly_offset_scale, b = st->poly_offset_bias;
-    if (!(s == s) || !(b == b) || (s == 0.0f && b == 0.0f)) return 0;
-    for (int i = 0; i < s_poly_off_n; i++)
-        if (s_poly_off[i].scale == s && s_poly_off[i].bias == b) return (u32)(i + 1) << 8;
-    if (s_poly_off_n >= 62) return 0;
-    s_poly_off[s_poly_off_n].scale = s; s_poly_off[s_poly_off_n].bias = b;
-    fprintf(stderr, "[POLYOFF] scale=%g bias=%g -> key %d%c", s, b, s_poly_off_n + 1, 10);
-    return (u32)(++s_poly_off_n) << 8;
+    return poly_off_key(st->poly_offset_scale, st->poly_offset_bias);
 }
 static u32 rsx_cull_key(const rsx_state* st)
 {
@@ -3897,13 +3975,11 @@ static u32 dr_vol_mask(const D3D12DrawRecord* dr)
 static u32 dr_shadow_calc(const D3D12DrawRecord* dr, rsx_fp_shadow_desc sd[16]);
 static u32 dr_shadow(const D3D12DrawRecord* dr, rsx_fp_shadow_desc sd[16])
 {
-    _Static_assert(16 * sizeof(rsx_fp_shadow_desc) == sizeof(((D3D12DrawRecord*)0)->mz_shd), "mz_shd size");
-    if (!dr_memo_on()) return dr_shadow_calc(dr, sd);
-    D3D12DrawRecord* const mz = (D3D12DrawRecord*)dr;
-    if (mz->mz_shd_ep != s_fpm_epoch) {
-        mz->mz_shk = dr_shadow_calc(dr, (rsx_fp_shadow_desc*)mz->mz_shd); mz->mz_shd_ep = s_fpm_epoch; }
-    memcpy(sd, mz->mz_shd, sizeof mz->mz_shd);
-    return mz->mz_shk;
+    DrawTexState* const t = (DrawTexState*)dr->tex;     /* depends on the texture units only */
+    _Static_assert(16 * sizeof(rsx_fp_shadow_desc) == sizeof t->shd, "shd size");
+    if (t->shd_ep != s_fpm_epoch) { t->shk = dr_shadow_calc(dr, (rsx_fp_shadow_desc*)t->shd); t->shd_ep = s_fpm_epoch; }
+    memcpy(sd, t->shd, sizeof t->shd);
+    return t->shk;
 }
 static u32 dr_shadow_calc(const D3D12DrawRecord* dr, rsx_fp_shadow_desc sd[16])
 {
@@ -3961,7 +4037,9 @@ static void dr_gamma(const D3D12DrawRecord* dr, u8 gm[16])
     if (h2off < 0) { const char* e = getenv("RSX_NO_H2_DECODE"); h2off = (e && e[0] == '1') ? 1 : 0; }
     if (h2off) return;
     for (int u = 0; u < 16 && u < NTEX; u++) {
-        const int rt = dr->tex_rt[u];
+        /* A region of an RT (split-screen player 2's velocity) is bound
+         * through s_subcp, with sub_rt set instead of tex_rt. */
+        const int rt = (u < 32 && (dr->sub_cp >> u & 1u)) ? dr->sub_rt[u] : dr->tex_rt[u];
         if (dr->tex[u].set && rt >= 0 && (dr->tex[u].fmt & 0x9F) == 0x9F &&
             s_d3d.off_rt[rt].dxgi == (u32)DXGI_FORMAT_R8G8B8A8_UNORM)
             gm[u] = 0x10;
@@ -4285,9 +4363,11 @@ static int pso_par_on(void) {
 #define PAJ_MAX 256
 /* state: 0 free 1 queued 2 running 3 done 4 claimed. kind 1 = a vertex
  * shader for vp_vs[] (hash vs_hash), submitted from the guest thread. */
-typedef struct { PsoDeferJob j; char* hlsl; volatile LONG state; int kind; u32 vs_hash; } PsoAsyncJob;
+typedef struct { PsoDeferJob j; char* hlsl; volatile LONG state; int kind; u32 vs_hash; volatile LONG pre; } PsoAsyncJob;
 static PsoAsyncJob s_paj[PAJ_MAX];
 static volatile LONG s_paj_live = 0;         /* non-free entries (guest + render threads) */
+static volatile LONG s_paj_pre = 0;          /* of those, built ahead of need (shader list) */
+#define PAJ_NEED (s_paj_live - s_paj_pre)
 static volatile LONG s_paj_init = 0;         /* 0 none 1 starting 2 workers up */
 static HANDLE s_paj_sem = NULL, s_paj_ev = NULL;
 static u8  s_fpx_pend[VP_FP_MAX];
@@ -4328,14 +4408,15 @@ static void paj_run(PsoAsyncJob* a) {
 }
 /* Take one queued job in slot order. PSO_ASYNC_VSFIRST=1 takes vertex shaders
  * first; it showed no gain over three cold runs each way (2026-11-30), so it is
- * off. kind is set before state becomes 1. */
-static PsoAsyncJob* paj_take(void) {
+ * off. kind is set before state becomes 1. What a draw waits for goes before
+ * jobs built ahead of need; need=1 takes only the former. */
+static PsoAsyncJob* paj_take(int need) {
     static volatile LONG first = -1;
     if (first < 0) { const char* e = getenv("PSO_ASYNC_VSFIRST"); first = (e && atoi(e) == 1) ? 1 : 0; }
-    for (int pass = first ? 0 : 1; pass < 2; pass++)
+    for (int pass = first ? 0 : 1; pass < (need || !s_paj_pre ? 2 : 3); pass++)
         for (int i = 0; i < PAJ_MAX; i++) {
             PsoAsyncJob* a = &s_paj[i];
-            if (a->state != 1 || (pass == 0 && a->kind != 1)) continue;
+            if (a->state != 1 || (pass == 0 && a->kind != 1) || (pass < 2 && a->pre)) continue;
             if (InterlockedCompareExchange(&a->state, 2, 1) == 1) return a;
         }
     return NULL;
@@ -4346,7 +4427,7 @@ static DWORD WINAPI paj_worker(LPVOID p) {
         /* One count per job, but a scan can pass a slot just before it is queued
          * and take a later one instead: look again until nothing is queued. */
         WaitForSingleObject(s_paj_sem, INFINITE);
-        for (PsoAsyncJob* a; (a = paj_take()) != NULL; ) {
+        for (PsoAsyncJob* a; (a = paj_take(0)) != NULL; ) {
             paj_run(a);
             InterlockedExchange(&a->state, 3);
             SetEvent(s_paj_ev);
@@ -4354,18 +4435,31 @@ static DWORD WINAPI paj_worker(LPVOID p) {
     }
 }
 /* Claim a free job. The caller submits it or hands it back with paj_free. */
-static PsoAsyncJob* paj_alloc(void) {
+static PsoAsyncJob* paj_alloc(int pre) {
     if (!pso_async_on()) return NULL;
     for (int i = 0; i < PAJ_MAX; i++)
         if (InterlockedCompareExchange(&s_paj[i].state, 4, 0) == 0) {
+            s_paj[i].pre = pre;
             InterlockedIncrement(&s_paj_live);
+            if (pre) InterlockedIncrement(&s_paj_pre);
             return &s_paj[i];
         }
     return NULL;
 }
+/* A draw needs a job that was queued ahead of need. */
+static void paj_needed(PsoAsyncJob* a) { if (InterlockedExchange(&a->pre, 0)) InterlockedDecrement(&s_paj_pre); }
+static void paj_want_vs(u32 hash) {
+    if (s_paj_pre) for (int i = 0; i < PAJ_MAX; i++)
+        if (s_paj[i].pre && s_paj[i].state && s_paj[i].kind == 1 && s_paj[i].vs_hash == hash) paj_needed(&s_paj[i]);
+}
+static void paj_want_slot(int slot) {
+    if (s_paj_pre) for (int i = 0; i < PAJ_MAX; i++)
+        if (s_paj[i].pre && s_paj[i].state && s_paj[i].kind == 0 && s_paj[i].j.slot == slot) paj_needed(&s_paj[i]);
+}
 static void paj_free(PsoAsyncJob* a) {
     free(a->hlsl); a->hlsl = NULL;
     a->j.slot = -1;
+    paj_needed(a);
     InterlockedExchange(&a->state, 0);
     InterlockedDecrement(&s_paj_live);
 }
@@ -4409,12 +4503,14 @@ static void paj_submit(PsoAsyncJob* a) {
         return;
     }
     paj_start();
+    const int pre = a->pre;
     InterlockedExchange(&a->state, 1);
     ReleaseSemaphore(s_paj_sem, 1, NULL);
+    if (pre && s_sl_sem) ReleaseSemaphore(s_sl_sem, 1, NULL);
 }
 /* Guest thread. Two steps, so vp_get_vs_impl can fill its slot in between. */
 static void* paj_vs_claim(const char* hlsl, u32 hash) {
-    PsoAsyncJob* a = paj_alloc();
+    PsoAsyncJob* a = paj_alloc(s_sl_vs);
     if (!a) return NULL;
     a->kind = 1; a->vs_hash = hash;
     a->j.slot = -1; a->j.vsb = NULL; a->j.pb = NULL; a->j.pso = NULL;
@@ -4466,7 +4562,7 @@ static void paj_collect(int wait) {
         for (int i = 0; i < PAJ_MAX && s_paj_live; i++) {
             PsoAsyncJob* a = &s_paj[i];
             const LONG st = a->state;
-            if (st == 1 || st == 2) { pending++; continue; }
+            if (st == 1 || st == 2) { pending += !a->pre; continue; }
             if (st != 3) continue;
             if (a->kind == 1) { paj_publish_vs(a); paj_free(a); continue; }
             PsoDeferJob* j = &a->j;
@@ -4493,7 +4589,55 @@ static void paj_collect(int wait) {
     }
     spent += (perf_now() - t0) * 1e3;
 }
+/* PSO_HOLD (default 16): when a scene appears and at least this many shaders are
+ * missing, keep the last picture on screen and compile them on every core, so
+ * the frame is drawn whole. Without it a first run started its races behind a
+ * black screen, the draws being skipped for 4-7 s. For 3 s after a hold, 4
+ * missing ones are enough (the first frames of a scene each bring some more).
+ * Fewer than that stay in the background. The game's clock stands still
+ * meanwhile (not online), or the race runs on behind the held picture. 0 = off. Render thread, before any
+ * draw of the frame is recorded. */
+static DWORD WINAPI paj_helper(LPVOID p) {
+    (void)p; ps3_thread_name("rsx pso hold");
+    for (PsoAsyncJob* a; (a = paj_take(1)) != NULL; ) {
+        paj_run(a);
+        InterlockedExchange(&a->state, 3);
+        SetEvent(s_paj_ev);
+    }
+    return 0;
+}
+extern void ps3_clock_hold(int on);           /* sys_timer.c: the game's clocks stand still */
+int (*rsx_online_active)(void) = NULL;        /* set by the port: others' clocks would run on */
+static void paj_hold(void) {
+    static int min = -1; static ULONGLONG last = 0;
+    if (min < 0) { const char* e = getenv("PSO_HOLD"); min = e ? atoi(e) : 16; if (min < 0) min = 0; }
+    if (!min || s_paj_init != 2 || PAJ_NEED < 4) return;
+    paj_collect(0);
+    const ULONGLONG now = GetTickCount64();
+    const LONG had = PAJ_NEED;
+    if (had < (last && now - last < 3000 && min > 4 ? 4 : min)) return;
+    const double t0 = perf_now();
+    const int clk = !(rsx_online_active && rsx_online_active());
+    if (clk) ps3_clock_hold(1);
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    int nt = (int)si.dwNumberOfProcessors - 1; if (nt > 15) nt = 15; if (nt > had - 1) nt = (int)had - 1;
+    HANDLE th[15]; int n = 0;
+    for (int i = 0; i < nt; i++) { th[n] = CreateThread(NULL, 0, paj_helper, NULL, 0, NULL); if (th[n]) n++; }
+    while (PAJ_NEED > 0 && perf_now() - t0 < 20.0) {
+        PsoAsyncJob* a = paj_take(1);
+        if (a) { paj_run(a); InterlockedExchange(&a->state, 3); }
+        else WaitForSingleObject(s_paj_ev, 5);
+        paj_collect(0);
+    }
+    if (n) WaitForMultipleObjects((DWORD)n, th, TRUE, INFINITE);
+    for (int i = 0; i < n; i++) CloseHandle(th[i]);
+    if (clk) ps3_clock_hold(0);
+    last = GetTickCount64();
+    fprintf(stderr, "[PSOHOLD] f%llu %ld shaders, %d threads, %.0f ms%c",
+            (unsigned long long)s_d3d.frame_count, (long)had, n + 1, (perf_now() - t0) * 1e3, 10);
+}
 static void pso_defer_flush(void) {
+    paj_hold();
     paj_collect(1);
     if (!s_pdj_n) return;
     const double t0 = perf_now();
@@ -4569,7 +4713,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     /* SET_SHADER_PROGRAM low bits = location+1 (same as textures): 1 = LOCAL
      * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP). */
     extern u32 cellGcmResolveLocated(int local, u32 offset);
-    u32 off = cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
+    u32 off = s_sl_ea ? s_sl_ea : cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
     if (off == 0xFFFFFFFFu) return NULL;
 
     /* Content hash: inline constants are patched in place per frame (wave's
@@ -4668,8 +4812,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             VPFPEntry t = s_d3d.vp_fp[i];
             if (!fpdbg_key) t.fp_addr = 0;
             if (fpx_same(&t, &fkey)) {
-                fpuse_alias(fp_addr, uhash, s_d3d.vp_fp[i].sample_units);
+                if (!s_sl_ea) fpuse_alias(fp_addr, uhash, s_d3d.vp_fp[i].sample_units);
                 s_fp_pending = s_fpx_pend[i];
+                if (s_fp_pending && !s_sl_ea) paj_want_slot(i);
                 return s_d3d.vp_fp[i].pso;
             }
         }
@@ -4693,6 +4838,23 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     const uint64_t pso_miss_start = RFT_T0();
     const double _pm0 = perf_now();
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
+    if (!s_sl_ea && sl_recording()) {
+        const u32 po = (cull >> 8) & 0x3Fu;
+        const int hp = po && (int)po <= s_poly_off_n;
+        EnterCriticalSection(&s_sl_cs);
+        fprintf(s_sl_rec, "P %08X %08X %08X %u %08X %X %d %u %X %X %X %.9g %.9g %X %llX %X %X %X ",
+                vs_hash, fp_addr, sl_head(vm_base + off), rsx_fp_program_size(vm_base + off, 65536), uhash,
+                blend, nrt, (u32)rtfmt, ctrl, cmask, cull & ~0x3F00u,
+                hp ? s_poly_off[po - 1].scale : 0.0f, hp ? s_poly_off[po - 1].bias : 0.0f,
+                cube_key, (unsigned long long)zs, shadow_key, srgb, s_at_next);
+        for (int i = 0; i < 16; i++) {
+            const rsx_fp_shadow_desc z = {0}; const rsx_fp_shadow_desc d = shadow && shadow_key ? shadow[i] : z;
+            fprintf(s_sl_rec, "%X%X%X%X", d.enabled & 15, d.func & 15, d.linear & 15, d.unnormalized & 15); }
+        fputc(' ', s_sl_rec);
+        for (int i = 0; i < 16; i++) fprintf(s_sl_rec, "%02X", gamma[i]);
+        fprintf(s_sl_rec, " %X\n", sl_key(vm_base + off)); fflush(s_sl_rec);
+        LeaveCriticalSection(&s_sl_cs);
+    }
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
      * misses on ucode_hash" is. */
@@ -4842,6 +5004,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * colour: a dark screen-aligned rectangle on the sea. Keep shadow, cube,
      * volume and gamma in the literal form. FP_LIT_FULL=0 reverts. */
     if (n <= 0) sep_done = 0;
+    /* Built with its constants as literals, and those are only right at the draw. */
+    if (n <= 0 && s_sl_ea) return NULL;
     { static int lf = -1; if (lf < 0) { const char* e = getenv("FP_LIT_FULL"); lf = (e && e[0] == '0') ? 0 : 1; }
       if (n <= 0 && lf && ((shadow_key && shadow) || cube_hi || vol_mask || gamma_key)) {
           n = rsx_fp_decompile_shadow_color_vol_ex(vm_base + off, 65536, fp_ctrl,
@@ -5243,7 +5407,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
           snprintf(tk, sizeof tk, "rsx_tex[%u]", _u);
           if (strstr(hlsl, tk)) sample_units |= 1u << _u;
       }
-      fpuse_set(fp_addr, uhash, sample_units); }
+      if (!s_sl_ea) fpuse_set(fp_addr, uhash, sample_units); }
     /* GPU_BURN adds a never-taken discard, which turns off early depth and
      * stencil tests, so hidden pixels still pay the burn. When that discard
      * is the only one and the program writes no depth, force early tests
@@ -5261,7 +5425,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
     const uint64_t pso_bytecode_start = pso_miss_start ? ps3_ft_now() : 0;
     const double _pm1 = perf_now();
-    PsoAsyncJob* _aj = s_fpx_on ? paj_alloc() : NULL;   /* PSO_ASYNC: compile on a worker */
+    PsoAsyncJob* _aj = s_fpx_on ? paj_alloc(s_sl_ea != 0) : NULL;   /* PSO_ASYNC: compile on a worker */
     HRESULT hr = S_OK;
     if (!_aj) {
     hr = cached_compile(hlsl, "guest_fp", "ps_5_0", &pb, &e);
@@ -5562,6 +5726,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     return pso;
 }
 
+#include "rsx_shader_warm.h"
+
 /* Upload the guest texture for a VP draw into a per-frame texture slot
  * (re-uploaded every frame: gcm/cube's plasma animates in guest memory).
  * Returns the slot index or -1. Must run while the command list is open,
@@ -5737,6 +5903,8 @@ static const char* const s_repl_vars[] = { "kbm", "xbox", "ps", "switch", "gener
 enum { TREPL_ANY = 5 };
 /* cellPad.c: 0 keyboard/mouse, 1 Xbox/XInput, 2 PlayStation, 3 Switch, 4 generic. */
 extern int cellPad_host_glyph_kind(void);
+extern int cellPad_host_glyph_kind_player(int p);   /* split screen: that player's device */
+static int s_tex_view;      /* pview of the draw whose textures are being resolved (render thread) */
 
 static void tex_repl_dir(char* out, size_t n, const char* sub)
 {
@@ -5823,9 +5991,10 @@ static void tex_repl_load(void)
 /* The variant wanted right now, sampled once per frame. */
 static int tex_repl_variant(void)
 {
-    static u64 at = ~0ull; static int v = 0;
-    if (at != (u64)s_d3d.frame_count) { at = (u64)s_d3d.frame_count; v = cellPad_host_glyph_kind(); }
-    return v;
+    static u64 at[5] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull }; static int v[5];
+    const int k = s_tex_view >= 0 && s_tex_view < 5 ? s_tex_view : 0;
+    if (at[k] != (u64)s_d3d.frame_count) { at[k] = (u64)s_d3d.frame_count; v[k] = k ? cellPad_host_glyph_kind_player(k - 1) : cellPad_host_glyph_kind(); }
+    return v[k];
 }
 
 /* The port's say over a per-device image (src/prompt_glyphs.cpp: button
@@ -5840,12 +6009,12 @@ u32 (*rsx_host_repl_gen)(void) = NULL;
 /* What a per-device texture was uploaded for: the variant and the bindings. */
 static int tex_repl_key(void)
 {
-    static u64 at = ~0ull; static int k = 0;
+    static u64 at = ~0ull; static int g = 0;
     if (at != (u64)s_d3d.frame_count) {
         at = (u64)s_d3d.frame_count;
-        k = tex_repl_variant() | (rsx_host_repl_gen ? (int)((rsx_host_repl_gen() & 0xFFFFFFu) << 4) : 0);
+        g = rsx_host_repl_gen ? (int)((rsx_host_repl_gen() & 0xFFFFFFu) << 4) : 0;
     }
-    return k;
+    return tex_repl_variant() | g;
 }
 
 /* *cand is set when some replacement exists for this w/h/fmt and hash (in any
@@ -6154,7 +6323,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         memo[hi].fmt == fmt && memo[hi].cube == cube) {
         VPTexSlot* c = &s_d3d.vp_tex[ms];
         if (c->res && c->used && c->key == off && c->w == w && c->h == h &&
-            c->fmt == fmt && c->cube == cube) {
+            c->fmt == fmt && c->cube == cube && !(c->rcand && c->rvar != tex_repl_key())) {
             c->last_frame = s_d3d.frame_count;
             return ms;
         }
@@ -6261,7 +6430,10 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         const int i = _k < 0 ? (int)s_tex_hint[_hk] : _k;
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
-            && c->cube == cube) {
+            && c->cube == cube
+            /* Per-device art: each device's version has its own slot, so two players' button
+             * prompts live side by side and changing device uploads nothing again. */
+            && !(c->rcand && c->rvar != tex_repl_key())) {
             s_tex_hint[_hk] = (u16)i;
             c->last_frame = s_d3d.frame_count;
             if (c->used) return i;                /* already bound this frame */
@@ -6366,6 +6538,12 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                                           VP_TEX_SLOTS, off, w, h, fmt, 10);
         return -1;
     }
+    /* A plane of a film picture? See rsx_film_put (cellGcmSys.c). */
+    extern int rsx_film_plane(u32 ea, u32 len); extern const u8* rsx_film_src(int i, u32* seq);
+    extern int rsx_film_torn(int i, const u8* src, u32 seq);
+    extern void rsx_film_log(int i, const u8* src, u32 seq, u32 w, u32 h, u64 frame);
+    const int film_i = (bpp == 1 && !dxt && !cube && nlv == 1 && w >= 256 && h >= 128) ? rsx_film_plane(off, w * h) : -1;
+    u32 film_seq = 0; const u8* film_src = film_i >= 0 ? rsx_film_src(film_i, &film_seq) : NULL;
     /* TEX_SRCDBG=<N>: is the guest memory this slot uploads FROM actually
      * populated? An empty source and a broken sampler both render flat. */
     { static int cap = -1, n = 0;
@@ -6700,8 +6878,11 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
      * semantics and lives in rsx_texture_layout.c, so a second backend gets
      * it by calling this rather than porting the loops again. */
-    rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
+    rsx_texture_decode(mapped, pitch, film_src ? film_src : vm_base + off, w, h, &tl,
                        rsx_texture_argb_is_rgba());
+    if (film_i >= 0 && rsx_film_torn(film_i, film_src, film_seq)) {
+        film_src = rsx_film_src(film_i, &film_seq);
+        rsx_texture_decode(mapped, pitch, film_src, w, h, &tl, rsx_texture_argb_is_rgba()); }
     /* BC3 and BC2 are tested by default: the water-spray sheets are BC2
      * 64x64 (C8446C80 / C8ABB900, scores 0.19 / 0.33) and drew as square
      * tiles while only BC3 was tested. DXTROT_BC2=0 drops BC2; DXTROT_ALL=1
@@ -7066,6 +7247,8 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = TEX_CSUM(vm_base + off, nb); t->stable = 0; t->checked = (u64)s_d3d.frame_count; }
     #undef TEX_CSUM
+    if (film_i >= 0) { if (film_src != vm_base + off) t->csum ^= 1u;   /* guest memory holds another picture: look again next frame */
+        rsx_film_log(film_i, film_src, film_seq, w, h, (u64)s_d3d.frame_count); }
     if (perf_on()) s_tu_tail += perf_now() - _u4;
     return slot;
 }
@@ -7085,20 +7268,305 @@ static int vp_upload_tex_slot_scan(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
  * vp_cb slot. Runs at record time so every draw keeps the constants that
  * were live when the guest issued it. */
 void rsx_host_hud_scale(float* sx, float* sy);   /* below, with the host overlays */
-static volatile LONG s_hud_rframe;   /* frames as recorded, counted in render_frame */
+static volatile LONG s_msh_rframe;   /* frames as recorded, see "HUD placement" below */
 /* Are the 2D draws the race HUD (driving), whose pieces go to the screen edges, or a
  * menu (front end, pause, results), which stays together? One answer per frame, so a
  * screen is never placed half one way and half the other. HUD_MENU_PIN=1: always pin
  * (before GitHub issue 36). */
+volatile unsigned long long rsx_split_view_ms;   /* when the game last set up a split-screen view (src/main.cpp) */
+volatile int rsx_split_view_layout;              /* 2: halves, 4: quarters */
+/* 0: together, 1: each draw to its edge, 2: a split-screen race, by player (ms_hud_place) */
 static int hud_pin_edges(void)
 {
     extern int (*volatile cellPad_host_ui_state)(void);   /* cellPad_ui.h: 0 = driving */
     static int old = -1, pin = 1; static LONG fr = -1;
     if (old < 0) { const char* e = getenv("HUD_MENU_PIN"); old = e && *e == '1'; }
     if (old) return 1;
-    if (fr != s_hud_rframe) { fr = s_hud_rframe; pin = !cellPad_host_ui_state || cellPad_host_ui_state() == 0; }
+    if (fr != s_msh_rframe) { fr = s_msh_rframe; pin = !cellPad_host_ui_state || cellPad_host_ui_state() == 0;
+        if (pin && rsx_split_view_ms && GetTickCount64() - rsx_split_view_ms < 1000) pin = 2; }
     return pin;
 }
+#include "../input/cellPad_ui.h"   /* MS_SPLIT_EXTRAS */
+int rsx_multiscreen_layout(void);   /* rsx_multiscreen.inc, included further down */
+static void ms_menu_expand(void);   /* rsx_multiscreen.inc */
+int rsx_multiscreen_shared(int p);  /* rsx_multiscreen.inc */
+float rsx_multiscreen_aspect(int p);
+/* ---- 2P split screen on several monitors: HUD placement (vp_record_cb) ----
+ * Each player's half (640x720) fills a 16:9 monitor, twice as wide, so each HUD
+ * element is drawn half as wide and pinned to the edge of its half it sits nearer
+ * (or kept centred in the middle), as the HUD is placed on a wide window.
+ * The game builds one element (Lap/Pos with its bar) from several draws, and one
+ * draw can hold several elements, so elements are found per frame over all its HUD
+ * quads: quads that touch are one element. The layout hardly moves from frame to
+ * frame, so each frame is placed with the elements found in the frame before; a
+ * quad that is in none of them is placed on its own. Coordinates: x over the whole
+ * frame, -1..1 (a half-viewport draw maps into its half). */
+enum { MSH_Q = 2048 };
+typedef struct { float x0, x1, y0, y1; int whole; } MsBox;   /* whole: drawn over the whole frame */
+static MsBox s_msh_cur[MSH_Q], s_msh_el[MSH_Q];
+static int s_msh_ncur, s_msh_nel;
+static unsigned long long s_msh_frame = ~0ull;
+/* Frames as recorded (render_frame, on the thread that records the HUD draws).
+ * s_d3d.frame_count moves on the render thread, mid-way through recording the next
+ * frame's HUD, which split one frame's elements in two and pulled a panel apart. */
+/* s_msh_rframe is declared above hud_pin_edges. */
+static SRWLOCK s_msh_lock = SRWLOCK_INIT;
+static void msh_cluster(void)   /* s_msh_cur -> s_msh_el; caller holds the lock */
+{
+    static int par[MSH_Q], bar[MSH_Q];
+    const int n = s_msh_ncur;
+    for (int a = 0; a < n; a++) par[a] = a;
+    /* A banner across a player's half ("WRONG WAY", "Player 1") is an element of its own
+     * with what lies on it: it is near everything else, and joined to it the whole HUD
+     * became one element as wide as the view, which then was not placed at all. */
+    int nb = 0, bq[16];
+    for (int a = 0; a < n && nb < 16; a++) {
+        const MsBox* A = &s_msh_cur[a]; const float w = A->x1 - A->x0;
+        if (!A->whole && w >= 0.75f && w < 1.8f && A->y1 - A->y0 < 0.6f) bq[nb++] = a;
+    }
+    for (int a = 0; a < n && nb; a++) {
+        const MsBox* A = &s_msh_cur[a]; const float mx = 0.5f * (A->x0 + A->x1), my = 0.5f * (A->y0 + A->y1);
+        bar[a] = 0;
+        for (int k = 0; k < nb && !A->whole; k++) { const MsBox* W = &s_msh_cur[bq[k]];
+            if (mx >= W->x0 && mx <= W->x1 && my >= W->y0 && my <= W->y1) { bar[a] = k + 1; break; } }
+    }
+    const float gx = 0.015f, gy = 0.03f;
+    for (int a = 0; a < n; a++) for (int b = a + 1; b < n; b++) {
+        const MsBox* A = &s_msh_cur[a]; const MsBox* B = &s_msh_cur[b];
+        if (nb && bar[a] != bar[b]) continue;
+        if (B->x0 > A->x1 + gx || A->x0 > B->x1 + gx || B->y0 > A->y1 + gy || A->y0 > B->y1 + gy) continue;
+        /* Two players' elements can touch at the divider; only a draw over the whole
+         * frame (a centred prompt) may join across it. */
+        if ((A->x1 <= 0.0f) != (B->x1 <= 0.0f) && !(A->whole && B->whole)) continue;
+        /* Nothing joins a draw across the whole frame (fades) or a line (the dividers,
+         * drawn as four half lines from the centre): the 4-player "Press X to Skip" and
+         * countdown touched the dividers and became one element as big as the frame,
+         * which msh_cut leaves where it is. */
+        if (A->x1 - A->x0 >= 1.8f || A->y1 - A->y0 >= 1.8f || B->x1 - B->x0 >= 1.8f || B->y1 - B->y0 >= 1.8f) continue;
+        if (A->x1 - A->x0 < 0.01f || A->y1 - A->y0 < 0.01f || B->x1 - B->x0 < 0.01f || B->y1 - B->y0 < 0.01f) continue;
+        int ra = a; while (par[ra] != ra) ra = par[ra];
+        int rb = b; while (par[rb] != rb) rb = par[rb];
+        if (ra != rb) { if (ra < rb) par[rb] = ra; else par[ra] = rb; }
+    }
+    int map[MSH_Q]; s_msh_nel = 0;
+    for (int a = 0; a < n; a++) {
+        int r = a; while (par[r] != r) r = par[r];
+        if (r == a) { map[a] = s_msh_nel; s_msh_el[s_msh_nel++] = s_msh_cur[a]; }
+    }
+    for (int a = 0; a < n; a++) {
+        int r = a; while (par[r] != r) r = par[r];
+        MsBox* E = &s_msh_el[map[r]]; const MsBox* Q = &s_msh_cur[a];
+        if (Q->x0 < E->x0) E->x0 = Q->x0; if (Q->x1 > E->x1) E->x1 = Q->x1;
+        if (Q->y0 < E->y0) E->y0 = Q->y0; if (Q->y1 > E->y1) E->y1 = Q->y1;
+    }
+    s_msh_ncur = 0;
+}
+/* Offset (in the half's own -1..1) for an element spanning [mn, mx] of the whole frame. */
+/* half: the half a player's own draw is in (-0.5/0.5), 0 for a draw over the whole frame. An
+ * element of one player's can reach a little past the seam (player 2's "Reset To Track"
+ * starts left of it), which is still that player's. */
+static int msh_pin(float mn, float mx, float tall, float half, float* c, float* off)
+{
+    *c = half != 0.0f ? half : mx <= 0.01f ? -0.5f : mn >= -0.01f ? 0.5f : 2.0f;
+    if (*c == 2.0f) return 0;                                    /* over both halves */
+    const float umn = 2.0f * (mn - *c), umx = 2.0f * (mx - *c);
+    /* A backdrop over the half: as tall as it too, or right across it. A banner that nearly
+     * is (WRONG WAY: -0.96..0.90) keeps its shape like the rest. */
+    if (umn <= -0.9f && umx >= 0.9f && (tall >= 1.8f || (umn <= -0.99f && umx >= 0.99f))) return 0;
+    const float dl = umn + 1.0f, dr = 1.0f - umx;
+    *off = fabsf(dl - dr) < 0.15f ? 0.0f : dl < dr ? -0.5f : 0.5f;
+    return 1;
+}
+/* An element drawn over the whole frame that a divider cuts (the cutscenes' centred
+ * "Press RT to Skip"): moved whole into player 1's part, the same place and size
+ * there, so player 1's monitor shows it as on one screen. Things over nearly the
+ * whole frame (fades, the dividers, backdrops) stay. layout 2: halves, 4: quarters. */
+static int msh_cut(int layout, const MsBox* E)
+{
+    if (E->x1 - E->x0 >= 1.8f || E->y1 - E->y0 >= 1.8f) return 0;
+    if (E->x1 - E->x0 < 0.01f || E->y1 - E->y0 < 0.01f) return 0;   /* a divider */
+    const int cx = E->x0 < -0.01f && E->x1 > 0.01f;
+    const int cy = layout == 4 && E->y0 < -0.01f && E->y1 > 0.01f;
+    return cx || cy;
+}
+/* one > 0: all views share one window wider than the frame (its shape / 2); hy: the
+ * middle of a quarter's viewport in y, 0 for a full-height one. */
+/* The results page in split screen: its title and button bar lie over the whole frame (repeated
+ * in every view, ms_menu_expand), each player's banner in its half. Set when a draw of the
+ * first kind is seen; the banner is then kept together, about the middle of the view. */
+static unsigned long long s_ms_results_at;
+static int ms_results_on(void) { return s_ms_results_at && (unsigned long long)s_msh_rframe - s_ms_results_at < 3; }
+/* Results page: the players' "Race Over, You finished .." banners are drawn over the whole
+ * frame, each in its player's part of it, in the same draws as the title and buttons. A
+ * player's screen shows that player's banner only, in the middle: a draw with banner pieces
+ * gets a copy of its vertices per view, in which the others' pieces are folded to a point.
+ * A banner's art is a picture as large as the frame, moved to its place: that tells whose it is
+ * and how far to move it back. Text goes by the part its middle lies in, and only while the
+ * frame before had two banners or more. */
+typedef struct { float cx[4], cy[4]; int big[4]; } MsBanners;
+static void ms_results_split(D3D12DrawRecord* dr, u8* vb, u32 vst, int layout)
+{
+    const u32 nq = dr->vertex_count / 4, bytes = dr->vertex_count * vst;
+    if (dr->vertex_count % 4 || !nq || nq > MSH_Q) return;
+    static signed char own[MSH_Q];
+    static MsBanners cur, prev; static LONG at = -1;
+    if (at != s_msh_rframe) {
+        if (at + 1 == s_msh_rframe) prev = cur; else memset(&prev, 0, sizeof prev);
+        at = s_msh_rframe; memset(&cur, 0, sizeof cur);
+    }
+    const int split = prev.big[0] + prev.big[1] + prev.big[2] + prev.big[3] >= 2;
+    static int lg = -1; if (lg < 0) lg = getenv("MS_HUD_LOG") ? 1 : 0;
+    int any = 0;
+    for (u32 q = 0; q < nq; q++) {
+        MsBox b = { 1e30f, -1e30f, 1e30f, -1e30f };
+        for (u32 v = q * 4; v < q * 4 + 4; v++) {
+            const float* f = (const float*)(vb + (u64)v * vst);
+            const float w = f[3] != 0.0f ? f[3] : 1.0f, x = f[0] / w, y = f[1] / w;
+            if (x < b.x0) b.x0 = x; if (x > b.x1) b.x1 = x; if (y < b.y0) b.y0 = y; if (y > b.y1) b.y1 = y;
+        }
+        const float xc = 0.5f * (b.x0 + b.x1), yc = 0.5f * (b.y0 + b.y1), bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+        if (lg && at % 60 == 0) fprintf(stderr, "[msres] f=%ld vc=%u q=%u x %.3f..%.3f y %.3f..%.3f split=%d\n", (long)at, dr->vertex_count, q, b.x0, b.x1, b.y0, b.y1, split);
+        own[q] = -1;
+        const int o = (xc > 0.0f) + (layout == 4 && yc < 0.0f ? 2 : 0);
+        if (bw > 1.2f && bh > 1.2f && bw < 2.2f && fabsf(xc) > 0.2f) { cur.big[o] = 1; cur.cx[o] = xc; cur.cy[o] = yc; }
+        else if (yc > 0.68f || yc < -0.68f || bw > 1.2f || bh > 1.2f) continue;   /* the title, the buttons, a fade */
+        if (split) { own[q] = (signed char)o; any = 1; }
+    }
+    const int nv = layout == 4 ? 4 : 2;
+    if (!any || (u64)t_batch->vp_vb_offset + (u64)bytes * (u32)(nv - 1) > VP_VB_BYTES) return;
+    u8* const base = (u8*)s_d3d.vp_vb_mapped + (u64)t_batch->vp_parity * VP_VB_BYTES;
+    for (int p = nv; p-- > 0;) {                                     /* view 0 last, in place */
+        u8* to = vb;
+        dr->mdvb[p] = dr->vb_byte_offset;
+        if (p) { dr->mdvb[p] = t_batch->vp_vb_offset; to = base + t_batch->vp_vb_offset; t_batch->vp_vb_offset += bytes; memcpy(to, vb, bytes); }
+        const float dx = prev.big[p] ? -prev.cx[p] : 0.0f, dy = prev.big[p] ? 0.08f - prev.cy[p] : 0.0f;
+        for (u32 q = 0; q < nq; q++) {
+            if (own[q] < 0) continue;
+            for (u32 v = q * 4; v < q * 4 + 4; v++) {
+                float* f = (float*)(to + (u64)v * vst);
+                const float w = f[3] != 0.0f ? f[3] : 1.0f;
+                if (own[q] == p) { f[0] += dx * w; f[1] += dy * w; }
+                else { f[0] = f[1] = -2.0f * w; }
+            }
+        }
+    }
+    dr->mdup = 1;
+}
+static void ms_hud_place(u8* vb, u32 vst, u32 nv, float hc, int vp_half, int layout, float one, float hy)
+{
+    if (nv % 4 || !nv) return;
+    const u32 nq = nv / 4;
+    AcquireSRWLockExclusive(&s_msh_lock);
+    if (s_msh_frame != (unsigned long long)s_msh_rframe) { s_msh_frame = (unsigned long long)s_msh_rframe; msh_cluster(); }
+    for (u32 q = 0; q < nq; q++) {
+        MsBox b = { 1e30f, -1e30f, 1e30f, -1e30f };
+        for (u32 v = q * 4; v < q * 4 + 4; v++) {
+            const float* p = (const float*)(vb + (u64)v * vst);
+            const float w = p[3] != 0.0f ? p[3] : 1.0f;
+            float x = p[0] / w, y = p[1] / w;
+            if (vp_half) x = hc + x * 0.5f;
+            if (hy != 0.0f) y = hy + y * 0.5f;
+            if (x < b.x0) b.x0 = x; if (x > b.x1) b.x1 = x;
+            if (y < b.y0) b.y0 = y; if (y > b.y1) b.y1 = y;
+        }
+        b.whole = !vp_half;
+        { static int tl = -1; if (tl < 0) tl = getenv("MS_THIN_LOG") ? 300 : 0;   /* dev: thin quads (divider lines) */
+          if (tl > 0 && (b.x1 - b.x0 < 0.02f || b.y1 - b.y0 < 0.02f)) { tl--;
+              fprintf(stderr, "[msthin] f=%llu half=%d hc=%.2f box x %.4f..%.4f y %.4f..%.4f\n", (unsigned long long)s_d3d.frame_count, vp_half, hc, b.x0, b.x1, b.y0, b.y1); } }
+        if (s_msh_ncur < MSH_Q) s_msh_cur[s_msh_ncur++] = b;
+        /* The element from the frame before that holds this quad's centre. */
+        const float mxq = 0.5f * (b.x0 + b.x1), myq = 0.5f * (b.y0 + b.y1);
+        float mn = b.x0, mx = b.x1, ea = 1e30f;
+        MsBox first;
+        const MsBox* el = NULL;      /* the smallest one: a banner or fade can lie over others */
+        for (int e = 0; e < s_msh_nel; e++) {
+            const MsBox* E = &s_msh_el[e];
+            if (E->x1 - E->x0 < 0.01f || E->y1 - E->y0 < 0.01f) continue;   /* a divider line, not a home for text */
+            if (mxq >= E->x0 && mxq <= E->x1 && myq >= E->y0 && myq <= E->y1 &&
+                b.x1 - b.x0 <= E->x1 - E->x0 + 0.02f) {
+                const float ar = (E->x1 - E->x0) * (E->y1 - E->y0);
+                if (ar < ea) { ea = ar; mn = E->x0; mx = E->x1; el = E; } }
+        }
+        /* Its first frame: no element yet, so the text goes with the bar it lies on, drawn
+         * just before it (each letter placed alone was spread across the view for a frame). */
+        if (!el) for (int e = 0; e < s_msh_ncur - 1; e++) {
+            const MsBox* E = &s_msh_cur[e];
+            if (E->whole != b.whole || E->x1 - E->x0 < 0.01f || E->y1 - E->y0 < 0.01f || E->y1 - E->y0 >= 1.8f || E->x1 - E->x0 >= 1.8f) continue;
+            if (mxq >= E->x0 && mxq <= E->x1 && myq >= E->y0 && myq <= E->y1 && b.x1 - b.x0 <= E->x1 - E->x0 &&
+                (!el || (E->x1 - E->x0) * (E->y1 - E->y0) > (first.x1 - first.x0) * (first.y1 - first.y0))) { first = *E; el = &first; mn = E->x0; mx = E->x1; }
+        }
+        /* A divider line (the quad's own box: its centre can fall inside a bigger element,
+         * the countdown's full-frame fade, which would move it into player 1's view)
+         * stays on the seam between the views. */
+        if (!vp_half && ((b.x1 - b.x0 < 0.01f && b.y1 - b.y0 > 0.5f) || (b.y1 - b.y0 < 0.01f && b.x1 - b.x0 > 0.5f))) continue;
+        /* One window: what lies across the middle keeps its shape about the middle. */
+        if (one > 0.0f && !vp_half && mn < -0.01f && mx > 0.01f) {
+            if (mx - mn >= 1.8f) continue;                          /* a fade or backdrop */
+            const float f = 0.5f * (float)s_d3d.width / (float)s_d3d.height / one;
+            for (u32 v = q * 4; v < q * 4 + 4; v++) ((float*)(vb + (u64)v * vst))[0] *= f;
+            continue;
+        }
+        if (one <= 0.0f && !vp_half && msh_cut(layout, el ? el : &b)) {
+            /* Into player 1's part: x -1..1 -> -1..0; with quarters also y -1..1 -> 0..1.
+             * A wide one (4 players' "Press X to Skip", across the middle between the
+             * views) goes to the bottom of player 1's view, off its "Player 1" banner;
+             * a small one (the countdown) stays in the middle. */
+            const MsBox* E = el ? el : &b;
+            const float dy = layout == 4 && E->x1 - E->x0 > 0.5f ? 0.06f - (0.5f + 0.5f * E->y0) : 0.0f;
+            for (u32 v = q * 4; v < q * 4 + 4; v++) {
+                float* p = (float*)(vb + (u64)v * vst);
+                const float w = p[3] != 0.0f ? p[3] : 1.0f;
+                p[0] = (-0.5f + 0.5f * (p[0] / w)) * w;
+                if (layout == 4) p[1] = (0.5f + 0.5f * (p[1] / w) + dy) * w;
+            }
+            continue;
+        }
+        if (layout != 2 && one <= 0.0f) continue;                                  /* quarters are 16:9 already */
+        /* A divider (a line down the middle, drawn during the countdown) stays on the
+         * seam no screen shows; pinned to a half it showed down player 1's view. */
+        { const MsBox* E = el ? el : &b;
+          if ((E->x1 - E->x0 < 0.01f && E->y1 - E->y0 > 0.5f) || (E->y1 - E->y0 < 0.01f && E->x1 - E->x0 > 0.5f)) continue; }
+        float c, off;
+        if (vp_half && one <= 0.0f && ms_results_on()) {
+            if (b.x1 - b.x0 >= 0.98f) continue;                      /* a backdrop over the view */
+            c = hc; off = 0.0f;
+        }
+        else if (!msh_pin(mn, mx, el ? el->y1 - el->y0 : b.y1 - b.y0, vp_half ? hc : 0.0f, &c, &off)) continue;
+        /* The half (8:9 of the frame) fills a monitor of shape S (rsx_multiscreen_aspect):
+         * an element keeps its shape at width x own / S in the half's own x (0.5 on
+         * 16:9). On a screen narrower than the half itself it keeps its width and is
+         * squeezed in height instead, about the edge it sits near or the middle. */
+        const float own = 0.5f * (float)s_d3d.width / (float)(s_d3d.height ? s_d3d.height : 1);
+        const float S = one > 0.0f ? one : rsx_multiscreen_aspect(c > 0.0f ? 1 : 0);
+        float fx = S > 0.0f ? own / S : 0.5f, fy = 1.0f;
+        if (fx > 1.0f) { fy = 1.0f / fx; fx = 1.0f; }
+        const float offs = off * (1.0f - fx) * 2.0f;                 /* toward its edge, as on 16:9 */
+        float ya = 0.0f;
+        if (fy < 1.0f) {
+            float y0 = 1e30f, y1 = -1e30f;
+            for (u32 v = q * 4; v < q * 4 + 4; v++) {
+                const float* p = (const float*)(vb + (u64)v * vst);
+                const float w = p[3] != 0.0f ? p[3] : 1.0f, y = p[1] / w;
+                if (y < y0) y0 = y; if (y > y1) y1 = y;
+            }
+            const float yc = 0.5f * (y0 + y1);
+            ya = yc > 0.33f ? 1.0f : yc < -0.33f ? -1.0f : 0.0f;
+        }
+        for (u32 v = q * 4; v < q * 4 + 4; v++) {
+            float* p = (float*)(vb + (u64)v * vst);
+            const float w = p[3] != 0.0f ? p[3] : 1.0f;
+            float x = p[0] / w;
+            if (vp_half) x = hc + x * 0.5f;                       /* into whole-frame x */
+            const float u = 2.0f * (x - c);                         /* the half's own x */
+            float x2 = c + (fx * u + offs) * 0.5f;
+            if (vp_half) x2 = (x2 - hc) * 2.0f;                     /* back to the draw's own x */
+            p[0] = x2 * w;
+            if (fy < 1.0f) p[1] = (ya + (p[1] / w - ya) * fy) * w;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_msh_lock);
+}
+
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -7153,9 +7621,9 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
           fp_alpha[1] = (wf && ((win >> 12) & 0xFu)) ? wh : 0.0f;
           fp_alpha[2] = (wf && ((win >> 16) & 0xFu)) ? -0.5f : 0.0f;
           /* w: translucent draw (blend on, depth test on, depth write off), the
-           * particles. Their shadow lookups return lit (see fp_shadow_helper).
-           * PART_SHADOW=1 keeps their real shadow term. */
-          { static int ps = -1; if (ps < 0) { const char* e = getenv("PART_SHADOW"); ps = e ? atoi(e) : 0; }
+           * particles. They keep their real shadow term, as on the console (dust
+           * is dark in shade); PART_SHADOW=0 makes it lit (see fp_shadow_helper). */
+          { static int ps = -1; if (ps < 0) { const char* e = getenv("PART_SHADOW"); ps = e ? atoi(e) : 1; }
             /* Particles only: straight-alpha colour source (SRC_ALPHA). Premultiplied
        * ground decal layers (src ONE, key 0x01261185) must keep their shadows,
        * else they show as pale patches (Kanaloa Bay sign). The particles also
@@ -7361,6 +7829,99 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
      * does the same for the host layers. */
     if (dr && dr->rt_off == 0 && dr->rt_w == 0 && dr->blend) {
         float sx, sy; rsx_host_hud_scale(&sx, &sy);
+        if (MS_SPLIT_EXTRAS && dr->vp_w && dr->vp_w * 2 <= s_d3d.width)      /* a draw in one player's view: that player's button prompts */
+            ((D3D12DrawRecord*)dr)->pview = (u8)(1 + (dr->vp_x * 2 >= s_d3d.width ? 1 : 0)
+                                                 + (dr->vp_h * 2 <= s_d3d.height && dr->vp_y * 2 >= s_d3d.height ? 2 : 0));
+        /* Split screen on several monitors, two players (rsx_multiscreen.inc): each
+         * player's half (640x720) fills a 16:9 monitor, twice as wide. A HUD element
+         * wholly inside one half is drawn half as wide, so it keeps its shape on the
+         * monitor, and pinned within its half the same way as above: left of the
+         * half's centre to its left edge, right to its right edge, across stays
+         * centred; one across the whole half (a backdrop) just stretches. Draws over
+         * both halves (pause menu, the divider) are left alone. */
+        const int ms_layout = rsx_multiscreen_layout(), ms_halves = ms_layout == 2;
+        if (ms_layout >= 2) { sx = 1.0f; sy = 1.0f; }
+        if (ms_layout >= 2 && dr->is_vp && (dr->vmask & 1u) && dr->vertex_count && !dr->gpu_vb && s_d3d.vp_vb_mapped) {
+            /* Placed element by element (ms_hud_place): a player's HUD comes in several
+             * draws, and one draw can hold several elements. Vertices are this draw's
+             * own upload copy, not guest memory. */
+            const u32 vst = dr->vstride ? dr->vstride : 256;
+            u8* vb = (u8*)s_d3d.vp_vb_mapped + (u64)t_batch->vp_parity * VP_VB_BYTES + dr->vb_byte_offset;
+            const int vp_half = dr->vp_w * 2 == s_d3d.width && dr->vp_h == s_d3d.height;
+            /* Only draws over the whole frame or (2P) one half: positions in a quarter's
+             * own viewport (4P) are already that player's and 16:9. */
+            const int vp_whole = dr->vp_w == s_d3d.width && dr->vp_h == s_d3d.height;
+            extern int (*volatile cellPad_host_ui_state)(void);   /* cellPad_ui.h: 2 = paused */
+            const int ms_ui = cellPad_host_ui_state ? cellPad_host_ui_state() : 0;
+            if (vp_whole && (ms_ui == 2 || ms_ui == 1)) {
+                /* The pause menu or the results page (1: race over), drawn once over the whole frame: repeated whole in every
+                 * player's view (ms_menu_expand). The divider lines stay on the seam. */
+                float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+                for (u32 v = 0; v < dr->vertex_count; v++) {
+                    const float* p = (const float*)(vb + (u64)v * vst);
+                    const float w = p[3] != 0.0f ? p[3] : 1.0f, x = p[0] / w, y = p[1] / w;
+                    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                }
+                /* The divider: every quad a thin long line (3-4 players: four lines in one draw). */
+                int lines = dr->vertex_count >= 4 && dr->vertex_count % 4 == 0;
+                for (u32 q = 0; lines && q < dr->vertex_count; q += 4) {
+                    float a0 = 1e30f, a1 = -1e30f, b0 = 1e30f, b1 = -1e30f;
+                    for (u32 v = q; v < q + 4; v++) {
+                        const float* p = (const float*)(vb + (u64)v * vst);
+                        const float w = p[3] != 0.0f ? p[3] : 1.0f, x = p[0] / w, y = p[1] / w;
+                        if (x < a0) a0 = x; if (x > a1) a1 = x; if (y < b0) b0 = y; if (y > b1) b1 = y;
+                    }
+                    lines = (a1 - a0 < 0.01f && b1 - b0 > 0.5f) || (b1 - b0 < 0.01f && a1 - a0 > 0.5f);
+                }
+                if (!lines)
+                    ((D3D12DrawRecord*)dr)->mdup = x1 - x0 >= 1.9f && y1 - y0 >= 1.9f ? 2 : dr->vertex_count == 4 && x1 - x0 >= 1.9f ? 5
+                                                  : dr->vertex_count != 4 || x1 - x0 > 1.9f ? 1 : x0 <= -0.97f ? 3 : x1 >= 0.97f ? 4 : 1;
+                ((D3D12DrawRecord*)dr)->mdx0 = x0; ((D3D12DrawRecord*)dr)->mdx1 = x1;
+                if (ms_ui == 1 && dr->mdup) { s_ms_results_at = (unsigned long long)s_msh_rframe; ms_results_split((D3D12DrawRecord*)dr, vb, vst, ms_layout); }
+            }
+            else if (vp_whole || (vp_half && ms_layout == 2))
+                ms_hud_place(vb, vst, dr->vertex_count, vp_half ? (dr->vp_x == 0 ? -0.5f : 0.5f) : 0.0f, vp_half, ms_layout, 0.0f, 0.0f);
+            /* A quarter shown at another shape than its own (16:9): over half a shared
+             * screen (8:9) or on a 16:10 / ultrawide monitor (rsx_multiscreen_aspect).
+             * The camera takes that shape; its flat HUD quads (w = 1) are squeezed to
+             * keep theirs, each about the edge it sits near or the middle. */
+            else if (ms_layout == 4 && dr->vp_w * 2 <= s_d3d.width && dr->vp_h * 2 <= s_d3d.height && dr->vp_h) {
+                const float shown = rsx_multiscreen_aspect((dr->vp_x * 2 >= s_d3d.width ? 1 : 0) + (dr->vp_y * 2 >= s_d3d.height ? 2 : 0));
+                const float own = (float)dr->vp_w / (float)dr->vp_h;
+                const float k = shown > 0.0f ? shown / own : 1.0f;
+                const int ax = k > 1.02f ? 0 : 1;        /* squeeze x (wider screen) or y (narrower) */
+                const float f = ax ? k : 1.0f / k;
+                if (k < 0.98f || k > 1.02f) {
+                    const u32 nv = dr->vertex_count & ~3u;
+                    for (u32 q = 0; q < nv; q += 4) {
+                        float c0 = 1e30f, c1 = -1e30f; int flat = 1;
+                        for (u32 v = q; v < q + 4; v++) {
+                            const float* p = (const float*)(vb + (u64)v * vst);
+                            if (fabsf(p[3] - 1.0f) > 1e-4f) { flat = 0; break; }
+                            if (p[ax] < c0) c0 = p[ax]; if (p[ax] > c1) c1 = p[ax];
+                        }
+                        if (!flat) continue;
+                        const float c = 0.5f * (c0 + c1), a = c > 0.33f ? 1.0f : c < -0.33f ? -1.0f : 0.0f;
+                        for (u32 v = q; v < q + 4; v++) { float* p = (float*)(vb + (u64)v * vst); p[ax] = a + (p[ax] - a) * f; }
+                    }
+                }
+            }
+        }
+        /* Split screen in one window wider than the frame: the same placement, each
+         * player's panels whole and at the edges of their own view. Pinned draw by draw,
+         * "Lap" landed on "Pos". The pause menu is not driving and stays centred. */
+        if (sx < 1.0f && ms_layout < 2 && hud_pin_edges() == 2 && dr->is_vp && (dr->vmask & 1u) &&
+            dr->vertex_count && dr->vertex_count % 4 == 0 && !dr->gpu_vb && s_d3d.vp_vb_mapped) {
+            const int hw = dr->vp_w * 2 == s_d3d.width, hh = dr->vp_h * 2 == s_d3d.height;
+            if ((hw || dr->vp_w == s_d3d.width) && (hh || dr->vp_h == s_d3d.height)) {
+                ms_hud_place((u8*)s_d3d.vp_vb_mapped + (u64)t_batch->vp_parity * VP_VB_BYTES + dr->vb_byte_offset,
+                             dr->vstride ? dr->vstride : 256, dr->vertex_count,
+                             hw ? (dr->vp_x == 0 ? -0.5f : 0.5f) : 0.0f, hw, rsx_split_view_layout,
+                             0.5f * (float)s_d3d.width / (float)s_d3d.height / sx,
+                             hh ? (dr->vp_y == 0 ? 0.5f : -0.5f) : 0.0f);
+                sx = sy = 1.0f;
+            }
+        }
         if (sx < 1.0f || sy < 1.0f) {
             float mn[2] = { 1e30f, 1e30f }, mx[2] = { -1e30f, -1e30f };
             int known = 0;
@@ -7790,14 +8351,126 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
     }
 }
 
+static u32 s_fsub_ep;
 static int off_rt_find(u32 off)
 {
     if (!off) return -1;
+    /* The answer of last time: a slot is checked, "none" holds until the RT set changes
+     * (s_fsub_ep, moved on before and after a slot is filled). */
+    static u64 memo[1024];               /* off, 24 bits of the epoch, slot + 1 */
+    u64* const m = &memo[((off >> 4) * 0x9E3779B1u) >> 22];
+    const u64 v = __atomic_load_n(m, __ATOMIC_RELAXED), key = (u64)off << 32 | (u64)(s_fsub_ep & 0xFFFFFFu) << 8;
+    if ((u32)(v >> 32) == off) {
+        const int i = (int)(v & 0xFF) - 1;
+        if (i >= 0 && s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) { s_d3d.off_rt[i].last_frame = s_d3d.frame_count; return i; }
+        if (v == key) return -1;
+    }
     for (int i = 0; i < MAX_OFF_RTS; i++)
         if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].off == off) {
             s_d3d.off_rt[i].last_frame = s_d3d.frame_count;   /* sampled/bound */
+            __atomic_store_n(m, key | (u64)(i + 1), __ATOMIC_RELAXED);
             return i;
         }
+    __atomic_store_n(m, key, __ATOMIC_RELAXED);
+    return -1;
+}
+
+/* SURFACE_FORMAT antialias (bits 12-15): samples across a pixel. Centered 1
+ * sample is 1; diagonal (2) and both squares (4) are two across. */
+static u32 rsx_aa_x(u32 surface_format)
+{
+    const u32 a = (surface_format >> 12) & 0xFu;
+    return (a >= 3 && a <= 5) ? 2u : 1u;
+}
+
+static u32 dxgi_px_bytes(u32 f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R32G32_FLOAT: return 8;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT: return 4;
+    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_B5G6R5_UNORM: return 2;
+    case DXGI_FORMAT_R8_UNORM: return 1;
+    default: return 0;
+    }
+}
+
+static u32 rtwb_pitch_of(u32 off);
+/* The RT that holds `off` past its start (see s_subcp): its slot, the column
+ * in *x and the row in *y. -1 when none, or when `off` is an RT's start. A
+ * first-row offset always counts (2-player split: player 2's column). A lower
+ * row (4-player split: players 3 and 4) needs the surface's pitch and must be
+ * a quadrant (below). */
+static int off_rt_find_sub_scan(u32 off, u32 tw, u32 th, u32* x, u32* y);
+/* Lookups memoised per batch (s_fsub_ep moves on at each pre-pass, the only place the RT
+ * set changes before the SRV loop): the 4-player race asks ~50k times a frame, mostly
+ * for the same few hundred textures, and the scan was most of the SRV time.
+ * FSUB_CACHE=0 scans every time. */
+static u32 s_fsub_ep = 1;
+static int off_rt_find_sub(u32 off, u32 tw, u32 th, u32* x, u32* y)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("FSUB_CACHE"); en = !(e && e[0] == '0'); }
+    if (!en || !off) return off_rt_find_sub_scan(off, tw, th, x, y);
+    static struct { u32 off, tw, th, ep, x, y; int r; } c[4096];
+    const u32 k = ((off >> 4) * 0x9E3779B1u ^ tw * 0x85EBCA6Bu ^ th * 0xC2B2AE35u) >> 20;
+    if (c[k].ep == s_fsub_ep && c[k].off == off && c[k].tw == tw && c[k].th == th) {
+        if (c[k].r >= 0) { s_d3d.off_rt[c[k].r].last_frame = s_d3d.frame_count; *x = c[k].x; *y = c[k].y; }
+        return c[k].r;
+    }
+    u32 cx = 0, cy = 0;
+    const int r = off_rt_find_sub_scan(off, tw, th, &cx, &cy);
+    c[k].off = off; c[k].tw = tw; c[k].th = th; c[k].ep = s_fsub_ep; c[k].r = r; c[k].x = cx; c[k].y = cy;
+    if (r >= 0) { *x = cx; *y = cy; }
+    return r;
+}
+static int off_rt_find_sub_scan(u32 off, u32 tw, u32 th, u32* x, u32* y)
+{
+    if (!off) return -1;
+    for (int i = 0; i < MAX_OFF_RTS; i++) {
+        const OffRT* r = &s_d3d.off_rt[i];
+        if (!r->res || off <= r->off) continue;
+        const u32 aa = r->aa_x ? r->aa_x : 1u;
+        const u32 bpp = dxgi_px_bytes(r->dxgi) * aa, d = off - r->off;
+        if (!bpp) continue;
+        u32 cx, cy = 0;
+        if (d < r->w * bpp) {
+            if (d % bpp) continue;
+            cx = d / bpp;
+            /* It must fit in the RT. The loading screen's 1024x1024 icon atlas
+             * is uploaded 0x180 past the start of the menu video's 1280x720 RT
+             * (GitHub #27): while that RT was still alive the icon showed a
+             * slice of the old video. */
+            { const u32 pw = (tw + aa - 1) / aa;
+              if (tw && th && (th > r->h || cx + pw > r->w)) {
+                  static int _n = 0; if (PS3_LOG_FIRST(_n, 16))
+                      fprintf(stderr, "[SUBRT] not a region: tex 0x%08X %ux%u at x=%u of rt 0x%08X %ux%u%c",
+                              off, tw, th, cx, r->off, r->w, r->h, 10);
+                  continue; } }
+        } else {
+            const u32 pitch = rtwb_pitch_of(r->off);
+            if (pitch < r->w * bpp) continue;
+            cy = d / pitch; const u32 dx = d % pitch;
+            if (cy >= r->h || dx % bpp || dx / bpp >= r->w) continue;
+            cx = dx / bpp;
+            /* Only a 4-way split quadrant: from the middle row, at the left
+             * edge or the middle column, at least a quarter of the RT across
+             * and down (the game draws each view at 594x334 in a 640x360
+             * quadrant), and inside it. Lookup tables and sprites that merely
+             * lie in the RT's memory range matched a looser test and greyed
+             * every view. */
+            const u32 pw = (tw + aa - 1) / aa;
+            if (!tw || !th || cy * 2 != r->h || (cx != 0 && cx * 2 != r->w) ||
+                pw * 4 < r->w || th * 4 < r->h || cx + pw > r->w || cy + th > r->h) continue;
+        }
+        s_d3d.off_rt[i].last_frame = s_d3d.frame_count;
+        *x = cx; *y = cy;
+        return i;
+    }
     return -1;
 }
 
@@ -7904,6 +8577,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     if (slot >= 0) {
         OffRT* r = &s_d3d.off_rt[slot];
         if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; r->last_frame = s_d3d.frame_count; return slot; }
+        s_fsub_ep++;   /* off_rt_find_sub memo */
         /* The frame in flight still references this resource -- releasing it here
          * is "was deleted prior to closing the command list" (D3D12 message 921),
          * and every draw recorded against it silently lands nowhere while the
@@ -7912,6 +8586,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
         defer_release(r->res); r->res = NULL;   /* dims/format changed */
         if (r->up) { defer_release(r->up); r->up = NULL; }
     } else {
+        s_fsub_ep++;   /* off_rt_find_sub memo: a new RT */
         for (int i = 0; i < MAX_OFF_RTS; i++)
             if (!s_d3d.off_rt[i].res) { slot = i; break; }
         if (slot < 0) {   /* evict the least recently touched entry; `used` is
@@ -7962,6 +8637,11 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
         return -1;
     RTH_LAP(cr);
     r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt;
+    s_fsub_ep++;             /* off_rt_find: there is one at off now */
+    s_rt_wgen[slot]++;   /* a new resource (or surface) in this slot: its s_subcp copy is stale */
+    static int lnew = -1; if (lnew < 0) lnew = getenv("SUBCP_LOG_NEW") ? 1 : 0;
+    if (subcp_log_on() || lnew)
+        fprintf(stderr, "[SUBCP] f=%u NEW slot=%d off=%08X %ux%u tid=%lu%c", s_d3d.frame_count, slot, off, w, h, GetCurrentThreadId(), 10);
     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
     r->used = 1;
     r->last_frame = s_d3d.frame_count;
@@ -8128,6 +8808,60 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
  * are remembered: a real view's resource can be freed and its address reused.
  * SRV_NULL_CACHE=0 disables. (s_srv_null is defined next to SRV_HEAP_SIZE.) */
 
+static void srv_create(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping, int cube)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
+    sv.Format = fmt;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = mapping;
+    /* -1 = every level the resource has (guest textures carry their mip
+     * chain; render targets have one level). A null view needs a real count. */
+    sv.Texture2D.MipLevels = res ? (UINT)-1 : 1;
+    if (cube == 2) {   /* volume: must match the Texture3D declaration */
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        sv.Texture3D.MipLevels = res ? (UINT)-1 : 1;
+        sv.Texture3D.MostDetailedMip = 0;
+        sv.Texture3D.ResourceMinLODClamp = 0.0f;
+    } else if (cube) {   /* must match the TextureCube declaration in the HLSL */
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        sv.TextureCube.MipLevels = res ? (UINT)-1 : 1;
+        sv.TextureCube.MostDetailedMip = 0;
+        sv.TextureCube.ResourceMinLODClamp = 0.0f;
+    }
+    double _cw = perf_on() ? perf_now() : 0.0;
+    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
+    if (perf_on()) { s_perf_srvw += perf_now() - _cw; s_perf_nsrvw++; }
+}
+/* SRV_STAGE (default 1, =0 off): the draws' texture windows move by a draw or two every frame, so
+ * thousands of slots a frame got a view that other slots already held, each made anew by the
+ * driver. Each distinct view is made once in a CPU-only heap and copied from there. Entries carry
+ * the release generation of their resource like s_srvc (needs SRVC_GEN). */
+#define SRV_STG_N 4096u
+static int srv_stage_copy(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping, int cube)
+{
+    static int on = -1;
+    static ID3D12DescriptorHeap* heap; static ID3D12Device* dev; static D3D12_CPU_DESCRIPTOR_HANDLE base;
+    static struct { void* res; u32 fmt, map, cube, gen; } e[SRV_STG_N];
+    if (on < 0) { const char* v = getenv("SRV_STAGE"); on = !(v && v[0] == '0') && srvc_gen_on(); }
+    if (!on) return 0;
+    if (dev != s_d3d.device) {
+        dev = s_d3d.device; heap = NULL; memset(e, 0, sizeof e);
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = SRV_STG_N;
+        if (FAILED(dev->lpVtbl->CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&heap))) { heap = NULL; on = 0; return 0; }
+        heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &base);
+    }
+    const u32 gen = res ? s_srvc_relgen[srvc_bucket(res)] : 0;
+    const u32 k = ((u32)((uintptr_t)res >> 6) * 0x9E3779B1u ^ (u32)fmt * 0x85EBCA6Bu ^ mapping * 0xC2B2AE35u ^ (u32)cube << 20) >> 20;
+    D3D12_CPU_DESCRIPTOR_HANDLE c = base; c.ptr += (u64)k * s_d3d.srv_inc;
+    if (!(e[k].fmt == (u32)fmt && e[k].res == res && e[k].map == mapping && e[k].cube == (u32)cube && e[k].gen == gen)) {
+        srv_create(c, res, fmt, mapping, cube);
+        e[k].res = res; e[k].fmt = (u32)fmt; e[k].map = mapping; e[k].cube = (u32)cube; e[k].gen = gen;
+    }
+    dev->lpVtbl->CopyDescriptorsSimple(dev, 1, h, c, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return 1;
+}
+
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
@@ -8151,30 +8885,11 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
         s_srvc[heap_slot].map = mapping; s_srvc[heap_slot].cube = (u32)cube;
         s_srvc[heap_slot].gen = res ? s_srvc_relgen[srvc_bucket(res)] : 0;
     }
-    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
-    sv.Format = fmt;
-    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    sv.Shader4ComponentMapping = mapping;
-    /* -1 = every level the resource has (guest textures carry their mip
-     * chain; render targets have one level). A null view needs a real count. */
-    sv.Texture2D.MipLevels = res ? (UINT)-1 : 1;
-    if (cube == 2) {   /* volume: must match the Texture3D declaration */
-        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-        sv.Texture3D.MipLevels = res ? (UINT)-1 : 1;
-        sv.Texture3D.MostDetailedMip = 0;
-        sv.Texture3D.ResourceMinLODClamp = 0.0f;
-    } else if (cube) {   /* must match the TextureCube declaration in the HLSL */
-        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-        sv.TextureCube.MipLevels = res ? (UINT)-1 : 1;
-        sv.TextureCube.MostDetailedMip = 0;
-        sv.TextureCube.ResourceMinLODClamp = 0.0f;
-    }
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
-    double _cw = perf_on() ? perf_now() : 0.0;
-    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
-    if (perf_on()) { s_perf_srvw += perf_now() - _cw; s_perf_nsrvw++; }
+    if (heap_slot >= DRAW_SRV_BASE0 && srv_stage_copy(h, res, fmt, mapping, cube)) return;
+    srv_create(h, res, fmt, mapping, cube);
 }
 
 static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
@@ -8327,21 +9042,35 @@ static void off_ds_transition(int i, D3D12_RESOURCE_STATES to)
  * the 1024x2048 surface clip; on the RSX those viewports would overflow the
  * surface (GitHub #15). The size a depth-compare fetch asks for is noted here,
  * and the next frames' depth surface at that offset is made that size. */
-static struct { u32 off, w, h; } s_ds_big[4];
-static void ds_big_note(u32 off, u32 w, u32 h)
+/* The reverse, `exact`: split-screen races sample a smaller shadow map than the
+ * clip (shadowMapScale: 819x1638 with 2 players, 512x1024 with 4, of the
+ * 1024x2048 surface), and their cascade passes draw only into that corner. A
+ * surface kept at the clip size made the normalized lookups land too far (1.25x
+ * and 2x), so shadows showed only where that happened to match, in blocks. Then
+ * the surface is made exactly the sampled size. */
+static struct { u32 off, w, h; int exact; } s_ds_big[4];
+static void ds_big_note_ex(u32 off, u32 w, u32 h, int exact)
 {
-    if (!off || w > 4096 || h > 4096) return;
+    if (!off || w > 4096 || h > 4096 || !w || !h) return;
     int i = 0;
     for (; i < 4 && s_ds_big[i].off && s_ds_big[i].off != off; i++) {}
     if (i == 4) return;
-    if (s_ds_big[i].w != w || s_ds_big[i].h != h)
-        fprintf(stderr, "[dsbig] depth 0x%08X sampled at %ux%u: rendered at that size from now on%c", off, w, h, 10);
-    s_ds_big[i].off = off; s_ds_big[i].w = w; s_ds_big[i].h = h;
+    if (s_ds_big[i].w != w || s_ds_big[i].h != h || s_ds_big[i].exact != exact)
+        fprintf(stderr, "[dsbig] depth 0x%08X sampled at %ux%u: rendered at that size from now on%s%c",
+                off, w, h, exact ? " (not its clip's)" : "", 10);
+    s_ds_big[i].off = off; s_ds_big[i].w = w; s_ds_big[i].h = h; s_ds_big[i].exact = exact;
+}
+static void ds_big_note(u32 off, u32 w, u32 h) { ds_big_note_ex(off, w, h, 0); }
+static int ds_big_exact(u32 off)
+{
+    for (int i = 0; i < 4 && s_ds_big[i].off; i++) if (s_ds_big[i].off == off) return s_ds_big[i].exact;
+    return 0;
 }
 static void ds_big_size(u32 off, u32* w, u32* h)
 {
     for (int i = 0; i < 4 && s_ds_big[i].off; i++)
         if (s_ds_big[i].off == off) {
+            if (s_ds_big[i].exact) { *w = s_ds_big[i].w; *h = s_ds_big[i].h; return; }
             if (s_ds_big[i].w > *w) *w = s_ds_big[i].w;
             if (s_ds_big[i].h > *h) *h = s_ds_big[i].h;
             return;
@@ -8355,9 +9084,9 @@ static int off_ds_get(u32 off, u32 w, u32 h)
     if (i >= 0) {
         OffDS* z = &s_d3d.off_ds[i];
         z->last_frame = s_d3d.frame_count;
-        if (w <= z->w && h <= z->h) return i;
-        if (z->w > w) w = z->w;
-        if (z->h > h) h = z->h;
+        const int exact = ds_big_exact(off);
+        if (exact ? (w == z->w && h == z->h) : (w <= z->w && h <= z->h)) return i;
+        if (!exact) { if (z->w > w) w = z->w; if (z->h > h) h = z->h; }
     } else {
         for (i = 0; i < MAX_OFF_DS && s_d3d.off_ds[i].res; i++) {}
         if (i >= MAX_OFF_DS) {
@@ -8495,6 +9224,7 @@ static int dsconv_init(void)
 static void ds_convert(int i, int rt)
 {
     if (rt < 0 || !dsconv_init()) return;
+    if (rt < MAX_OFF_RTS) s_rt_wgen[rt]++;          /* rewrites the RT: s_subcp copies are stale */
     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
     OffRT* r = &s_d3d.off_rt[rt];
     off_ds_transition(i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -8662,6 +9392,102 @@ static u32 s_last_drawn_off  = 0;
 
 void rsx_d3d12_composite_from_offscreen(u32 raw_off) { s_composite_src = raw_off; }
 
+#include "rsx_multiscreen.inc"
+
+/* Resolution scale changed live (rsx_res_scale2_split: the split-screen pop-up
+ * raising it for the other monitors, or back), or an extra monitor's window was
+ * made at the old scale. Between frames with the GPU idle: the swap chains and
+ * every surface sized by the scale are made again at the new size. The game
+ * redraws its surfaces every frame; a render target is seeded from guest memory
+ * again, as when it was first made. Fragment programs bake the scale in, so
+ * their pipelines are rebuilt (vp_gen; the HLSL differs, so the disk cache keeps
+ * both). */
+static void res_scale_apply(void)
+{
+    if (!s_d3d.swap_chain) return;
+    const unsigned want = rsx_res_scale2_wanted();
+    const int change = want && want != RS2;
+    int misfit = 0;
+    for (int i = 0; i < s_ms.n; i++) if (s_ms.bw[i] != RSZ2(s_d3d.width, change ? want : RS2)) misfit = 1;
+    if (!change && !misfit) return;
+    wait_for_gpu();
+    const unsigned was = RS2;
+    if (change) {
+        rsx_res_scale2_set(want);
+        for (u32 i = 0; i < FRAME_COUNT; i++)
+            if (s_d3d.render_targets[i]) { s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]); s_d3d.render_targets[i] = NULL; }
+        HRESULT hr = s_d3d.swap_chain->lpVtbl->ResizeBuffers(s_d3d.swap_chain, FRAME_COUNT,
+            RSZ(s_d3d.width), RSZ(s_d3d.height), DXGI_FORMAT_UNKNOWN,
+            s_d3d.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        if (FAILED(hr)) {
+            fprintf(stderr, "[resscale] swap chain resize failed (0x%08lX): staying at x%g%c", hr, was * 0.5, 10);
+            rsx_res_scale2_set(was);
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+        s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv);
+        for (u32 i = 0; i < FRAME_COUNT; i++) {
+            s_d3d.swap_chain->lpVtbl->GetBuffer(s_d3d.swap_chain, i, &IID_ID3D12Resource, (void**)&s_d3d.render_targets[i]);
+            s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, s_d3d.render_targets[i], NULL, rtv);
+            rtv.ptr += s_d3d.rtv_descriptor_size;
+        }
+        s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+        if (s_ms.src_w) { s_ms.src_w = RSZ(s_d3d.width); s_ms.src_h = RSZ(s_d3d.height); }   /* the resize showed the whole buffer */
+    }
+    if (RS2 != was) {
+        /* The shared depth buffer (RSZ(2048) square, see the device setup). */
+        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC dd = {0};
+        dd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        dd.Width = RSZ(2048); dd.Height = RSZ(2048); dd.DepthOrArraySize = 1; dd.MipLevels = 1;
+        dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dd.SampleDesc.Count = 1;
+        dd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN; dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE dc = {0}; dc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dc.DepthStencil.Depth = 1.0f;
+        ID3D12Resource* db = NULL;
+        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &dd,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc, &IID_ID3D12Resource, (void**)&db))) {
+            defer_release(s_d3d.depth_buffer);
+            s_d3d.depth_buffer = db;
+            D3D12_DEPTH_STENCIL_VIEW_DESC dv = {0};
+            dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            D3D12_CPU_DESCRIPTOR_HANDLE dh;
+            s_d3d.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.dsv_heap, &dh);
+            s_d3d.device->lpVtbl->CreateDepthStencilView(s_d3d.device, db, &dv, dh);
+        }
+        if (s_screen_copy) { defer_release(s_screen_copy); s_screen_copy = NULL; }
+        for (int i = 0; i < SUBVP_SLOTS; i++) if (s_subvp[i].res) { defer_release(s_subvp[i].res); s_subvp[i].res = NULL; }
+        for (int i = 0; i < MAX_OFF_RTS; i++) {
+            OffRT* r = &s_d3d.off_rt[i];
+            if (r->res) defer_release(r->res);
+            if (r->up) defer_release(r->up);
+            memset(r, 0, sizeof *r);
+            s_rt_wgen[i]++;
+        }
+        for (int i = 0; i < MAX_OFF_DS; i++) {
+            OffDS* z = &s_d3d.off_ds[i];
+            if (z->res) defer_release(z->res);
+            memset(z, 0, sizeof *z);
+            z->conv_rt = -1;
+        }
+        s_fsub_ep++;
+        s_d3d.vp_gen++;                      /* fragment pipelines: rebuilt at the new scale */
+        if (s_ms.tmp) { defer_release(s_ms.tmp); s_ms.tmp_w = RSZ(s_d3d.width); s_ms.tmp = ms_tex(s_ms.tmp_w, RSZ(s_d3d.height / 2)); }
+    }
+    /* Extra monitors' windows: their buffers hold the whole frame at the scale. */
+    for (int i = 0; i < s_ms.n; i++) {
+        if (s_ms.bw[i] == RSZ(s_d3d.width) && s_ms.bh[i] == RSZ(s_d3d.height)) continue;
+        for (u32 b = 0; b < FRAME_COUNT; b++)
+            if (s_ms.buf[i][b]) { s_ms.buf[i][b]->lpVtbl->Release(s_ms.buf[i][b]); s_ms.buf[i][b] = NULL; }
+        if (SUCCEEDED(s_ms.sc[i]->lpVtbl->ResizeBuffers(s_ms.sc[i], FRAME_COUNT, RSZ(s_d3d.width), RSZ(s_d3d.height),
+                                                       DXGI_FORMAT_UNKNOWN, 0))) {
+            s_ms.bw[i] = RSZ(s_d3d.width); s_ms.bh[i] = RSZ(s_d3d.height);
+        }
+        for (u32 b = 0; b < FRAME_COUNT; b++)
+            s_ms.sc[i]->lpVtbl->GetBuffer(s_ms.sc[i], b, &IID_ID3D12Resource, (void**)&s_ms.buf[i][b]);
+        s_ms.xs_w[i] = s_ms.bw[i]; s_ms.xs_h[i] = s_ms.bh[i];   /* the resize showed the whole buffer */
+    }
+    if (RS2 != was) fprintf(stderr, "[resscale] x%g -> x%g: swap chains and surfaces remade%c", was * 0.5, RS2 * 0.5, 10);
+}
+
 static void composite_present(u32 fi)
 {
     u32 want;
@@ -8793,6 +9619,7 @@ static void host_overlay_draw(u32 fi)
     sl.PlacedFootprint.Footprint.Depth    = 1;
     sl.PlacedFootprint.Footprint.RowPitch = pitch;
     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dl, (bw - w) / 2, (bh - h) / 2, 0, &sl, NULL);
+    s_ms_overlay = 1;   /* multiscreen: player 1's window shows the whole frame */
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
     s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
@@ -8814,9 +9641,13 @@ typedef struct rsx_host_layer {
 } rsx_host_layer;
 int  (*volatile rsx_host_layers)(unsigned bw, unsigned bh, rsx_host_layer* out, int max) = NULL;
 void (*volatile rsx_host_layers_release)(void) = NULL;
+/* A second, independent provider (the trophy pop-up, src/trophy_popup.cpp): its
+ * layers go after the first one's, in the slots left. */
+int  (*volatile rsx_host_layers_extra)(unsigned bw, unsigned bh, rsx_host_layer* out, int max) = NULL;
+void (*volatile rsx_host_layers_extra_release)(void) = NULL;
 
 #define HL_MAX 4
-#define HL_SRV_BASE 49   /* SRV heap slots 49..52: free between DS_SRV_BASE + 2*MAX_OFF_DS and DRAW_SRV_BASE0 */
+#define HL_SRV_BASE (DS_SRV_BASE + 2 * MAX_OFF_DS)   /* 4 slots between the depth SRVs and DRAW_SRV_BASE0 */
 static ID3D12RootSignature* s_hl_rs;
 static ID3D12PipelineState* s_hl_pso;
 static struct { ID3D12Resource* tex; int w, h; unsigned gen; int have;
@@ -8912,12 +9743,19 @@ static float hud_place(float p, float d, float full, float s)
 
 static void host_layers_draw(u32 fi)
 {
-    if (!rsx_host_layers || !s_present_this_frame) return;
+    int  (*const hl_a)(unsigned, unsigned, rsx_host_layer*, int) = rsx_host_layers;
+    int  (*const hl_b)(unsigned, unsigned, rsx_host_layer*, int) = rsx_host_layers_extra;
+    void (*const hl_ra)(void) = rsx_host_layers_release;
+    void (*const hl_rb)(void) = rsx_host_layers_extra_release;
+    if ((!hl_a && !hl_b) || !s_present_this_frame) return;
+    #define HL_RELEASE() do { if (hl_a && hl_ra) hl_ra(); if (hl_b && hl_rb) hl_rb(); } while (0)
     const u32 bw = RSZ(s_d3d.width), bh = RSZ(s_d3d.height);
     rsx_host_layer L[HL_MAX];
-    const int n = rsx_host_layers(bw, bh, L, HL_MAX);
-    if (n <= 0) { if (rsx_host_layers_release) rsx_host_layers_release(); return; }
-    if (!hl_init()) { if (rsx_host_layers_release) rsx_host_layers_release(); return; }
+    int n = hl_a ? hl_a(bw, bh, L, HL_MAX) : 0;
+    if (n < 0) n = 0;
+    if (hl_b && n < HL_MAX) { const int m = hl_b(bw, bh, L + n, HL_MAX - n); if (m > 0) n += m; }
+    if (n <= 0) { HL_RELEASE(); return; }
+    if (!hl_init()) { HL_RELEASE(); return; }
     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
     const u32 k = (s_nw_on ? s_ring_k : s_d3d.frame_index) % 8u;
     int ok[HL_MAX] = {0};
@@ -8974,7 +9812,8 @@ static void host_layers_draw(u32 fi)
         }
         ok[i] = 1;
     }
-    if (rsx_host_layers_release) rsx_host_layers_release();
+    HL_RELEASE();
+    #undef HL_RELEASE
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
     s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv);
@@ -9001,10 +9840,20 @@ static void host_layers_draw(u32 fi)
          * of centre to the left edge, wholly right to the right edge, across
          * the middle (the mod menu) stays centred. */
         float sx, sy; rsx_host_hud_scale(&sx, &sy);
+        /* Split screen on several monitors: this window shows only player 1's part of
+         * the frame, stretched to fill it. Lay the layer out as for a whole frame and
+         * fit that into player 1's part, so it is whole and in shape on the screen. */
+        float rx = 0.0f, ry = 0.0f, rw = (float)bw, rh = (float)bh;
+        if (s_ms.on && ms_shown() > 1 && !s_ms_overlay) {
+            u32 x, y, w, h; ms_region(ms_shown(), 0, &x, &y, &w, &h);
+            rx = (float)RSZ(x); ry = (float)RSZ(y); rw = (float)RSZ(w); rh = (float)RSZ(h);
+            sx = sy = 1.0f;
+        }
+        const float fx = rw / (float)bw, fy = rh / (float)bh;
         const float cy = bh * 0.5f;   /* up and down: kept together in the middle, like the HUD */
-        const float c[6] = { hud_place((float)L[i].x, (float)L[i].dw, (float)bw, sx),
-                             cy + ((float)L[i].y - cy) * sy,
-                             (float)L[i].dw * sx, (float)L[i].dh * sy, (float)bw, (float)bh };
+        const float c[6] = { rx + hud_place((float)L[i].x, (float)L[i].dw, (float)bw, sx) * fx,
+                             ry + (cy + ((float)L[i].y - cy) * sy) * fy,
+                             (float)L[i].dw * sx * fx, (float)L[i].dh * sy * fy, (float)bw, (float)bh };
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 6, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
     }
@@ -9111,6 +9960,13 @@ static float rtwb_h2f(u16 h)
  * The DMA says which memory the guest sees it in: 0xFEED0001 is main memory,
  * where a target the CPU reads back (the race exposure probe) lives -- CPU
  * reads of RSX local memory are slow, so games put those in main. */
+/* The guest pitch last recorded for the surface at `off`, 0 = unknown. */
+static u32 rtwb_pitch_of(u32 off)
+{
+    for (u32 i = 0; i < s_rtwb_n; i++) if (s_rtwb_off[i] == off) return s_rtwb_pitch[i];
+    return 0;
+}
+
 static void rtwb_note_pitch(u32 off, u32 pitch, u32 loc)
 {
     /* Called for every recorded draw; the table fills to 64 surfaces, so a
@@ -9404,7 +10260,7 @@ static void d3d12_report(void* ud, u32 op, u32 a, u32 b)
     u32 rt_w = 0, rt_h = 0, mrt[3] = {0, 0, 0};
     u32 rt = current_rt_off(&rt_w, &rt_h, mrt);
     D3D12DrawRecord* dr = &t_batch->draws[t_batch->draw_count++];
-    memset(dr, 0, sizeof(*dr));
+    memset(dr, 0, sizeof(*dr)); dr->tex = s_tex_none.t;
     dr->is_vp = 1; dr->is_clear = 1; dr->gpu_vb = 0; dr->tex_slot = -1;
     dr->rt_off = rt; memcpy(dr->rt_mrt, mrt, sizeof(mrt));
     rec_zeta(dr);
@@ -9786,8 +10642,10 @@ static void render_frame_impl(void)
      * size here, before any draw's SRV window points at them. */
     const double _ea2 = perf_on() ? perf_now() : 0.0;
     s_rth_n = 0;
+    s_fsub_ep++;   /* off_rt_find_sub memo: the RT set may change below */
     for (int _i = 0; _i < MAX_OFF_RTS; _i++) s_d3d.off_rt[_i].used = 0;
     tlw_reset();
+    ms_menu_expand();
     for (u32 _d = 0; _d < t_batch->draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &t_batch->draws[_d];
         if (dr->is_vp && dr->rt_off) {
@@ -9797,11 +10655,14 @@ static void render_frame_impl(void)
              * frame (10-25 ms each, Ultra shadows ran at 37 fps). */
             u32 cw = dr->rt_w, ch = dr->rt_h;
             if (dr->no_color && cw && ch) ds_big_size(dr->rt_off, &cw, &ch);
-            off_rt_get(dr->rt_off, cw, ch, dr->rt_fmt);
+            const int k = off_rt_get(dr->rt_off, cw, ch, dr->rt_fmt);
+            if (k >= 0) s_d3d.off_rt[k].aa_x = rsx_aa_x(dr->rt_fmt);
         }
         for (int _m = 0; _m < 3; _m++)
-            if (dr->is_vp && dr->rt_mrt[_m])
-                off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);
+            if (dr->is_vp && dr->rt_mrt[_m]) {
+                const int k = off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);
+                if (k >= 0) s_d3d.off_rt[k].aa_x = rsx_aa_x(dr->rt_fmt);
+            }
         /* Only records that test/write depth or stencil (or clear it) get an
          * OffDS slot.  Blit/mip passes bind a zeta offset with depth off; they
          * used to fill all MAX_OFF_DS slots before the main scene depth, which
@@ -9813,18 +10674,41 @@ static void render_frame_impl(void)
           if (dr->is_vp && dr->zeta_off && (dr->rt_off || dr->no_color) && (alls || uses_ds))
           { u32 zw = dr->rt_w, zh = dr->rt_h;
             if (zw && zh) ds_big_size(dr->zeta_off, &zw, &zh);
-            off_ds_get(dr->zeta_off, zw, zh); } }
+            const int k = off_ds_get(dr->zeta_off, zw, zh);
+            if (k >= 0) { s_d3d.off_ds[k].aa_x = rsx_aa_x(dr->rt_fmt);
+                          s_d3d.off_ds[k].clip_w = dr->rt_w; s_d3d.off_ds[k].clip_h = dr->rt_h; } } }
         for (int _u = 0; _u < NTEX; _u++) dr->tex_ds[_u] = dr->tex_shz[_u] = -1;   /* set below for draws */
     }
     const double _ea3 = perf_on() ? perf_now() : 0.0;
+    /* EARLY_MEMO=1: the colour copy of a depth surface is the same call for
+     * every draw that samples it (the shadow map: most race draws), so once
+     * made this frame it is skipped. off_ds sizes do not change in this loop,
+     * and an entry used this frame is never evicted by a later off_rt_get. */
+    static int early_memo = -1;
+    if (early_memo < 0) { const char* e = getenv("EARLY_MEMO"); early_memo = !(e && e[0] == '0'); }
+    u32 _emd[8]; int _emn = 0;
+    const DrawTex* _enone = NULL;        /* last state seen that reads no depth surface */
     for (u32 _d = 0; _d < t_batch->draw_count && _d < MAX_DRAWS; _d++) {
         const D3D12DrawRecord* dr = &t_batch->draws[_d];
-        for (int _u = 0; _u < NTEX && dr->is_vp && !dr->is_clear; _u++) {
+        if (!dr->is_vp || dr->is_clear || (early_memo && dr->tex == _enone)) continue;
+        int _any = 0;
+        for (int _u = 0; _u < NTEX; _u++) {
+            if (early_memo && dr->tex[_u].set) {
+                const u32 _r = dr->tex[_u].raw; int _f = 0;
+                for (int _k = 0; _k < _emn; _k++) if (_emd[_k] == _r) { _f = 1; break; }
+                if (_f) continue;
+            }
             const int ds = dr->tex[_u].set ? off_ds_find(dr->tex[_u].raw) : -1;
-            if (ds < 0 || tex_last_write_is_depth(_d, dr->tex[_u].raw) == 0) continue;
+            if (ds < 0) continue;
+            _any = 1;
+            if (tex_last_write_is_depth(_d, dr->tex[_u].raw) == 0) continue;
             s_d3d.off_ds[ds].last_frame = s_d3d.frame_count;
-            off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u);
+            { const int k = off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u);
+              /* the colour copy is read as the depth is: at its sample grid */
+              if (k >= 0) s_d3d.off_rt[k].aa_x = s_d3d.off_ds[ds].aa_x; }
+            if (early_memo && _emn < 8) _emd[_emn++] = dr->tex[_u].raw;
         }
+        if (!_any) _enone = dr->tex;
     }
 
     /* Per-frame VP textures + guest-FP pipelines: for each VP draw, upload the
@@ -9842,6 +10726,7 @@ static void render_frame_impl(void)
     static int srv_reuse = -1;
     if (srv_reuse < 0) { const char* e = getenv("SRV_REUSE"); srv_reuse = e ? atoi(e) : 1; }
     u32 _rp = ~0u;   /* last draw that went through the SRV fill */
+    s_fsub_ep++;     /* off_rt_find_sub memo: RT formats and AA settled above */
     static int srv_wide = -1;
     if (srv_wide < 0) { const char* e = getenv("SRV_REUSE_WIDE"); srv_wide = e ? atoi(e) : 0; }
     enum { SRVW_TAB = 512 };
@@ -9849,6 +10734,8 @@ static void render_frame_impl(void)
     static u32 _tep = 0;                 /* target-run epoch; never reset, so stale entries miss */
     u32 _trt = ~0u, _tz = ~0u, _tm0 = ~0u, _tm1 = ~0u, _tm2 = ~0u, _tnc = ~0u;
     _tep++;
+    sl_warm_render(t_batch->draw_count);
+    paj_hold();     /* the frame's vertex shaders: a draw without one never asks for its pixel shader */
     s_pso_defer = pso_par_on();
     for (u32 _d = 0; _d < t_batch->draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &t_batch->draws[_d];
@@ -9956,7 +10843,7 @@ static void render_frame_impl(void)
          * resolves to cannot have changed since the candidate. */
         u32 _wh = 0, _cand = ~0u;
         if (srv_wide && srv_reuse) {
-            u32 h = dr->fp_addr * 0x9E3779B1u ^ srv_used;
+            u32 h = dr->fp_addr * 0x9E3779B1u ^ srv_used ^ ((u32)dr->pview << 28);
             for (int _u = 0; _u < NTEX; _u++)
                 if (srv_used & (1u << _u)) h = (h ^ dr->tex[_u].raw ^ (dr->tex[_u].fmt << 24)) * 0x01000193u;
             _wh = h;
@@ -9971,8 +10858,8 @@ static void render_frame_impl(void)
             if (P->fp_addr == dr->fp_addr && P->srv_used == srv_used && P->rt_off == dr->rt_off &&
                 P->rt_mrt[0] == dr->rt_mrt[0] && P->rt_mrt[1] == dr->rt_mrt[1] &&
                 P->rt_mrt[2] == dr->rt_mrt[2] && P->zeta_off == dr->zeta_off &&
-                P->no_color == dr->no_color &&
-                memcmp(P->tex, dr->tex, sizeof dr->tex) == 0) {
+                P->no_color == dr->no_color && P->pview == dr->pview &&
+                (P->tex == dr->tex || memcmp(P->tex, dr->tex, sizeof s_tex_none.t) == 0)) {
                 /* P's own writes would change what a unit resolves to
                  * (depth-vs-colour history, self sampling): no reuse then. */
                 _reuse = 1;
@@ -9987,6 +10874,10 @@ static void render_frame_impl(void)
                     memcpy(dr->tex_ds, P->tex_ds, sizeof dr->tex_ds);
                     memcpy(dr->tex_shz, P->tex_shz, sizeof dr->tex_shz);
                     dr->self_cp = P->self_cp;
+                    dr->sub_cp = P->sub_cp;
+                    memcpy(dr->sub_rt, P->sub_rt, sizeof dr->sub_rt);
+                    memcpy(dr->sub_x, P->sub_x, sizeof dr->sub_x);
+                    memcpy(dr->sub_y, P->sub_y, sizeof dr->sub_y);
                     dr->srv_win = P->srv_win;
                     s_perf_nreuse++;
                     if (_tk) s_perf_nwide++;
@@ -10000,6 +10891,7 @@ static void render_frame_impl(void)
         _rp = _d;
         if (!_reuse) {
         const u32 vol_mask = dr_vol_mask(dr);
+        dr->sub_cp = 0;
         for (int _u = 0; _u < NTEX; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * NTEX + (u32)_u;
             dr->tex_rt[_u] = -1;
@@ -10024,9 +10916,20 @@ static void render_frame_impl(void)
              * the FP does the comparison (dr_shadow). */
             if (_shk && _u < 16 && _shd[_u].enabled == 1) {
                 const int zds = off_ds_find(dr->tex[_u].raw);
-                if (zds >= 0 && (dr->tex[_u].w > s_d3d.off_ds[zds].w || dr->tex[_u].h > s_d3d.off_ds[zds].h) &&
-                    dr->tex[_u].w == 2 * s_d3d.off_ds[zds].w && dr->tex[_u].h == 2 * s_d3d.off_ds[zds].h)
-                    ds_big_note(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h);
+                /* The shadow atlas (twice as tall as wide) sampled at another size than its
+                 * surface clip: see s_ds_big. Against the clip, not the surface as it is now,
+                 * so going from one player count to another follows. DS_SMALL=0: only the
+                 * larger ones (Ultra shadows). */
+                if (zds >= 0) {
+                    static int en = -1; if (en < 0) { const char* e = getenv("DS_SMALL"); en = !(e && e[0] == '0'); }
+                    const u32 tw = dr->tex[_u].w, th = dr->tex[_u].h;
+                    const u32 zcw = s_d3d.off_ds[zds].clip_w, zch = s_d3d.off_ds[zds].clip_h;
+                    if (zcw && tw == 2 * zcw && th == 2 * zch) ds_big_note(dr->tex[_u].raw, tw, th);
+                    else if (en && zcw && zch == 2 * zcw && th == 2 * tw && tw >= 64) {
+                        if (tw != zcw) ds_big_note_ex(dr->tex[_u].raw, tw, th, 1);
+                        else if (ds_big_exact(dr->tex[_u].raw)) ds_big_note(dr->tex[_u].raw, tw, th);
+                    }
+                }
                 { static int sl = -1; static u32 seen[64]; static int ns = 0;
                   if (sl < 0) { const char* e = getenv("SHADOWLOG"); sl = e ? atoi(e) : 0; }
                   int known = 0;
@@ -10074,6 +10977,51 @@ static void render_frame_impl(void)
                     continue;
                 }
             }
+            /* A region of an RT, from a column in (s_subcp). SUB_RT=0 off. */
+            { static int en = -1;
+              if (en < 0) { const char* e = getenv("SUB_RT"); en = !(e && e[0] == '0'); }
+              u32 sx = 0, sy = 0;
+              double _x1 = perf_on() ? perf_now() : 0.0;
+              /* Never a DXT texture: RSX cannot render into one (#27). */
+              const u32 _sf = dr->tex[_u].fmt & 0x9F;
+              const int sk = (en && dr->tex[_u].set && (_sf < 0x86 || _sf > 0x88) &&
+                              off_rt_find(dr->tex[_u].raw) < 0)
+                           ? off_rt_find_sub(dr->tex[_u].raw, dr->tex[_u].w, dr->tex[_u].h, &sx, &sy) : -1;
+              if (perf_on()) s_perf_x[1] += perf_now() - _x1;
+              if (sk >= 0) {
+                  OffRT* r = &s_d3d.off_rt[sk];
+                  if (s_subcp[sk].res && (s_subcp[sk].w != r->w || s_subcp[sk].h != r->h ||
+                                          s_subcp[sk].dxgi != r->dxgi)) {
+                      defer_release_obj(s_subcp[sk].res); s_subcp[sk].res = NULL;
+                  }
+                  if (!s_subcp[sk].res) {
+                      D3D12_RESOURCE_DESC rd; r->res->lpVtbl->GetDesc(r->res, &rd);
+                      rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                      D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                      if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+                              D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                              &IID_ID3D12Resource, (void**)&s_subcp[sk].res))) s_subcp[sk].res = NULL;
+                      else {
+                          s_subcp[sk].w = r->w; s_subcp[sk].h = r->h; s_subcp[sk].dxgi = r->dxgi;
+                          s_subcp[sk].st = D3D12_RESOURCE_STATE_COPY_DEST;
+                          s_subcp[sk].kv = 0;
+                          fprintf(stderr, "[SUBRT] region copy for rt slot %d off=0x%08X %ux%u from x=%u (fp=0x%X unit %d)%c",
+                                  sk, r->off, r->w, r->h, sx, dr->fp_addr, _u, 10);
+                      }
+                  }
+                  if (s_subcp[sk].res) {
+                      srv_write(wslot, s_subcp[sk].res, (DXGI_FORMAT)r->dxgi,
+                                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                      dr->sub_cp |= 1u << _u; dr->sub_rt[_u] = (s8)sk; dr->sub_x[_u] = (u16)sx; dr->sub_y[_u] = (u16)sy;
+                      /* A depth buffer read from a column in (player 2's depth):
+                       * refresh its colour copy first, as for a whole one. */
+                      { const int zd = off_ds_find(r->off);
+                        if (zd >= 0 && tex_last_write_is_depth(_d, r->off) != 0) {
+                            dr->tex_ds[_u] = zd; dr->tex_rt[_u] = sk;
+                        } }
+                      continue;
+                  }
+              } }
             /* Display-sized sampler source -> the rendered frame. Not for
              * single-channel B8 (0x81): a 1280x720 B8 is a video luma plane
              * (MotorStorm's Bink intro), never a frame buffer. */
@@ -10204,9 +11152,11 @@ static void render_frame_impl(void)
                                                    dr->tex[0].off, dr->tex[0].w, dr->tex[0].h, (unsigned)s_d3d.frame_count);
                             FILE* f_ = fopen(fn_, "wb");
                             if (f_) { fwrite(vm_base + dr->tex[0].off, 1, (size_t)dr->tex[0].w * dr->tex[0].h / ((dr->tex[0].fmt & 0x9F) == 0x86 ? 2u : 1u), f_);   /* DXT level 0 */ fclose(f_); } } } } }
+                    s_tex_view = dr->pview;
                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
                                                 dr->tex[_u].h, dr->tex[_u].fmt,
                                                 _cube, dr->tex[_u].mips);
+                    s_tex_view = 0;
                     if (perf_on()) { s_perf_tex += perf_now() - _tt; s_perf_ntex++;
                         s_perf_texbytes += (u64)dr->tex[_u].w * dr->tex[_u].h * 4u; }
                     /* Both forms of the offset are in hand here; the filters
@@ -10615,7 +11565,14 @@ static void render_frame_impl(void)
                  * WATER_FORCECONV=0 restores the gen check for these fps. */
                 static int force_wat = -1;
                 if (force_wat < 0) { const char* e = getenv("WATER_FORCECONV"); force_wat = e ? atoi(e) : 1; }
+                /* Motion-blur velocity fp 0x0074CE81 reads scene depth once per
+                 * player. In split-screen player 1's read a stale depth-1.0 copy:
+                 * zero velocity, then the blur buffer differed per half.
+                 * MBLUR_FORCECONV=0 restores the gen check for it. */
+                static int force_mb = -1;
+                if (force_mb < 0) { const char* e = getenv("MBLUR_FORCECONV"); force_mb = e ? atoi(e) : 1; }
                 const int force_this = (force_dec == 1 && dr->fp_addr == 0x022C20C1u) ||
+                    (force_mb == 1 && dr->fp_addr == 0x0074CE81u) ||
                     (force_wat == 1 && (dr->fp_addr == 0x07200641u || dr->fp_addr == 0x070B0701u));
                 for (int _u = 0; _u < NTEX; _u++) {
                     const int ds = dr->tex_ds[_u];
@@ -10696,6 +11653,11 @@ static void render_frame_impl(void)
                 int wantm[3];
                 for (int _m = 0; _m < 3; _m++)
                     wantm[_m] = (dr->rt_mrt[_m] && !dr->no_color) ? off_rt_find(dr->rt_mrt[_m]) : -1;
+                if (want >= 0 && want < MAX_OFF_RTS) s_rt_wgen[want]++;
+                for (int _m = 0; _m < 3; _m++) if (wantm[_m] >= 0 && wantm[_m] < MAX_OFF_RTS) s_rt_wgen[wantm[_m]]++;
+                if (subcp_log_on() && want >= 0 && s_subcp[want].res)
+                    fprintf(stderr, "[SUBCP] f=%u d=%d WRITE rt=%d off=%08X gen=%u fp=%08X clr=%d%c", s_d3d.frame_count, d, want,
+                            dr->rt_off, s_rt_wgen[want], dr->fp_addr, dr->is_clear, 10);
                 /* The draw's own depth surface, or the shared buffer for a pass
                  * without one (and for display targets, as before). */
                 const int wantz = (dr->zeta_off && (want >= 0 || dr->no_color))
@@ -10887,13 +11849,21 @@ static void render_frame_impl(void)
                              * "torn paper" shapes. Other partial clears are
                              * done whole and logged. */
                             const int _part = dr->sc_x > 0 || dr->sc_y > 0 || x1 < zw || y1 < zh;
-                            const int _atlas = (zw == 1024 && zh == 2048) || (zw == 2048 && zh == 4096);   /* 4096: Ultra shadows */
+                            /* 4096: Ultra shadows. Exact: a split-screen atlas (s_ds_big), its
+                             * two square cascades each cleared under its own scissor. */
+                            const int _atlas = (zw == 1024 && zh == 2048) || (zw == 2048 && zh == 4096) ||
+                                               (zh == 2 * zw && ds_big_exact(dr->zeta_off));
+
                             if (_part && !_atlas) {
                                 static int _lo = 0; if (PS3_LOG_FIRST(_lo, 24))
                                     fprintf(stderr, "[CLEARSC] full clear z=0x%08X %ux%u (scissor %u,%u..%u,%u)%c",
                                             dr->zeta_off, zw, zh, dr->sc_x, dr->sc_y, x1, y1, 10);
                             }
-                            if (_part && _atlas && dr->sc_x == 0 && x1 == zw && y1 > dr->sc_y) {
+                            /* Any band or square of the atlas: 2-player races draw two 818x818
+                             * cascades in its corner (shadowMapScale 0.8), each cleared under
+                             * its own scissor; clearing the second one whole wiped the near one,
+                             * so only far hills kept shadows. */
+                            if (_part && _atlas && x1 > dr->sc_x && y1 > dr->sc_y) {
                                 _cr.left = (LONG)RSZ(dr->sc_x); _cr.top = (LONG)RSZ(dr->sc_y);
                                 _cr.right = (LONG)RSZ(x1); _cr.bottom = (LONG)RSZ(y1);
                                 _nr = 1;
@@ -11133,6 +12103,71 @@ static void render_frame_impl(void)
                         s_selfcp[rt].st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                     }
                 }
+                /* Region of an RT (s_subcp): copy it to the left edge now. */
+                for (int _u = 0; dr->sub_cp && _u < NTEX && _u < 32; _u++) {
+                    if (!(dr->sub_cp & (1u << _u))) continue;
+                    const int rt = dr->sub_rt[_u];
+                    if (rt < 0 || !s_subcp[rt].res || !s_d3d.off_rt[rt].res) continue;
+                    /* Only the region the draw reads: its declared size (AA samples -> pixels)
+                     * plus a pixel for filtering, from the copy's top-left (RT_UV_SCALE maps the
+                     * texture onto that much of it). Copying to the RT's far edge moved up to the
+                     * whole 2x target ~900 times a 4-player frame. SUBCP_TRIM=0 copies it all. */
+                    static int trim = -1;
+                    if (trim < 0) { const char* e = getenv("SUBCP_TRIM"); trim = !(e && e[0] == '0'); }
+                    const u32 _aa = s_d3d.off_rt[rt].aa_x == 2 ? 2u : 1u;
+                    const u32 need_w = trim ? (dr->tex[_u].w + _aa - 1) / _aa + 1 : 0xFFFFu;
+                    const u32 need_h = trim ? dr->tex[_u].h + 1 : 0xFFFFu;
+                    { static int en = -1;
+                      if (en < 0) { const char* e = getenv("SUBCP_CACHE"); en = !(e && e[0] == '0'); }
+                      static unsigned long long nocache = ~0ull;   /* SUBCP_NOCACHE=<hex slot mask> (debug) */
+                      if (nocache == ~0ull) { const char* e = getenv("SUBCP_NOCACHE"); nocache = e ? strtoull(e, NULL, 16) : 0; }
+                      const int hit = en && !((nocache >> rt) & 1ull) && s_subcp[rt].kv && s_subcp[rt].kx == dr->sub_x[_u] && s_subcp[rt].ky == dr->sub_y[_u] &&
+                          s_subcp[rt].kgen == s_rt_wgen[rt] && s_subcp[rt].kframe == s_d3d.frame_count &&
+                          s_subcp[rt].kw >= need_w && s_subcp[rt].kh >= need_h &&
+                          s_subcp[rt].st == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                      if (subcp_log_on())
+                          fprintf(stderr, "[SUBCP] f=%u d=%d %s rt=%d u=%d x=%u y=%u need=%ux%u gen=%u fp=%08X dst=%08X%c", s_d3d.frame_count, d,
+                                  hit ? "HIT " : "COPY", rt, _u, dr->sub_x[_u], dr->sub_y[_u], need_w, need_h, s_rt_wgen[rt],
+                                  dr->fp_addr, dr->rt_off, 10);
+                      if (hit) continue;
+                      s_subcp[rt].kv = 1; s_subcp[rt].kx = dr->sub_x[_u]; s_subcp[rt].ky = dr->sub_y[_u];
+                      s_subcp[rt].kgen = s_rt_wgen[rt]; s_subcp[rt].kframe = s_d3d.frame_count;
+                      s_subcp[rt].kw = need_w; s_subcp[rt].kh = need_h;
+                      /* This draw also renders into the RT it reads a region of
+                       * (split screen's post passes do): the copy holds the RT
+                       * from before the draw, so it must not serve later draws.
+                       * (Reusing it blacked out player 2's world and player 1's
+                       * shadows.) */
+                      if (rt == want || rt == wantm[0] || rt == wantm[1] || rt == wantm[2]) s_subcp[rt].kv = 0; }
+                    const D3D12_RESOURCE_STATES back = s_d3d.off_rt[rt].st;
+                    D3D12_RESOURCE_BARRIER b = {0};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource   = s_subcp[rt].res;
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    if (s_subcp[rt].st != D3D12_RESOURCE_STATE_COPY_DEST) {
+                        b.Transition.StateBefore = s_subcp[rt].st;
+                        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+                        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
+                    }
+                    off_rt_transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    D3D12_RESOURCE_DESC rd; s_d3d.off_rt[rt].res->lpVtbl->GetDesc(s_d3d.off_rt[rt].res, &rd);
+                    const u32 ks = RTS(rt);   /* halves */
+                    D3D12_TEXTURE_COPY_LOCATION dl = {0}, sl = {0};
+                    dl.pResource = s_subcp[rt].res; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    sl.pResource = s_d3d.off_rt[rt].res; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    D3D12_BOX box = { (UINT)RSZ2(dr->sub_x[_u], ks), (UINT)RSZ2(dr->sub_y[_u], ks), 0, (UINT)rd.Width, rd.Height, 1 };
+                    if (box.left + RSZ2(need_w, ks) < box.right) box.right = box.left + RSZ2(need_w, ks);
+                    if (box.top + RSZ2(need_h, ks) < box.bottom) box.bottom = box.top + RSZ2(need_h, ks);
+                    if (box.left < box.right && box.top < box.bottom) {
+                        s_cnt_cp++; s_cnt_cpk[2]++;
+                        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dl, 0, 0, 0, &sl, &box);
+                    }
+                    off_rt_transition(rt, back);
+                    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    b.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
+                    s_subcp[rt].st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
                 gh.ptr += (u64)(DRAW_SRV_BASE + dr->srv_win * NTEX) * s_d3d.srv_inc;
                 if (!dedup || gh.ptr != last_srv_gh) {
@@ -11142,8 +12177,13 @@ static void render_frame_impl(void)
                 if (s_d3d.samp_heap) {
                     D3D12_GPU_DESCRIPTOR_HANDLE sb;
                     s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &sb);
+                    DrawTexState* const ts_ = (DrawTexState*)dr->tex;
+                    if (ts_->samp_ep != s_fpm_epoch) {
+                        for (int _u = 0; _u < NTEX; _u++) ts_->samp[_u] = (s16)vp_sampler(dr, _u);
+                        ts_->samp_ep = s_fpm_epoch;
+                    }
                     for (int _u = 0; _u < NTEX; _u++) {
-                        const int si = vp_sampler(dr, _u);
+                        const int si = ts_->samp[_u];
                         if (si == samp_bound[_u]) continue;
                         samp_bound[_u] = si;
                         D3D12_GPU_DESCRIPTOR_HANDLE sh = sb;
@@ -11166,13 +12206,18 @@ static void render_frame_impl(void)
                     static int hi = -1;
                     if (hi < 0) { const char* e = getenv("RT_UV_SCALE_HI"); hi = e ? atoi(e) : 1; }
                     for (int _u = 0; _u < (hi ? 8 : 4); _u++) {
-                        const int rt = dr->tex_rt[_u];
+                        const int rt = (dr->sub_cp >> _u & 1u) ? dr->sub_rt[_u] : dr->tex_rt[_u];
                         if (rt < 0 || !dr->tex[_u].set || !dr->tex[_u].w || !dr->tex[_u].h) continue;
                         if (_u >= 4 && (dr_cube_mask(dr) >> _u & 1u)) continue;
                         const OffRT* r = &s_d3d.off_rt[rt];
                         if (!r->w || !r->h) continue;
                         u32 gw = dr->tex[_u].w, gh = dr->tex[_u].h;
-                        if (gw > r->w && gw <= 2 * r->w) gw = (gw + 1) / 2;
+                        /* An antialiased target is read at its sample grid: a
+                         * split-screen half of a 2x one is declared 1280 wide
+                         * and holds 640 pixels. The size test below covers the
+                         * full-screen case (2470 in 1280) without it. */
+                        if (r->aa_x == 2) gw = (gw + 1) / 2;
+                        else if (gw > r->w && gw <= 2 * r->w) gw = (gw + 1) / 2;
                         if (gh > r->h && gh <= 2 * r->h) gh = (gh + 1) / 2;
                         if (gw >= r->w && gh >= r->h) continue;
                         float cx = gw < r->w ? (float)gw / (float)r->w : 1.0f;
@@ -11451,7 +12496,7 @@ static void render_frame_impl(void)
     t_batch->vp_ib_offset = 0;
     for (u32 _i = 0; _i < t_batch->draw_count && _i < MAX_DRAWS; _i++) t_batch->draws[_i].indexed = 0;
     if (!t_is_worker) s_ix_run_valid = 0;
-    t_batch->draw_count = 0;
+    t_batch->draw_count = 0; t_batch->tex_n = 0;
     t_batch->vp_parity ^= 1;  /* next frame's records go to the other half */
 
     /* Debug: RTT_SAVERT=<hex raw offset>[:frame] copies that offscreen RT
@@ -11554,6 +12599,7 @@ skip_dump_consider: ;
     composite_present(fi);
     host_overlay_draw(fi);
     host_layers_draw(fi);
+    ms_frame_copy(s_d3d.cmd_list, fi);   /* split screen on several monitors */
     int dumping = (s_d3d.dump_frames_left > 0 && s_d3d.readback_buf
                    && s_d3d.dump_skip_left == 0);
     { static int mind2 = -1;
@@ -11809,11 +12855,13 @@ skip_dump_consider: ;
     if (t_is_worker ? t_batch->present : s_present_this_frame) {
         s_perf_npresent++; DB_STAGE(5);
         const uint64_t _ftp = RFT_T0();
+        ms_pace();   /* split screen: steady 30 fps (MS_FPS_CAP) */
         if (!d3d12_vsync_off())
             s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
         else
             s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
                                               s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        ms_present();
         RFT_END(PS3_FT_GPU_WAIT, 1, _ftp);
     }
     /* Report the first frame the device is gone: after a removal every D3D
@@ -11964,9 +13012,17 @@ static void pv_flush_pending(void);
 static void render_frame(void)
 {
     pv_flush_pending();
-    if (s_present_this_frame) InterlockedIncrement(&s_hud_rframe);
-    if (!s_db_thread) { render_frame_impl(); return; }
+    if (s_present_this_frame) InterlockedIncrement(&s_msh_rframe);
+    /* After a presented frame, before the next one is recorded. */
+    static int after_present = 1;
+    if (!s_db_thread) {
+        if (after_present) res_scale_apply();
+        after_present = s_present_this_frame;
+        render_frame_impl(); return;
+    }
     db_wait_idle();
+    if (after_present) res_scale_apply();
+    after_present = s_present_this_frame;
     if (InterlockedExchange(&s_db_title_new, 0) && s_d3d.hwnd)
         SetWindowTextA(s_d3d.hwnd, (const char*)s_db_title);
     DrawBatch* cur = s_rec_batch;
@@ -11975,7 +13031,7 @@ static void render_frame(void)
     cur->present = s_present_this_frame;
     cur->composite_src = s_composite_src; s_composite_src = 0;
     /* nxt was reset by its own job; the drain records into the other parity. */
-    nxt->draw_count = 0;
+    nxt->draw_count = 0; nxt->tex_n = 0;
     nxt->vb_offset = nxt->vp_vb_offset = nxt->vp_ib_offset = 0;
     nxt->gf_vbyte = nxt->gf_jobs = nxt->gf_verts = nxt->gf_stage = 0;
     nxt->vp_parity = cur->vp_parity ^ 1;
@@ -12124,7 +13180,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
     if (rt != 0 || !(flags & 0xF0u)) {
         if (t_batch->draw_count < MAX_DRAWS) {
             D3D12DrawRecord* dr = &t_batch->draws[t_batch->draw_count++];
-            memset(dr, 0, sizeof(*dr));
+            memset(dr, 0, sizeof(*dr)); dr->tex = s_tex_none.t;
             dr->is_vp = 1; dr->is_clear = 1; dr->gpu_vb = 0; dr->tex_slot = -1;
             dr->rt_off = rt; memcpy(dr->rt_mrt, mrt, sizeof(mrt));
             rec_zeta(dr);
@@ -12237,7 +13293,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
     s_dbg_clears_since_present++;
     for (u32 _i = 0; _i < t_batch->draw_count && _i < MAX_DRAWS; _i++) t_batch->draws[_i].indexed = 0;
     s_ix_run_valid = 0;
-    t_batch->draw_count   = 0;
+    t_batch->draw_count   = 0; t_batch->tex_n = 0;
     t_batch->vb_offset    = 0;
     t_batch->vp_vb_offset = 0;
     t_batch->gf_vbyte = t_batch->gf_jobs = t_batch->gf_verts = t_batch->gf_stage = 0;
@@ -13974,11 +15030,121 @@ static int hud_cpu_draw(const rsx_state* st)
 {
     static unsigned long long fr = ~0ull; static int on = 0;
     if (fr != s_d3d.frame_count) { fr = s_d3d.frame_count;
-        float sx, sy; rsx_host_hud_scale(&sx, &sy); on = sx < 1.0f || sy < 1.0f; }
+        float sx, sy; rsx_host_hud_scale(&sx, &sy); on = sx < 1.0f || sy < 1.0f || rsx_multiscreen_layout() >= 2; }
     if (!on || !st || !st->blend_enable) return 0;
     u32 w = 0; return current_rt_off(&w, NULL, NULL) == 0 && w == 0;
 }
 static inline int gf_mode(const rsx_state* st) { return gf_on() && !vpar_mode(st) && !hud_cpu_draw(st); }
+
+/* IX_RANGE (default 1, =0 off, =2 check against a plain assembly):
+ * 16-bit strips and lists drawn with GPU fetch use the game's own indices. The call's whole
+ * index range is decoded, so a vertex's slot is index - lowest index: one min/max pass and
+ * one shuffle pass instead of a stamp lookup per corner. Sparse calls take the old path.
+ * Zero-area strip triangles stay in the list (the GPU drops them). */
+static u32 s_rg_lo, s_rg_hi, s_rg_base;      /* range decoded last in this run, and its first slot */
+static long long s_rg_n[8];                  /* calls, range verts, sparse, compared, bad, spare, cycles old/new */
+static int ixr_mode(void)
+{
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("IX_RANGE"); m = e && *e ? atoi(e) : 1; }
+    return m;
+}
+static inline __m128i ixr_ld(const u8* p) { return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p), _mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14)); }
+/* lowest and highest of n indices; returns 1 if the restart value (rv < 0: none) is among them */
+static int ixr_minmax(const u8* p, u32 n, int rv, u32* mn, u32* mx)
+{
+    u32 lo = 0xFFFF, hi = 0, k = 0; int hit = 0;
+    if (n >= 8) {
+        __m128i a = _mm_set1_epi16(-1), b = _mm_setzero_si128(), h = b; const __m128i r = _mm_set1_epi16((short)rv), on = _mm_set1_epi16(rv >= 0 ? -1 : 0);
+        for (;;) {
+            const __m128i v = ixr_ld(p + (size_t)k * 2), e = _mm_and_si128(_mm_cmpeq_epi16(v, r), on);
+            h = _mm_or_si128(h, e); a = _mm_min_epu16(a, _mm_or_si128(v, e)); b = _mm_max_epu16(b, _mm_andnot_si128(e, v));
+            if (k + 8 == n) break;
+            k = k + 16 <= n ? k + 8 : n - 8;
+        }
+        hit = _mm_movemask_epi8(h) != 0;
+        lo = (u32)_mm_extract_epi16(_mm_minpos_epu16(a), 0);
+        hi = 0xFFFFu - (u32)_mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(b, _mm_set1_epi16(-1))), 0);
+    } else for (; k < n; k++) { const u32 v = ix_ld16(p, k); if ((int)v == rv) { hit = 1; continue; } if (v < lo) lo = v; if (v > hi) hi = v; }
+    *mn = lo; *mx = hi;
+    return hit;
+}
+/* Gives [mn, mx] slots in the current run: pre = {n, nnew, first new, last new}, *delta = slot - index. */
+static int ixr_place(const rsx_state* state, u32 mn, u32 mx, u32 pre[4], u32* delta)
+{
+    const u32 n = s_ix_nverts; u32 lo = s_rg_lo, hi = s_rg_hi, base = s_rg_base, from;
+    if (hi > lo && mn >= lo && mx < hi) from = mx + 1;                                      /* all there */
+    else if (hi > lo && mn >= lo && mn <= hi && base + (hi - lo) == n) { from = hi; hi = mx + 1; }   /* longer upwards */
+    else { from = lo = mn; hi = mx + 1; base = n; }
+    const u32 nnew = mx + 1 - from;
+    if (nnew && !ixg_room(state, nnew)) return 0;
+    if (nnew) {
+        u32* gi = (u32*)s_d3d.gf_gi_m + (u64)t_batch->vp_parity * GF_GI_MAX + t_batch->gf_verts;
+        __m128i v = _mm_add_epi32(_mm_set1_epi32((int)from), _mm_setr_epi32(0, 1, 2, 3)); u32 j = 0;
+        for (; j + 4 <= nnew; j += 4) { _mm_storeu_si128((__m128i*)(gi + j), v); v = _mm_add_epi32(v, _mm_set1_epi32(4)); }
+        for (; j < nnew; j++) gi[j] = from + j;
+    }
+    s_rg_lo = lo; s_rg_hi = hi; s_rg_base = base;
+    pre[0] = n + nnew; pre[1] = nnew; pre[2] = from; pre[3] = mx;
+    *delta = base - lo;
+    return 1;
+}
+static inline int ixr_dense(u32 mn, u32 mx, u32 count)
+{
+    if (mx >= mn && mx - mn <= count + (count >> 1) + 16) return 1;
+    s_rg_n[2]++; return 0;
+}
+/* the triangles of one strip piece [a, b), those ending at k >= from */
+static u32 ixr_strip(const u8* p, u32 a, u32 b, u32 from, u32 delta, u32* out)
+{
+    u32 k = a + 2 > from ? a + 2 : from, m = 0; const __m128i d = _mm_set1_epi32((int)delta);
+#define IXR_ONE do { const u32 x = ix_ld16(p, k - 2) + delta, y = ix_ld16(p, k - 1) + delta, z = ix_ld16(p, k) + delta; \
+        out[m] = x; if ((k - a) & 1) { out[m + 1] = z; out[m + 2] = y; } else { out[m + 1] = y; out[m + 2] = z; } m += 3; k++; } while (0)
+    if (k < b && ((k - a) & 1)) IXR_ONE;
+    for (; k + 6 <= b; k += 4) {        /* i0..i5: 012 132 234 354 */
+        const __m128i v = _mm_loadu_si128((const __m128i*)(p + (size_t)(k - 2) * 2));
+        _mm_storeu_si128((__m128i*)(out + m),     _mm_add_epi32(d, _mm_shuffle_epi8(v, _mm_setr_epi8(1,0,-1,-1, 3,2,-1,-1, 5,4,-1,-1, 3,2,-1,-1))));
+        _mm_storeu_si128((__m128i*)(out + m + 4), _mm_add_epi32(d, _mm_shuffle_epi8(v, _mm_setr_epi8(7,6,-1,-1, 5,4,-1,-1, 5,4,-1,-1, 7,6,-1,-1))));
+        _mm_storeu_si128((__m128i*)(out + m + 8), _mm_add_epi32(d, _mm_shuffle_epi8(v, _mm_setr_epi8(9,8,-1,-1, 7,6,-1,-1, 11,10,-1,-1, 9,8,-1,-1))));
+        m += 12;
+    }
+    while (k < b) IXR_ONE;
+#undef IXR_ONE
+    return m;
+}
+/* first restart value in [k, b), or b */
+static u32 ixr_next(const u8* p, u32 k, u32 b, u32 rv)
+{
+    const __m128i r = _mm_set1_epi16((short)(u16)((rv >> 8) | (rv << 8)));
+    for (; k + 8 <= b; k += 8) { const int h = _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(p + (size_t)k * 2)), r)); if (h) return k + ((u32)__builtin_ctz((unsigned)h) >> 1); }
+    for (; k < b; k++) if (ix_ld16(p, k) == rv) return k;
+    return b;
+}
+static void ixr_note(int bad, u32 count)
+{
+    s_rg_n[3]++; if (bad) { s_rg_n[4]++; static int q; if (q++ < 10) fprintf(stderr, "[ix-range] DIFFERENT %d, %u indices\n", bad, count); }
+}
+/* IX_RANGE=2: the written list against a plain assembly from the guest indices */
+static void ixr_check_strip(const u8* p, u32 seg, u32 first, u32 end, int restart, u32 rv, const u32* ib, u32 m, u32 delta)
+{
+    u32 o = 0; int bad = 0;
+    for (u32 k = first; k < end; k++) {
+        const u32 c = ix_ld16(p, k); if (restart && c == rv) { seg = k + 1; continue; }
+        if (k < seg + 2) continue;
+        const u32 a = ix_ld16(p, k - 2), b = ix_ld16(p, k - 1), odd = (k - seg) & 1;
+        if (o + 3 > m || ib[o] - delta != a || ib[o + 1] - delta != (odd ? c : b) || ib[o + 2] - delta != (odd ? b : c)) { bad = 1; break; }
+        if (ib[o] >= s_ix_nverts || ib[o + 1] >= s_ix_nverts || ib[o + 2] >= s_ix_nverts) { bad = 2; break; }
+        o += 3;
+    }
+    if (!bad && o != m) bad = 3;
+    ixr_note(bad, end - first);
+}
+static void ixr_stat(u32 nnew)
+{
+    s_rg_n[1] += nnew;
+    if ((++s_rg_n[0] & 0x3FFFF) == 0)
+        fprintf(stderr, "[ix-range] %lld calls, %lld vertices, sparse %lld, compared %lld, %lld different\n", s_rg_n[0], s_rg_n[1], s_rg_n[2], s_rg_n[3], s_rg_n[4]);
+}
 
 /* May this batch extend the indexed run of the previous record? Mirrors the
  * list path's merge test, plus the run's own buffers lining up. */
@@ -14014,7 +15180,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     if (!cont) {
         if (++s_ix_gen == 0) { memset(s_ix_ent, 0, (1u << 20) * sizeof(IxEnt)); s_ix_gen = 1; }
         s_ix_vbyte  = t_batch->vp_vb_offset; s_ix_vstride = vp_stride_for(state);
-        s_ix_nverts = 0;
+        s_ix_nverts = 0; s_rg_lo = s_rg_hi = 0;
         s_ix_gpu = gf_mode(state); if (s_ix_gpu) s_ix_vbyte = t_batch->gf_vbyte;
     }
     VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + t_batch->vp_parity * VP_VB_BYTES + s_ix_vbyte);
@@ -14024,6 +15190,22 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
     u32 rv;
     const int restart = restart_index_on(state, &rv);   /* a restart takes the list path */
+    if (s_ix_gpu && sixteen && ixr_mode()) {
+        const u8* const p = ip + (u64)first * 2; u32 mn, mx, pre[4], d;
+        if (!ixr_minmax(p, count, restart ? (int)rv : -1, &mn, &mx) && ixr_dense(mn, mx, count) && ixr_place(state, mn, mx, pre, &d)) {
+            u32 k = 0; const __m128i dv = _mm_set1_epi32((int)d);
+            for (; k + 8 <= count; k += 8) {
+                const __m128i v = ixr_ld(p + (size_t)k * 2);
+                _mm_storeu_si128((__m128i*)(ib + k), _mm_add_epi32(dv, _mm_cvtepu16_epi32(v)));
+                _mm_storeu_si128((__m128i*)(ib + k + 4), _mm_add_epi32(dv, _mm_cvtepu16_epi32(_mm_srli_si128(v, 8))));
+            }
+            for (; k < count; k++) ib[k] = ix_ld16(p, k) + d;
+            if (!ix_gpu_call(state, first, count, ip, 1, 0, 0, ib, NULL, count, pre)) return 0;
+            if (ixr_mode() == 2) { int bad = 0; for (k = 0; k < count; k++) if (ib[k] - d != ix_ld16(p, k) || ib[k] >= s_ix_nverts) bad = 1; ixr_note(bad, count); }
+            ixr_stat(pre[1]);
+            return count;
+        }
+    }
     if (s_ix_gpu) return ix_gpu_call(state, first, count, ip, sixteen, restart, rv, ib, NULL, 0, NULL);
     s_gfc[7]++;
     const int par = vpar_mode(state);
@@ -14539,7 +15721,7 @@ static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int 
     if (!cont) {
         if (++s_ix_gen == 0) { memset(s_ix_ent, 0, (1u << 20) * sizeof(IxEnt)); s_ix_gen = 1; }
         s_ix_vbyte  = t_batch->vp_vb_offset; s_ix_vstride = vp_stride_for(state);
-        s_ix_nverts = 0;
+        s_ix_nverts = 0; s_rg_lo = s_rg_hi = 0;
         s_ix_gpu = gf_mode(state); if (s_ix_gpu) s_ix_vbyte = t_batch->gf_vbyte;
     }
     static int s_strip_fuse = -1;
@@ -14558,6 +15740,28 @@ static int upload_strip_vp_ix(const rsx_state* state, u32 first, u32 count, int 
 #define FS_RES(V, S) do { if ((S) == ~0u) { const u32 _v = (V);                 if (_v >= (1u << 20)) { ixg_abort(3); return 0; }                 IxEnt* const _e = &ent[_v];                 if (_e->stamp != gen) { _e->stamp = gen; _e->slot = (S) = n++;                     if (_v < minix) minix = _v; if (_v > maxix) maxix = _v; gi[nnew++] = _v; }                 else (S) = _e->slot; } } while (0)
 #define FS_STRIP(LD, RST, FAN) do {             u32 pm2 = (first >= seg + 2) ? LD(gip, first - 2) : 0;             u32 pm1 = (first >= seg + 1) ? LD(gip, first - 1) : 0;             u32 fa  = (first > seg) ? LD(gip, seg) : 0;             u32 s2 = ~0u, s1 = ~0u, sf = ~0u;             for (u32 k = first; k < gend; k++) {                 const u32 cur = LD(gip, k); u32 sc = ~0u;                 if (RST && cur == rv) { seg = k + 1; continue; }                 if (FAN && k == seg) { fa = cur; sf = ~0u; }                 if (k >= seg + 2) {                     if (FAN) {                         if (fa != pm1 && pm1 != cur && fa != cur) {                             FS_RES(fa, sf); FS_RES(pm1, s1); FS_RES(cur, sc);                             gib[m] = sf; gib[m + 1] = s1; gib[m + 2] = sc; m += 3; }                     } else if (pm2 != pm1 && pm1 != cur && pm2 != cur) {                         if ((k - seg) & 1) { FS_RES(pm2, s2); FS_RES(cur, sc); FS_RES(pm1, s1);                             gib[m] = s2; gib[m + 1] = sc; gib[m + 2] = s1; }                         else { FS_RES(pm2, s2); FS_RES(pm1, s1); FS_RES(cur, sc);                             gib[m] = s2; gib[m + 1] = s1; gib[m + 2] = sc; }                         m += 3;                     }                 }                 pm2 = pm1; pm1 = cur; s2 = s1; s1 = sc;             } } while (0)
 #define FS_STRIP_W(LD) do {             if (restart) { if (fan) FS_STRIP(LD, 1, 1); else FS_STRIP(LD, 1, 0); }             else         { if (fan) FS_STRIP(LD, 0, 1); else FS_STRIP(LD, 0, 0); } } while (0)
+        if (!fan && g16 && ixr_mode()) {
+            const u32 from = first >= seg + 2 ? first - 2 : seg; u32 mn, mx, pre[4], d;
+            const int cuts = ixr_minmax(gip + (u64)from * 2, gend - from, restart ? (int)rv : -1, &mn, &mx);
+            if (ixr_dense(mn, mx, count) && ixr_place(state, mn, mx, pre, &d)) {
+                const u32 seg0 = seg;
+                if (!cuts) m = ixr_strip(gip, seg, gend, first, d, gib);
+                else for (u32 a = first;;) {
+                    const u32 b = ixr_next(gip, a, gend, rv);
+                    m += ixr_strip(gip, seg, b, a, d, gib + m);
+                    if (b == gend) break;
+                    seg = a = b + 1;
+                }
+                if (m) { if (!ix_gpu_call(state, first, count, gip, 1, 0, 0, gib, NULL, m, pre)) return 0; }
+                else { s_rg_lo = s_rg_hi = 0; s_ix_run_valid = 1; }     /* nothing drawn: the vertices were not queued */
+                if (ixr_mode() == 2) ixr_check_strip(gip, seg0, first, gend, restart, rv, gib, m, d);
+                ixr_stat(m ? pre[1] : 0);
+                s_sc_fan = fan; s_sc_epoch = state->begin_epoch; s_sc_end = gend; s_sc_seg = seg;
+                s_sc_ioff = state->index_array_offset;
+                *emitted = m;
+                return 1;
+            }
+        }
         /* IX_CACHE (off by default, =1 on; measured 12-09: 97% hits, no fps gain): a strip/fan draw that starts a fresh run
          * (no continuation, no carried strip state) assembles to a result that
          * depends only on its own index bytes. Keep that result across frames
@@ -14788,21 +15992,52 @@ static void vb_flush_if_full(u32 count)
     s_bb_keep = 1;
 }
 
-/* REC_TEX_MEMCPY=1: copy a draw's 16 texture units from cur_texs with one
- * memcpy instead of 14 field stores per unit (the two structs share a layout;
- * asserted below). Runs once per recorded draw on the command thread. */
-static int rec_tex_memcpy(void)
+/* The draw's texture units: the state the draw before it used, unless a bind changed one since
+ * (most draws in a row share all 16 units, 900 bytes that every pass had to read per draw). */
+static void rec_tex_state(D3D12DrawRecord* dr)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("REC_TEX_MEMCPY"); on = e ? atoi(e) : 0; }
-    return on;
+    _Static_assert(sizeof s_tex_none.t == sizeof s_d3d.cur_texs, "tex layout");
+    _Static_assert(offsetof(DrawTex, vdepth) - offsetof(DrawTex, off) == 13 * 4, "tex layout");
+    DrawBatch* const b = t_batch;
+    DrawTexState* t = b->tex_n ? &b->texs[b->tex_n - 1] : NULL;
+    if (!t || memcmp(t->t, s_d3d.cur_texs, sizeof t->t)) {
+        if (b->tex_n < MAX_DRAWS) b->tex_n++;      /* one a draw at most */
+        t = &b->texs[b->tex_n - 1];
+        memcpy(t->t, s_d3d.cur_texs, sizeof t->t);
+        t->shd_ep = t->samp_ep = 0;
+    }
+    dr->tex = t->t; dr->pview = dr->mdup = 0; memset(dr->mdvb, 0, sizeof dr->mdvb);
+    memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);
 }
-static void rec_tex_copy(D3D12DrawRecord* dr)
+
+/* QUADS_GPU (default 1, =0 off): non-indexed quads, the particles, take the GPU fetch path as an
+ * indexed run of their own: 4 vertices and 6 indices a quad. Few quads are cheaper on the CPU. */
+static u32 upload_quads_gpu(const rsx_state* state, u32 first, u32 count)
 {
-    _Static_assert(sizeof dr->tex == sizeof s_d3d.cur_texs, "tex layout");
-    _Static_assert(offsetof(D3D12DrawRecord, tex[0].vdepth) - offsetof(D3D12DrawRecord, tex[0].off) == 13 * 4, "tex layout");
-    memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);
-    for (int _u = 0; _u < NTEX; _u++) dr->tex_rt[_u] = -1;
+    extern uint8_t* vm_base;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("QUADS_GPU"); on = !(e && e[0] == '0'); }
+    const u32 q = count / 4;
+    if (!on || q < 4 || !state || !vm_base || !s_d3d.vp_ib_mapped || !state->vertex_attribs[0].enabled || !gf_mode(state) || first + count < first) return 0;
+    if ((u64)t_batch->vp_ib_offset + (u64)q * 6 > VP_MAX_INDICES) return 0;
+    {   /* a window not shaped like the frame: vp_record_cb reads where quads on the display buffer sit */
+        static unsigned long long fr = ~0ull; static int odd = 0;
+        if (fr != s_d3d.frame_count) { float sx, sy; fr = s_d3d.frame_count; rsx_host_hud_scale(&sx, &sy); odd = sx < 1.0f || sy < 1.0f || rsx_multiscreen_layout() >= 2; }
+        u32 w = 0;
+        if (odd && current_rt_off(&w, NULL, NULL) == 0 && w == 0) return 0;
+    }
+    ix_lazy_flush(0);
+    if (++s_ix_gen == 0) { if (s_ix_ent) memset(s_ix_ent, 0, (1u << 20) * sizeof(IxEnt)); s_ix_gen = 1; }
+    s_ix_vstride = vp_stride_for(state); s_ix_vbyte = t_batch->gf_vbyte; s_ix_nverts = 0; s_rg_lo = s_rg_hi = 0; s_ix_gpu = 1;
+    u32 pre[4], d, *ib = (u32*)s_d3d.vp_ib_mapped + (u64)t_batch->vp_parity * VP_MAX_INDICES + t_batch->vp_ib_offset;
+    if (!ixr_place(state, first, first + q * 4 - 1, pre, &d)) { s_ix_run_valid = 0; return 0; }
+    for (u32 k = 0; k < q; k++, ib += 6) {
+        const u32 v = k * 4;
+        _mm_storeu_si128((__m128i*)ib, _mm_setr_epi32((int)v, (int)v + 1, (int)v + 2, (int)v)); _mm_storel_epi64((__m128i*)(ib + 4), _mm_setr_epi32((int)v + 2, (int)v + 3, 0, 0));
+    }
+    const u32 n = ix_gpu_call(state, 0, 0, vm_base, 1, 0, 0, NULL, NULL, q * 6, pre);
+    s_ix_run_valid = 0;         /* nothing continues it */
+    return n;
 }
 
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
@@ -14846,11 +16081,16 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
          * off-screen. Untextured VP draws now render via the colour PSO. */
         if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
             u32 rec = t_batch->vp_vb_offset;
-            u32 emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
+            const u32 ib0 = t_batch->vp_ib_offset;
+            u32 emitted = upload_quads_gpu(s_d3d.current_rsx_state, first, count);
+            const int qgpu = emitted != 0;
+            if (!qgpu) emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
             if (emitted && t_batch->draw_count < MAX_DRAWS) {
                 D3D12DrawRecord* dr = &t_batch->draws[t_batch->draw_count];
                 dr->vb_byte_offset = rec;
                 dr->vertex_count   = emitted;
+                dr->indexed        = qgpu;
+                if (qgpu) { dr->vb_byte_offset = s_ix_vbyte; dr->vertex_count = s_ix_nverts; dr->ib_first = ib0; dr->index_count = emitted; }
                 dr->topology       = RSX_TOPOLOGY_TRIANGLES;
                 dr->textured       = s_d3d.tex_bound;
                 dr->is_vp          = 1;
@@ -14876,22 +16116,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                                   | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
                 dr->shader_window = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_window : 0;
                 dr->shader_packer = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_packer : 0;
-                if (rec_tex_memcpy()) rec_tex_copy(dr); else
-                for (int _u = 0; _u < NTEX; _u++) {
-                    dr->tex[_u].off = s_d3d.cur_texs[_u].off;
-                    dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
-                    dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
-                    dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
-                    dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
-                    dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].vdepth = s_d3d.cur_texs[_u].vdepth;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
-                    dr->tex[_u].set = s_d3d.cur_texs[_u].set;
-                    dr->tex_rt[_u]  = -1;
-                }
+                rec_tex_state(dr);
                 dr->tex_slot = -1;
-                dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state); if (s_d3d.current_rsx_state) vp_stride_for(s_d3d.current_rsx_state); dr->vstride = s_vstride; dr->vmask = s_fp.use; dr->gpu_vb = 0;
+                dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state); if (s_d3d.current_rsx_state) vp_stride_for(s_d3d.current_rsx_state); dr->vstride = s_vstride; dr->vmask = s_fp.use; dr->gpu_vb = qgpu;
                 dr->is_clear = 0;
                 dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
                 dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
@@ -14929,7 +16156,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                     dr->vp_x = s_d3d.current_rsx_state->viewport_x;
                     dr->vp_y = s_d3d.current_rsx_state->viewport_y;
                     dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-                    dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+                    dr->vp_h = s_d3d.current_rsx_state->viewport_h; ms_note_vp(dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, dr->rt_w, dr->rt_h);
                     dr->sc_x = s_d3d.current_rsx_state->scissor_x; dr->sc_y = s_d3d.current_rsx_state->scissor_y;
                     dr->sc_w = s_d3d.current_rsx_state->scissor_w; dr->sc_h = s_d3d.current_rsx_state->scissor_h;
                 } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; dr->sc_x = dr->sc_y = 0; dr->sc_w = dr->sc_h = 4096; }
@@ -14947,6 +16174,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             t_batch->draws[t_batch->draw_count].vertex_count   = emitted;
             t_batch->draws[t_batch->draw_count].topology       = RSX_TOPOLOGY_TRIANGLES;
             t_batch->draws[t_batch->draw_count].textured       = s_d3d.tex_bound;
+            t_batch->draws[t_batch->draw_count].tex            = s_tex_none.t;
             t_batch->draws[t_batch->draw_count].is_vp          = 0; t_batch->draws[t_batch->draw_count].gpu_vb = 0;
             t_batch->draws[t_batch->draw_count].is_clear       = 0;
             t_batch->draws[t_batch->draw_count].rt_off         = 0;
@@ -15028,20 +16256,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                               | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
             dr->shader_window = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_window : 0;
             dr->shader_packer = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_packer : 0;
-            if (rec_tex_memcpy()) rec_tex_copy(dr); else
-            for (int _u = 0; _u < NTEX; _u++) {
-                dr->tex[_u].off = s_d3d.cur_texs[_u].off;
-                dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
-                dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
-                dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
-                dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
-                    dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].vdepth = s_d3d.cur_texs[_u].vdepth;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
-                dr->tex[_u].set = s_d3d.cur_texs[_u].set;
-                dr->tex_rt[_u]  = -1;
-            }
+            rec_tex_state(dr);
             dr->tex_slot = -1;
             dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state); if (s_d3d.current_rsx_state) vp_stride_for(s_d3d.current_rsx_state); dr->vstride = s_vstride; dr->vmask = s_fp.use; dr->gpu_vb = 0;
             dr->is_clear = 0;
@@ -15053,7 +16268,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->vp_x = s_d3d.current_rsx_state->viewport_x;
                 dr->vp_y = s_d3d.current_rsx_state->viewport_y;
                 dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-                dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+                dr->vp_h = s_d3d.current_rsx_state->viewport_h; ms_note_vp(dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, dr->rt_w, dr->rt_h);
                 dr->sc_x = s_d3d.current_rsx_state->scissor_x; dr->sc_y = s_d3d.current_rsx_state->scissor_y;
                 dr->sc_w = s_d3d.current_rsx_state->scissor_w; dr->sc_h = s_d3d.current_rsx_state->scissor_h;
             } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; dr->sc_x = dr->sc_y = 0; dr->sc_w = dr->sc_h = 4096; }
@@ -15090,6 +16305,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         t_batch->draws[t_batch->draw_count].vertex_count   = actual_count;
         t_batch->draws[t_batch->draw_count].topology       = topo;
         t_batch->draws[t_batch->draw_count].textured       = 0;
+        t_batch->draws[t_batch->draw_count].tex            = s_tex_none.t;
         t_batch->draws[t_batch->draw_count].is_vp          = 0; t_batch->draws[t_batch->draw_count].gpu_vb = 0;
         t_batch->draws[t_batch->draw_count].is_clear       = 0;
         t_batch->draws[t_batch->draw_count].rt_off         = 0;
@@ -15230,20 +16446,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
          * and showed sky/black streaks out to the horizon. */
         dr->shader_window = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_window : 0;
         dr->shader_packer = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_packer : 0;
-        if (rec_tex_memcpy()) rec_tex_copy(dr); else
-        for (int _u = 0; _u < NTEX; _u++) {
-            dr->tex[_u].off = s_d3d.cur_texs[_u].off;
-            dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
-            dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
-            dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
-            dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
-                    dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].vdepth = s_d3d.cur_texs[_u].vdepth;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
-            dr->tex[_u].set = s_d3d.cur_texs[_u].set;
-            dr->tex_rt[_u]  = -1;
-        }
+        rec_tex_state(dr);
         dr->tex_slot = -1;
         dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state); if (s_d3d.current_rsx_state) vp_stride_for(s_d3d.current_rsx_state); dr->vstride = s_vstride; dr->vmask = s_fp.use; dr->gpu_vb = ix_used ? s_ix_gpu : 0;
         dr->is_clear = 0;
@@ -15255,7 +16458,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             dr->vp_x = s_d3d.current_rsx_state->viewport_x;
             dr->vp_y = s_d3d.current_rsx_state->viewport_y;
             dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-            dr->vp_h = s_d3d.current_rsx_state->viewport_h;
+            dr->vp_h = s_d3d.current_rsx_state->viewport_h; ms_note_vp(dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, dr->rt_w, dr->rt_h);
             dr->sc_x = s_d3d.current_rsx_state->scissor_x; dr->sc_y = s_d3d.current_rsx_state->scissor_y;
             dr->sc_w = s_d3d.current_rsx_state->scissor_w; dr->sc_h = s_d3d.current_rsx_state->scissor_h;
         } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; dr->sc_x = dr->sc_y = 0; dr->sc_w = dr->sc_h = 4096; }
@@ -15414,6 +16617,8 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                 }
             } }
           s_d3d.cur_texs[unit].off = _r;
+          { extern void rsx_film_bind(u32 ea, u32 len);      /* a film picture? see rsx_film_put */
+            if (base_fmt == 0x81 && width >= 256 && height >= 128 && _r) rsx_film_bind(_r, width * height); }
           /* TEX_PEEK=<hex raw offset>: print the first 16 big-endian halfs at
            * bind time (paired with [TEXPEEK-UP] at upload). */
           { static u32 pk = 1; static int pn = 0;
@@ -15585,6 +16790,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         printf("[D3D12] ERROR: D3D12 initialization failed\n");
         return -1;
     }
+    ms_init();   /* MS_MULTISCREEN: windows for players 2-4 on other monitors */
 
     /* Set up backend callbacks */
     s_d3d12_backend.userdata          = &s_d3d;
@@ -15694,7 +16900,7 @@ void rsx_d3d12_backend_present(void)
      * (wave: black flashes and layout flicker between frames). */
     static int s_seen_content = 0;
     int has_display = (t_batch->draw_count == 0 && !s_seen_content);
-    for (u32 _i = 0; _i < t_batch->draw_count && _i < MAX_DRAWS; _i++)
+    for (u32 _i = t_batch->draw_count < MAX_DRAWS ? t_batch->draw_count : MAX_DRAWS; _i-- > 0;)   /* the HUD comes last */
         if (!t_batch->draws[_i].is_clear && t_batch->draws[_i].rt_off == 0) {
             has_display = 1;
             break;

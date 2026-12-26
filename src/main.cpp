@@ -122,6 +122,7 @@ uint8_t* vm_base = nullptr;
 #include "../ps3recomp/libs/input/cellPad_ui.h"
 #ifdef _WIN32
 void settings_menu_init();                    /* settings_menu.cpp */
+void     trophy_popup_init(void);             /* src/trophy_popup.cpp */
 extern "C" void ms_autopilot_init(void);      /* drive_test.cpp */
 int settings_menu_is_open();
 /* GitHub #19: a Festival event started from the Festival page right after the
@@ -278,6 +279,8 @@ extern "C" { unsigned rsx_camlog_frame; }
  * keeps 16:9 always. */
 #ifdef _WIN32
 extern "C" int rsx_host_client_size(unsigned* w, unsigned* h);   /* rsx_d3d12_backend.c */
+extern "C" int rsx_multiscreen_layout(void);                       /* rsx_multiscreen.inc */
+extern "C" float rsx_multiscreen_aspect_max(void);
 static void widescreen_on_frame(void)
 {
     static int on = -1;
@@ -286,7 +289,14 @@ static void widescreen_on_frame(void)
     if (!on || !vm_base || !rsx_host_client_size(&w, &h)) return;
     float a = (float)w / (float)h;
     if (fabsf(a - 16.0f / 9.0f) < 0.01f) a = 16.0f / 9.0f;   /* a 16:9 window: the original value */
-    a = a < 0.25f ? 0.25f : a > 4.0f ? 4.0f : a;
+    /* Split screen on several monitors (MS_MULTISCREEN): two players get side-by-side
+     * halves, and each half fills a whole monitor, so the camera gets twice the aspect. */
+    if (rsx_multiscreen_layout() == 2) a *= 2.0f;
+    /* Across several monitors: the widest view's value. Shadow casters, culling and
+     * the like read this word directly (not through the getter ms_aspect_get hooks).
+     * Each view's own camera is still set per view (ms_aspect_get). */
+    { const float m = rsx_multiscreen_aspect_max(); if (m > a) a = m; }
+    a = a < 0.25f ? 0.25f : a > 8.0f ? 8.0f : a;
     static uint32_t last;
     uint32_t bits; memcpy(&bits, &a, 4);
     if (bits == last) return;
@@ -304,6 +314,50 @@ static void widescreen_on_frame(void)
 #else
 static void widescreen_on_frame(void) {}
 #endif
+
+/* The game's display-aspect getter (func_00437FA8, hooked by installer/common/regen_ppu.py):
+ * fpr[1] holds 16:9 (or 4:3). A view's projection (func_0033AE38, which calls it from
+ * 0x0033B0D8) has its viewport in r31+8: x, y, w, h at +4..+0x10, fractions of the frame.
+ * Split screen on several monitors with two players on one screen (rsx_multiscreen.inc):
+ * each of those players' quarters is shown over half that screen, 8:9, so their camera
+ * gets half the aspect. */
+extern "C" float rsx_multiscreen_aspect(int p);
+extern "C" volatile unsigned long long rsx_split_view_ms;   /* rsx_d3d12_backend.c hud_pin_edges */
+extern "C" volatile int rsx_split_view_layout;
+extern "C" void ms_aspect_get(ppu_context* ctx)
+{
+    /* Everyone else (shadow area, object culling): the widest view's value when it is
+     * wider than the game's own, or a wider screen's sides lose their shadows. */
+    if ((uint32_t)ctx->lr != 0x0033B0D8u) {
+        const float m = rsx_multiscreen_aspect_max();
+        if (m > ctx->fpr[1] + 0.01) ctx->fpr[1] = m;
+    }
+    /* A view half the frame wide: split screen (the HUD is placed differently). */
+    if ((uint32_t)ctx->lr == 0x0033B0D8u) {
+        float wh[2];
+        for (int k = 0; k < 2; k++) { uint32_t v = _byteswap_ulong(*(uint32_t*)(vm_base + (uint32_t)ctx->gpr[31] + 8 + 0xC + k * 4)); memcpy(&wh[k], &v, 4); }
+        if (fabsf(wh[0] - 0.5f) < 0.01f) {
+            rsx_split_view_layout = fabsf(wh[1] - 0.5f) < 0.01f ? 4 : 2;
+            rsx_split_view_ms = GetTickCount64();
+        }
+    }
+    /* Each player's view takes the shape it is shown at (rsx_multiscreen_aspect: its
+     * monitor's, half of it on a shared screen). The projection makes the view's
+     * aspect fpr[1] x w / h (w, h its viewport fractions), so fpr[1] = shown x h / w. */
+    const int lay = (uint32_t)ctx->lr == 0x0033B0D8u ? rsx_multiscreen_layout() : 0;
+    if (lay == 2 || lay == 4) {
+        const uint32_t b = (uint32_t)ctx->gpr[31] + 8;
+        float f[5];
+        for (int k = 0; k < 5; k++) { uint32_t v = _byteswap_ulong(*(uint32_t*)(vm_base + b + k * 4)); memcpy(&f[k], &v, 4); }
+        int p = -1;
+        if (lay == 4 && fabsf(f[3] - 0.5f) < 0.01f && fabsf(f[4] - 0.5f) < 0.01f)
+            p = (f[1] >= 0.25f ? 1 : 0) + (f[2] >= 0.25f ? 2 : 0);
+        else if (lay == 2 && fabsf(f[3] - 0.5f) < 0.01f && fabsf(f[4] - 1.0f) < 0.01f)
+            p = f[1] >= 0.25f ? 1 : 0;
+        const float shown = p >= 0 ? rsx_multiscreen_aspect(p) : 0.0f;
+        if (shown > 0.0f) ctx->fpr[1] = (double)(shown * f[4] / f[3]);
+    }
+}
 
 static void present_guest_frame(void)
 {
@@ -698,6 +752,10 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
 extern "C" void ps3_hle_register_fast(uint32_t nid, int (*fn)(ppu_context*));
 extern "C" int ps3_systime_fast(ppu_context* ctx);   /* 0 unless FAST_SYSTIME */
 extern "C" int ps3_systime_fast_mode(void);
+extern "C" int (*rsx_online_active)(void);   /* rsx_d3d12_backend.c, PSO_HOLD */
+extern "C" const char* rsx_shader_list_text;    /* rsx_shader_warm.h */
+extern "C" const char ms_shader_list[];         /* src/shader_list.cpp */
+extern "C" int ms_online_active(void);          /* src/online/ms_lobby.cpp */
 static int motorstorm_clock_observe(ppu_context* ctx);
 /* Fair job-mutex handoff (MOTORSTORM_SYNC_FAIR, default OFF, =1 enables; A/B on 4E: 21.0 vs 22.8 ctl, no gain).
  * The main thread takes the job-system cellSyncMutex (0x16218D00 in a race) in
@@ -2095,6 +2153,8 @@ int main(int argc, char** argv)
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */
+    rsx_online_active = ms_online_active;
+    rsx_shader_list_text = ms_shader_list;
     { const char* fps = getenv("MOTORSTORM_FPS"); const char* mode = getenv("MOTORSTORM_CLOCK");
       if (fps && !strcmp(fps, "60") && !(mode && !strcmp(mode, "fixed")))
           ps3_hle_register_fast(0x8461E528u, motorstorm_clock_observer);
@@ -2119,6 +2179,7 @@ int main(int argc, char** argv)
     ms_water_log_init();     /* MS_WATER_LOG diagnostic (GitHub #11) */
 #endif
     mods_init();             /* mods/: file, texture, shader overrides, cheats, plugins */
+    trophy_popup_init();     /* trophy notices */
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */

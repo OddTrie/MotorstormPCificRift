@@ -20,8 +20,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 EBOOT_SHA=bbb7fe2545e54847483439f59cda54e907db23a111d7afe9a1b655624886b287
-RPCS3_API=https://api.github.com/repos/RPCS3/rpcs3-binaries-linux/releases/latest
-XWIN_API=https://api.github.com/repos/Jake-Shadle/xwin/releases/latest
+RPCS3_REPO=RPCS3/rpcs3-binaries-linux
+XWIN_REPO=Jake-Shadle/xwin
 DISC="" EBOOT="" BG=0; CLEAN_TOOLS=0 MACHINE=0 IF_NEEDED=0 COPY_DISC=0 XWIN_OK=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -65,11 +65,11 @@ fetch() { http "$1" > "$2"; }
 untar() { tar -xf "$1" -C "$2" --strip-components=1 2>/dev/null || { rm -rf "${2:?}"/*; "$PY" -I "$PYT" untar "$1" "$2" 1; }; }
 # latest_asset <owner/repo> <regex>: download URL of a release asset from GitHub's latest release.
 latest_asset() {
-    http "https://api.github.com/repos/$1/releases/latest" | "$PY" -I -c "
-import json, re, sys
-for a in json.load(sys.stdin)['assets']:
-    if re.fullmatch(sys.argv[1], a['name']):
-        print(a['browser_download_url']); break" "$2"
+    "$PY" -I "$PYT" assets "$1" | "$PY" -I -c "
+import re, sys
+for u in sys.stdin.read().split():
+    if re.fullmatch(sys.argv[1], u.rsplit('/', 1)[-1]):
+        print(u); break" "$2"
 }
 # cmake and ninja: the distro's, else the official builds in tools/ (Steam Deck has neither and a
 # read-only system).
@@ -117,14 +117,6 @@ LLVM_LIB=$(llvm llvm-lib) || die "llvm-lib is missing"
 LLVM_MT=$(llvm llvm-mt) || LLVM_MT=""
 PROFDATA=$(llvm llvm-profdata) || PROFDATA=""
 export CLANG_CL LLD_LINK LLVM_RC LLVM_LIB LLVM_MT
-# The first asset of a GitHub release whose name matches a regex.
-latest() {
-    http "$1" | "$PY" -I -c "
-import json, re, sys
-for a in json.load(sys.stdin)['assets']:
-    if re.search(sys.argv[1], a['name']):
-        print(a['browser_download_url']); break" "$2"
-}
 
 # ---- Disc
 if [ -n "$DISC" ]; then
@@ -237,7 +229,7 @@ else
     STYPE=0; [ "$AI" -gt 0 ] && [ "$AI" -lt 4096 ] && STYPE=$((16#$(be_hex $((AI + 12)) 4)))
     [ "$STYPE" != 8 ] || bad_input "This EBOOT.BIN is from a PSN (download) copy. The port is built from the European disc, BCES00129."
     step "Downloading RPCS3 to decrypt EBOOT.BIN" 2
-    URL=$(latest "$RPCS3_API" '\.AppImage$') || URL=""
+    URL=$(latest_asset "$RPCS3_REPO" '.*\.AppImage') || URL=""
     [ -n "$URL" ] || die "No RPCS3 Linux build found."
     fetch "$URL" "$DEC/rpcs3.AppImage"; chmod +x "$DEC/rpcs3.AppImage"
     # Unpacked rather than mounted: no FUSE needed (the Steam Deck and containers may lack it).
@@ -269,7 +261,7 @@ if [ ! -d "$XWIN/sdk/include" ]; then
         die "Building needs Microsoft's Windows SDK and C runtime: accept Microsoft's license for them on the setup screen and set up again."
     fi
     step "Downloading the Windows SDK and C runtime (xwin)" 25
-    URL=$(latest "$XWIN_API" 'x86_64-unknown-linux-musl\.tar\.gz$') || URL=""
+    URL=$(latest_asset "$XWIN_REPO" '.*x86_64-unknown-linux-musl\.tar\.gz') || URL=""
     [ -n "$URL" ] || die "No xwin build found."
     rm -rf "$WORK/xwin"; mkdir -p "$WORK/xwin"
     fetch "$URL" "$WORK/xwin/xwin.tgz"; tar -xzf "$WORK/xwin/xwin.tgz" -C "$WORK/xwin" 2>/dev/null \

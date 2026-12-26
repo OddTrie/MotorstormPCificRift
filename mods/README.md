@@ -10,7 +10,7 @@ Folders whose names start with `_` or `.` are not mods. `_sdk` holds the plugin 
 python tools/new_mod.py my_mod --lua --patches
 ```
 
-This creates `mods/my_mod/` containing `mod.toml`, an empty `files/`, a starter `main.lua` and a `patches.txt` template. New mods are switched on the next time the game starts.
+This creates `mods/my_mod/` containing `mod.toml`, an empty `files/`, a starter `main.lua` and a `patches.txt` template. New mods are switched on the next time the game starts, except those named `example_...`, which start off.
 
 ## Examples
 

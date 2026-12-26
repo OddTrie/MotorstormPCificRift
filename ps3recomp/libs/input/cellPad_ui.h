@@ -1,6 +1,13 @@
 /* What is on screen, reported by the game for the keyboard layout (cellPad.c). */
 #ifndef CELLPAD_UI_H
 #define CELLPAD_UI_H
+/* Split screen on several monitors, each player's own button icons and the keyboard as a player
+ * of its own: unfinished, so off. 0: split screen on one screen, as the game has it, and the
+ * keyboard joins player 1. */
+#ifndef MS_SPLIT_EXTRAS
+#define MS_SPLIT_EXTRAS 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,7 +46,30 @@ extern volatile int cellPad_kb_bind[CELLPAD_KB_COUNT][2];
  * that asks for a button. */
 enum { CELLPAD_PB_COUNT = 16 };
 extern volatile int cellPad_pad_bind[CELLPAD_PB_COUNT];
+
+/* Which player the keyboard is beside controllers: 0 = auto (player 1 alone,
+ * else the player after the controllers), 1-4 = that player, the controllers
+ * taking the others in order. Never leaves a gap: player 3 with one controller
+ * is player 2. launcher.ini kb_player; may change at any time. */
+extern volatile int cellPad_kb_player;
+/* Set by the game: is a split-screen game being set up or played? Only then is the keyboard a
+ * player of its own; otherwise it drives player 1 together with the first controller, and the
+ * port it would have reads as a connected, idle pad (so split screen can be chosen). 0 = always. */
+extern int (*volatile cellPad_split_on)(void);
 extern volatile unsigned cellPad_host_pad_raw;
+/* Who plays which player (src/settings_menu.cpp split-screen pop-up). Each poll lists the
+ * connected controllers: a key that stays with the controller (XInput slot 0-3, else 16 +
+ * its place among the other pads) and its buttons (Cross = 0x4000). cellPad_claim[p] is the
+ * key of the controller that plays player p+1, -1 none: claimed controllers go to their
+ * players' ports, the others fill the free ports in order. Key -2 is the keyboard, which then plays cellPad_kb_player. */
+#define CELLPAD_CTL_MAX 8
+extern volatile int cellPad_ctl_n;
+extern volatile int cellPad_ctl_key[CELLPAD_CTL_MAX];
+extern volatile unsigned cellPad_ctl_btn[CELLPAD_CTL_MAX];
+extern volatile int cellPad_claim[4];
+extern volatile unsigned cellPad_ctl_kb;     /* the keyboard's buttons, 0 when it is not in use */
+extern volatile int cellPad_block_others;    /* the pop-up is open: ports 1-3 read idle */
+extern volatile unsigned cellPad_file_btn[4];  /* tests: PAD_FILE presses held now, per port */
 #ifdef __cplusplus
 }
 #endif

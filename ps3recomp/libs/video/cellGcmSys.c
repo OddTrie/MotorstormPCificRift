@@ -1577,6 +1577,100 @@ void gcm_forget_spu_blocks(void)
     s_spu_blk_w = 0;
 }
 
+/* Film pictures. The film decoder (an SPU task) has two sets of picture planes and writes frame N+2 over
+ * frame N. On the console the RSX has long read frame N by then; here the walker can be behind, and a recorded
+ * draw reads its textures only when its frame is rendered. The picture then shows the new brightness with
+ * colours from two frames back, and old rows at the bottom (Steam Deck). So just before the first write of a
+ * frame into a plane, a picture some draw still needs is put aside, and that draw reads the copy. (Making the
+ * decoder wait instead cured the picture but took the Deck's intro from 30 to 7 FPS.) FILM_KEEP=0 turns it
+ * off, FILM_LOG=1 reports every copy to the GPU. */
+#define FILM_PLANES 16
+enum { FILM_NONE, FILM_MEM, FILM_KEPT };         /* what the recorded draw reads */
+static struct { u32 ea, len, cap; volatile u32 seq, last; volatile int kept, passed, pend; u8* keep; } s_film[FILM_PLANES];
+volatile int g_film_n;                           /* read by every SPU PUT (spu_dma.h) */
+static volatile u32 s_film_want;                 /* queue position the kept pictures are good up to, plus 1 */
+static volatile unsigned long long s_film_t; static u32 s_film_used; static volatile long s_film_lk;
+static int film_env(const char* n, int d) { const char* e = getenv(n); return e && *e ? *e != '0' : d; }
+static void film_lock(void) { while (InterlockedExchange(&s_film_lk, 1)) SwitchToThread(); }
+static void film_unlock(void) { InterlockedExchange(&s_film_lk, 0); }
+static void film_passed(void) { s_film_want = 0; for (int i = 0; i < g_film_n; i++) s_film[i].passed = 1; }
+static int film_find(u32 ea, u32 len)
+{
+    for (int i = 0; i < g_film_n; i++) if (s_film[i].ea == ea && s_film[i].len == len) return i;
+    return -1;
+}
+/* The walker reached a draw state with this 8-bit texture. */
+void rsx_film_bind(u32 ea, u32 len)
+{
+    static int on = -1; if (on < 0) on = film_env("FILM_KEEP", 1);
+    if (!on) return;
+    int k = film_find(ea, len);
+    film_lock();
+    if (k < 0) {                                  /* films open and close: reuse the oldest */
+        static u32 next; k = (int)(next++ % FILM_PLANES);
+        s_film[k].len = 0; s_film[k].kept = 0; s_film[k].seq = 0;
+        MemoryBarrier(); s_film[k].ea = ea; MemoryBarrier(); s_film[k].len = len;
+        if (g_film_n < FILM_PLANES) g_film_n++;
+    }
+    if (s_film[k].kept && !s_film[k].passed && GetTickCount64() - s_film_t > 250u) s_film[k].passed = 1;
+    s_film[k].pend = s_film[k].kept && !s_film[k].passed ? FILM_KEPT : FILM_MEM;
+    film_unlock();
+}
+int rsx_film_plane(u32 ea, u32 len) { return g_film_n ? film_find(ea, len) : -1; }
+/* Where the recorded draw reads it from: the picture put aside, or guest memory. */
+const u8* rsx_film_src(int i, u32* seq)
+{
+    film_lock();
+    *seq = s_film[i].seq;
+    const u8* p = s_film[i].pend == FILM_KEPT ? s_film[i].keep : vm_base + s_film[i].ea;
+    if (p == s_film[i].keep) s_film_used++;
+    film_unlock();
+    return p;
+}
+/* A new frame started while guest memory was being read: read the kept picture instead. */
+int rsx_film_torn(int i, const u8* src, u32 seq)
+{
+    film_lock();
+    const int t = src != s_film[i].keep && s_film[i].seq != seq && s_film[i].pend == FILM_KEPT;
+    if (!t) s_film[i].pend = FILM_NONE;
+    film_unlock();
+    return t;
+}
+void rsx_film_log(int i, const u8* src, u32 seq, u32 w, u32 h, u64 frame)
+{
+    static int on = -1; if (on < 0) on = film_env("FILM_LOG", 0);
+    if (on && s_film[i].seq)
+        fprintf(stderr, "[film] f=%llu ea=%08X %ux%u from %s decoder at %u%% kept used %u%s%c", (unsigned long long)frame, s_film[i].ea, w, h,
+                src == s_film[i].keep ? "kept" : "memory", (u32)((u64)(s_film[i].last - s_film[i].ea) * 100u / (s_film[i].len ? s_film[i].len : 1u)),
+                s_film_used, src != s_film[i].keep && s_film[i].seq != seq ? " RACE" : "", 10);
+}
+/* Before an SPU PUT is written. */
+void rsx_film_put(u32 ea, u32 size)
+{
+    for (int i = 0; i < g_film_n; i++) {
+        const u32 len = s_film[i].len, o = ea - s_film[i].ea;
+        if (o >= len) continue;
+        if (o == 0) {
+            film_lock();
+            const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+            const int behind = s_fifo_getoff != put;
+            if (behind || s_film[i].pend == FILM_MEM) {
+                if (s_film[i].cap < len) { u8* p = (u8*)malloc(len); if (p) { s_film[i].keep = p; s_film[i].cap = len; } }
+                if (s_film[i].cap >= len) {
+                    memcpy(s_film[i].keep, vm_base + ea, len);
+                    s_film[i].kept = 1; s_film[i].passed = !behind; s_film_t = GetTickCount64();
+                    if (s_film[i].pend == FILM_MEM) s_film[i].pend = FILM_KEPT;
+                    if (behind) { s_film_want = put + 1u; MemoryBarrier(); if (s_fifo_getoff == put) film_passed(); }
+                }
+            }
+            s_film[i].seq++;
+            film_unlock();
+        }
+        s_film[i].last = ea + size; s_film[i].seq++; MemoryBarrier();
+        return;
+    }
+}
+
 void gcm_note_spu_put(u32 ea, u32 size)
 {
     if (!size || size > 0x40000u) return;
@@ -2435,6 +2529,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * catch up, and the reason is the whole diagnosis. */
     const char* why = "caught-up";
     while (s_fifo_getoff != put && budget-- > 0) {
+        if (s_film_want && s_fifo_getoff == s_film_want - 1u) film_passed();   /* rsx_film_put */
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
             /* get is sitting on an IO offset with no mapping -- the title

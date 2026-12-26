@@ -176,6 +176,34 @@ typedef struct spu_coh_entry {
     struct spu_coh_entry* next;
 } spu_coh_entry;
 static spu_coh_entry* s_coh_ctxs;
+
+/* The line each context reserved last, side by side: a commit checks them all in
+ * a few cache lines instead of following a pointer to every context (two misses
+ * each, ~20 contexts, on every atomic). A slot is only a hint and may be out of
+ * date the safe way: it is written before the reservation is published and not
+ * cleared when that ends, and a match still goes through spu_coh_holds. Slot
+ * number + 1 is kept in ctx->coh_listed; contexts past the last slot get
+ * SPU_COH_NOSLOT and are found by walking the list. */
+#define SPU_COH_SLOTS  64
+#define SPU_COH_NOSLOT (SPU_COH_SLOTS + 1)
+static __attribute__((aligned(64))) uint32_t s_coh_line[SPU_COH_SLOTS];   /* line | 1, 0 = none */
+static spu_context* s_coh_slot_ctx[SPU_COH_SLOTS];
+static unsigned s_coh_slot_top;       /* slots ever used, rounded up to 4 */
+static unsigned s_coh_unslotted;      /* listed contexts without a slot */
+
+static inline void spu_coh_note_line(spu_context* ctx, uint32_t ea)
+{
+    const unsigned k = (unsigned)__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) - 1u;
+    const uint32_t v = (ea & ~127u) | 1u;
+    if (k < SPU_COH_SLOTS && __atomic_load_n(&s_coh_line[k], __ATOMIC_RELAXED) != v)
+        __atomic_store_n(&s_coh_line[k], v, __ATOMIC_RELAXED);
+}
+static void spu_coh_slot_free(spu_context* ctx)      /* caller holds the lock-line lock */
+{
+    for (unsigned k = 0; k < s_coh_slot_top; k++)
+        if (s_coh_slot_ctx[k] == ctx) { s_coh_slot_ctx[k] = NULL; __atomic_store_n(&s_coh_line[k], 0, __ATOMIC_RELAXED); return; }
+    if (s_coh_unslotted) s_coh_unslotted--;
+}
 static spu_coh_watch* s_coh_watches;
 
 unsigned long g_spu_lr_raise = 0;
@@ -199,7 +227,16 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 
     if (!ctx) return;
     for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next)
-        if (entry->ctx == ctx) { __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED); return; }
+        if (entry->ctx == ctx) {
+            /* Normally coh_listed still names the slot; a context reused in place was zeroed. */
+            if (!__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED)) {
+                unsigned k = 0;
+                while (k < s_coh_slot_top && s_coh_slot_ctx[k] != ctx) k++;
+                __atomic_store_n(&ctx->coh_listed, k < s_coh_slot_top ? (int)k + 1 : SPU_COH_NOSLOT, __ATOMIC_RELAXED);
+            }
+            spu_coh_note_line(ctx, ea);
+            return;
+        }
     spu_coh_entry* entry = (spu_coh_entry*)malloc(sizeof(*entry));
     if (!entry) {
         fprintf(stderr, "[spu-coh] cannot register reservation holder %p\n", (void*)ctx);
@@ -209,7 +246,12 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     entry->ctx = ctx;
     entry->next = s_coh_ctxs;
     s_coh_ctxs = entry;
-    __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
+    unsigned k = 0;
+    while (k < SPU_COH_SLOTS && s_coh_slot_ctx[k]) k++;
+    if (k < SPU_COH_SLOTS) { s_coh_slot_ctx[k] = ctx; if (k >= s_coh_slot_top) s_coh_slot_top = (k + 4u) & ~3u; }
+    else s_coh_unslotted++;
+    __atomic_store_n(&ctx->coh_listed, k < SPU_COH_SLOTS ? (int)k + 1 : SPU_COH_NOSLOT, __ATOMIC_RELAXED);
+    spu_coh_note_line(ctx, ea);
 }
 
 void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
@@ -265,6 +307,7 @@ void spu_coh_unregister(spu_context* ctx)
         spu_coh_entry* entry = *link;
         *link = entry->next;
         free(entry);
+        spu_coh_slot_free(ctx);
         break;
     }
     __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
@@ -289,6 +332,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
                         (void*)c, entry->ctx->image_id);
             *link = entry->next;
+            spu_coh_slot_free((spu_context*)c);
             free(entry);
         } else {
             link = &entry->next;
@@ -423,6 +467,7 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
      * the argument above rests on. */
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
+    spu_coh_note_line(ctx, ea);      /* before the fence, like the reservation itself */
     __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return 1;
@@ -448,57 +493,54 @@ static inline void spu_jobwake_kick(void)
 static inline void spu_jobwake_kick(void) {}
 #endif
 
+/* End c's reservation of this line. */
+static inline void spu_coh_end_resv(spu_context* c, uint32_t line)
+{
+    if (!spu_coh_holds(c, line)) return;
+    SPU_EVENT_SET(c, SPU_EVENT_LR);
+    __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);   /* reservation lost, PUTLLC must fail */
+    SPU_COH_WAKE_ADDR(&c->resv_valid);   /* a GETLLAR spinner parked on it */
+    /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
+     * always fails for "no reservation" is useless without knowing who
+     * took it away -- a peer SPU, or the PPU committing to the line. */
+    { static int s_w = -1;
+      if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+      if (s_w) { static unsigned long long n;
+          if ((++n % 200000) == 1)
+              fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
+                      n, line, c->image_id, (void*)c); } }
+    g_spu_lr_raise++;
+    /* The event_status store has to be visible before the wake. The
+     * waiter re-polls its predicate on a timeout as well, so a
+     * straggling store costs latency and not the wakeup itself. */
+    spu_ch_wake(c);
+}
+
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
-    uint32_t line = ea & ~127u;
+    const uint32_t line = ea & ~127u;
     spu_jobwake_kick();
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
-    for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next) {
-        spu_context* c = entry->ctx;
-        if (!c || (const void*)c == self) continue;
-        if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
-            SPU_COH_WAKE_ADDR(&c->resv_valid);   /* a GETLLAR spinner parked on it */
-            g_spu_lr_raise++;
-            spu_ch_wake(c);
-        }
+    if (__builtin_expect(s_coh_unslotted != 0, 0)) {
+        for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next)
+            if (entry->ctx && (const void*)entry->ctx != self) spu_coh_end_resv(entry->ctx, line);
+        return;
+    }
+    const uint32_t v = line | 1u;
+    for (unsigned k = 0; k < s_coh_slot_top; k += 4) {
+        const uint32_t* const q = &s_coh_line[k];
+        if (__builtin_expect((__atomic_load_n(&q[0], __ATOMIC_RELAXED) == v) | (__atomic_load_n(&q[1], __ATOMIC_RELAXED) == v) |
+                             (__atomic_load_n(&q[2], __ATOMIC_RELAXED) == v) | (__atomic_load_n(&q[3], __ATOMIC_RELAXED) == v), 0))
+            for (unsigned m = k; m < k + 4; m++) {
+                spu_context* const c = s_coh_slot_ctx[m];
+                if (c && (const void*)c != self && __atomic_load_n(&s_coh_line[m], __ATOMIC_RELAXED) == v) spu_coh_end_resv(c, line);
+            }
     }
 }
 
-void spu_coh_notify_write(uint32_t ea)
-{
-    uint32_t line = ea & ~127u;
-    spu_jobwake_kick();
-    ppu_resv_break_line(ea);
-    spu_coh_writer_fence();
-    spu_coh_wake_watches(line);
-    for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next) {
-        spu_context* c = entry->ctx;
-        if (!c) continue;
-        if (spu_coh_holds(c, line)) {
-            SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);   /* reservation lost, PUTLLC must fail */
-            SPU_COH_WAKE_ADDR(&c->resv_valid);   /* a GETLLAR spinner parked on it */
-            /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
-             * always fails for "no reservation" is useless without knowing who
-             * took it away -- a peer SPU, or the PPU committing to the line. */
-            { static int s_w = -1;
-              if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-              if (s_w) { static unsigned long long n;
-                  if ((++n % 200000) == 1)
-                      fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
-                              n, line, c->image_id, (void*)c); } }
-            g_spu_lr_raise++;
-            /* The event_status store has to be visible before the wake. The
-             * waiter re-polls its predicate on a timeout as well, so a
-             * straggling store costs latency and not the wakeup itself. */
-            spu_ch_wake(c);
-        }
-    }
-}
+void spu_coh_notify_write(uint32_t ea) { spu_coh_notify_write_except(ea, NULL); }
 
 #ifdef __cplusplus
 }

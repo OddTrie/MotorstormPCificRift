@@ -1,4 +1,4 @@
-/* MotorStorm PC-ific Rift launcher.
+/* MotorStorm PCific Rift launcher.
  *
  * One window: turn mods on and off and set their load order (mods/mods.toml),
  * run a mod's build script, turn cheats from patches.txt files on and off,
@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../keybinds.h"
+#include "../update_check.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -236,7 +237,8 @@ static void load_config()
         Mod m; m.id = *it; m.enabled = o.second; g_mods.push_back(m);
         found.erase(it);
     }
-    for (auto& f : found) { Mod m; m.id = f; m.enabled = true; g_mods.push_back(m); }
+    /* new ones: on, but the bundled examples start off (as in mod_loader.cpp; the zip has no mods.toml) */
+    for (auto& f : found) { Mod m; m.id = f; m.enabled = lower(f).rfind("example_", 0) != 0; g_mods.push_back(m); }
     std::set<string> known;
     for (auto& m : g_mods) {
         scan_mod(m);
@@ -256,7 +258,7 @@ static bool save_config()
     if (!is_dir(g_mods_dir)) return false;
     FILE* f = _wfopen((g_mods_dir + L"\\mods.toml").c_str(), L"wb");
     if (!f) return false;
-    fprintf(f, "# MotorStorm PC-ific Rift mods. Written by the game; edit freely while it is closed.\n"
+    fprintf(f, "# MotorStorm PCific Rift mods. Written by the game; edit freely while it is closed.\n"
                "# Mods load top to bottom: when two replace the same file, the lower one wins.\n"
                "# F10 in game toggles mods and cheats.\n\n[mods]\n");
     for (auto& m : g_mods) fprintf(f, "\"%s\" = %s\n", m.id.c_str(), m.enabled ? "true" : "false");
@@ -327,9 +329,9 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS, ID_TAB0, ID_TAB1, ID_TAB2,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS, ID_TAB0, ID_TAB1, ID_TAB2, ID_TAB3, ID_UPDATE, ID_UPDCHK,
     TIMER_WATCH = 1,
-    WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT,
+    WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT, WM_APP_UPDATE,
 };
 /* Resolution choices (launcher.ini res_scale; RSX_RES_SCALE takes halves). */
 static const wchar_t* const kResVal[] = { L"1", L"1.5", L"2", L"2.5", L"3", L"4" };
@@ -341,12 +343,13 @@ static int res_index(const wstring& v)
         if (std::abs(_wtof(kResVal[i]) - d) < std::abs(_wtof(kResVal[best]) - d)) best = i;
     return best;
 }
-static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name, g_lang;
+static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name, g_lang, g_update, g_updchk;
 static HWND g_btn[5];
 static void load_settings(); static void wheel_env();
 static bool backup_save(const wchar_t* why);   /* saves.inc */
 static void saves_refresh();
-enum { PAGE_GAME, PAGE_MODS, PAGE_SAVES, N_PAGES };   /* the launcher's tabs */
+static void trophies_refresh();
+enum { PAGE_GAME, PAGE_MODS, PAGE_SAVES, PAGE_TROPHIES, N_PAGES };   /* the launcher's tabs */
 static int g_page_build = -1, g_page = PAGE_GAME;
 static bool name_ok(const wstring& s);
 static HFONT g_font, g_bold, g_big;
@@ -794,10 +797,31 @@ static DWORD WINAPI launch_thread(LPVOID arg)
 {
     wstring* cmd = (wstring*)arg;
     /* Linux: launch.sh reads the same launcher.ini that play() just wrote. */
+    SetEnvironmentVariableW(L"MS_UPDATE_CHECK", L"0");   /* the launcher has looked already */
     DWORD code = g_wine ? run_unix(L"play", L"") : run_logged(*cmd, g_root);
     delete cmd;
     PostMessageW(g_wnd, WM_APP_LAUNCH_DONE, code, 0);
     return 0;
+}
+
+/* Keeps one setting of the Game tab as soon as the player changes it: before, only Play saved
+ * them, so closing the launcher lost them. A running game follows the volume (settings_menu.cpp). */
+static void save_choice(int id)
+{
+    const auto sel = [](HWND c) { return (int)SendMessageW(c, CB_GETCURSEL, 0, 0); };
+    const auto box = [](HWND c) { return SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0"; };
+    const int i = id == ID_MONITOR ? sel(g_monitor) : id == ID_RES ? sel(g_res) : id == ID_LANG ? sel(g_lang) : 0;
+    if (i < 0) return;
+    switch (id) {
+    case ID_VOLUME: ini_set(L"volume", std::to_wstring((int)SendMessageW(g_volume, TBM_GETPOS, 0, 0))); break;
+    case ID_FPS: ini_set(L"fps", sel(g_fps) == 1 ? L"30" : L"60"); break;
+    case ID_MONITOR: if (i < (int)g_monitor_dev.size()) ini_set(L"display", g_monitor_dev[i].substr(g_monitor_dev[i].rfind(L'\\') + 1)); break;
+    case ID_RES: if (i < (int)(sizeof kResVal / sizeof kResVal[0])) ini_set(L"res_scale", kResVal[i]); break;
+    case ID_LANG: ini_set(L"language", i > 0 && i < (int)(sizeof kLang / sizeof kLang[0]) ? kLang[i].code : L"auto"); break;
+    case ID_FXC: ini_set(L"fxc_o3", box(g_fxc)); break;
+    case ID_LOGO: ini_set(L"recomp_logo", box(g_logo)); break;
+    case ID_FULLSCREEN: ini_set(L"fullscreen", box(g_fullscreen)); break;
+    }
 }
 
 static void play()
@@ -859,7 +883,9 @@ static void play()
     CloseHandle(CreateThread(nullptr, 0, launch_thread, new wstring(cmd), 0, nullptr));
 }
 
+static int tr_import_from(const wstring& where);   /* trophies.inc */
 #include "saves.inc"
+#include "trophies.inc"
 
 /* ---------------------------------------------------------------- window */
 static BOOL CALLBACK monitor_proc(HMONITOR h, HDC, LPRECT, LPARAM)
@@ -899,6 +925,7 @@ static void fill_monitors()
 static std::vector<HWND> g_page_ctl[N_PAGES];
 static HWND g_tab[N_PAGES];
 static std::set<HWND> g_dim;              /* hint text, drawn dim */
+static std::set<HWND> g_title;            /* group titles drawn as labels (Wine) */
 
 static HWND ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0)
 {
@@ -911,8 +938,17 @@ static HWND ctl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int
 }
 static HWND group(const wchar_t* t, int x, int y, int w, int h)
 {
-    HWND g = ctl(L"BUTTON", t, BS_GROUPBOX, x, y, w, h, 0);
+    /* Wine draws a group box's title black whatever WM_CTLCOLORSTATIC says: a label over the frame there. */
+    HWND g = ctl(L"BUTTON", g_wine ? L"" : t, BS_GROUPBOX | (g_wine ? WS_CLIPSIBLINGS : 0), x, y, w, h, 0);
     SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    if (g_wine) {
+        HDC dc = GetDC(g_wnd); HGDIOBJ of = SelectObject(dc, g_bold); SIZE sz = {};
+        GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz); SelectObject(dc, of); ReleaseDC(g_wnd, dc);
+        HWND l = ctl(L"STATIC", t, SS_CENTER | SS_NOPREFIX, x + 8, y - 1, 10, 10, 0);
+        g_title.insert(l);
+        SendMessageW(l, WM_SETFONT, (WPARAM)g_bold, TRUE);
+        SetWindowPos(l, HWND_TOP, 0, 0, sz.cx + S(4), sz.cy, SWP_NOMOVE | SWP_NOACTIVATE);
+    }
     return g;
 }
 static HWND hint(const wchar_t* t, int x, int y, int w, int h = 20)
@@ -935,7 +971,20 @@ static void show_page(int p)
         for (HWND c : g_page_ctl[i]) ShowWindow(c, i == p ? SW_SHOW : SW_HIDE);
     for (HWND t : g_tab) InvalidateRect(t, nullptr, TRUE);
     if (p == PAGE_SAVES) saves_refresh();
+    if (p == PAGE_TROPHIES) trophies_refresh();
     ini_set(L"launcher_page", std::to_wstring(p));
+}
+
+/* A newer release (src/update_check.h), asked for on a thread of its own at start and when
+ * the box is ticked. RecompLauncher updates the game itself, so not there. */
+static wstring env(const wchar_t* n);
+static void update_start()
+{
+    if (ini_get(L"update_check", L"1") == L"0" || env(L"RECOMPLAUNCHER") == L"1") return;
+    CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        const string v = update_newer(update_have((g_root + L"\\version.txt").c_str()));
+        if (!v.empty()) PostMessageW(g_wnd, WM_APP_UPDATE, 0, (LPARAM)new wstring(W(v)));
+        return 0; }, nullptr, 0, nullptr));
 }
 
 static void create_controls()
@@ -944,11 +993,15 @@ static void create_controls()
     g_top = 0;
     g = ctl(L"BUTTON", L"Join our Discord", BS_PUSHBUTTON | WS_TABSTOP, 480, 34, 140, 34, ID_DISCORD);
     SendMessageW(g, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    /* A newer release is out: shown once GitHub has answered (update_start). */
+    g_update = ctl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 480, 70, 140, 26, ID_UPDATE);
+    SendMessageW(g_update, WM_SETFONT, (WPARAM)g_bold, TRUE);
+    ShowWindow(g_update, SW_HIDE);
     g_top = BAN;
     g_page = std::clamp(_wtoi(ini_get(L"launcher_page", L"0").c_str()), 0, N_PAGES - 1);
-    const wchar_t* tabs[N_PAGES] = {L"Game", L"Mods and cheats", L"Saves"};
+    const wchar_t* tabs[N_PAGES] = {L"Game", L"Mods and cheats", L"Saves", L"Trophies"};
     for (int i = 0; i < N_PAGES; i++) {
-        g_tab[i] = ctl(L"BUTTON", tabs[i], BS_OWNERDRAW | WS_TABSTOP, 10 + i * 206, 4, 202, 32, ID_TAB0 + i);
+        g_tab[i] = ctl(L"BUTTON", tabs[i], BS_OWNERDRAW | WS_TABSTOP, 10 + i * 155, 4, 151, 32, ID_TAB0 + i);
         SendMessageW(g_tab[i], WM_SETFONT, (WPARAM)g_bold, TRUE);
     }
 
@@ -991,6 +1044,7 @@ static void create_controls()
     group(L"Advanced", 10, 350, 620, 66);
     g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 22, 376, 120, 22, ID_FXC);
     g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 150, 376, 100, 22, ID_LOGO);
+    g_updchk = ctl(L"BUTTON", L"Check for updates", BS_AUTOCHECKBOX | WS_TABSTOP, 254, 376, 138, 22, ID_UPDCHK);
     g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 400, 373, 100, 28, ID_BUILD_GAME);
     g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 508, 373, 110, 28, ID_LAST_LOG);
 
@@ -1031,6 +1085,18 @@ static void create_controls()
     hint(L"Made before each Play when the save changed, and before every import, delete and restore. The newest 10 of each are kept.",
          22, 370, 596, 40);
 
+    /* ---- Trophies */
+    g_page_build = PAGE_TROPHIES;
+    group(L"Trophies", 10, 44, 620, 372);
+    g_tr_info = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 22, 66, 596, 20, 0);
+    g_tr_lv = ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, 22, 90, 596, 238, ID_TR_LIST);
+    ListView_SetExtendedListViewStyle(g_tr_lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    column(g_tr_lv, 0, L"Trophy", 300); column(g_tr_lv, 1, L"Grade", 80); column(g_tr_lv, 2, L"Earned or progress", 190);
+    g_tr_desc = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 22, 334, 596, 36, 0);
+    g_tr_btn[0] = ctl(L"BUTTON", L"Import RPCS3 trophies...", BS_PUSHBUTTON | WS_TABSTOP, 22, 378, 180, 28, ID_TR_IMPORT);
+    g_tr_btn[1] = ctl(L"BUTTON", L"Open trophy folder", BS_PUSHBUTTON | WS_TABSTOP, 210, 378, 140, 28, ID_TR_OPEN);
+    hint(L"Adds the trophies you earned in RPCS3. Yours are kept.", 362, 376, 256, 36);
+
     /* ---- shared: log and Play bar */
     g_page_build = -1;
     group(L"Log", 10, 422, 620, 108);
@@ -1039,7 +1105,7 @@ static void create_controls()
     g_status = ctl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 14, 550, 472, 22, ID_STATUS);
     g_play = ctl(L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, 500, 540, 130, 38, ID_PLAY);
     SendMessageW(g_play, WM_SETFONT, (WPARAM)g_big, TRUE);
-    for (HWND lv : {g_mods_lv, g_cheats_lv, g_sv_lv}) {
+    for (HWND lv : {g_mods_lv, g_cheats_lv, g_sv_lv, g_tr_lv}) {
         ListView_SetBkColor(lv, C_FIELD); ListView_SetTextBkColor(lv, C_FIELD); ListView_SetTextColor(lv, C_TEXT);
     }
 
@@ -1060,6 +1126,7 @@ static void load_settings()
     SendMessageW(g_res, CB_SETCURSEL, res_index(ini_get(L"res_scale", L"1")), 0);
     SendMessageW(g_fxc, BM_SETCHECK, ini_get(L"fxc_o3", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(g_logo, BM_SETCHECK, ini_get(L"recomp_logo", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
+    SendMessageW(g_updchk, BM_SETCHECK, ini_get(L"update_check", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(g_fullscreen, BM_SETCHECK, ini_get(L"fullscreen", L"0") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
     SetWindowTextW(g_name, ini_get(L"name", L"").c_str());
 }
@@ -1726,13 +1793,13 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (r != g_game_running) {
             g_game_running = r;
             if (r) { g_launching = false; set_status(L"The game is running. F10 in game toggles mods and cheats."); }
-            else { set_status(L"The game closed."); reload(selected(g_mods_lv)); if (g_page == PAGE_SAVES) saves_refresh(); }
+            else { set_status(L"The game closed."); reload(selected(g_mods_lv)); if (g_page == PAGE_SAVES) saves_refresh(); if (g_page == PAGE_TROPHIES) trophies_refresh(); }
             update_buttons();
         }
         return 0;
     }
     case WM_HSCROLL:
-        if ((HWND)lp == g_volume) update_volume_text();
+        if ((HWND)lp == g_volume) { update_volume_text(); save_choice(ID_VOLUME); }
         return 0;
     case WM_NOTIFY: {
         NMHDR* n = (NMHDR*)lp;
@@ -1740,6 +1807,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             (n->hwndFrom == g_mods_lv || n->hwndFrom == g_cheats_lv)) {
             NMLISTVIEW* v = (NMLISTVIEW*)lp;
             if ((v->uChanged & LVIF_STATE) && ((v->uNewState ^ v->uOldState) & LVIS_STATEIMAGEMASK)) return TRUE;
+        }
+        if (n->code == LVN_ITEMCHANGED && !g_filling && n->hwndFrom == g_tr_lv) {
+            trophies_select(selected(g_tr_lv));
+            return 0;
         }
         if (n->code == LVN_ITEMCHANGED && !g_filling && n->hwndFrom == g_sv_lv) {
             EnableWindow(g_sv_btn[5], !g_game_running && !g_launching && !g_busy && selected(g_sv_lv) >= 0);
@@ -1773,8 +1844,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_COMMAND:
         if (saves_command(LOWORD(wp))) return 0;
+        if (trophies_command(LOWORD(wp))) return 0;
         switch (LOWORD(wp)) {
-        case ID_TAB0: case ID_TAB1: case ID_TAB2: show_page(LOWORD(wp) - ID_TAB0); break;
+        case ID_TAB0: case ID_TAB1: case ID_TAB2: case ID_TAB3: show_page(LOWORD(wp) - ID_TAB0); break;
         case 0xFFFF: fill_mods((int)lp); update_desc(); update_buttons(); break;
         case ID_UP: move_mod(-1); break;
         case ID_DOWN: move_mod(+1); break;
@@ -1786,9 +1858,14 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case ID_FOLDER: open_path(h, g_mods_dir); break;
+        case ID_MONITOR: case ID_RES: case ID_LANG:
+            if (HIWORD(wp) == CBN_SELCHANGE) save_choice(LOWORD(wp));
+            break;
+        case ID_FXC: case ID_LOGO: case ID_FULLSCREEN: save_choice(LOWORD(wp)); break;
         case ID_FPS:
             if (HIWORD(wp) == CBN_SELCHANGE)
             {
+                save_choice(ID_FPS);
                 const bool f60 = SendMessageW(g_fps, CB_GETCURSEL, 0, 0) != 1;
                 set_status(f60 ? L"60 FPS is experimental." : L"30 FPS: steady.");
                 if (f60) post_log(wstring(L"\r\n") + FPS60_WARN + L"\r\n");
@@ -1806,9 +1883,26 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case ID_DISCORD: open_path(h, DISCORD_URL); break;
+        case ID_UPDATE: open_path(h, UPDATE_PAGE); break;
+        case ID_UPDCHK: {
+            const bool on = SendMessageW(g_updchk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            ini_set(L"update_check", on ? L"1" : L"0");
+            if (on) update_start(); else ShowWindow(g_update, SW_HIDE);
+            break;
+        }
         }
         return 0;
     case WM_APP_LOG: { wstring* s = (wstring*)lp; log_text(*s); delete s; return 0; }
+    case WM_APP_UPDATE: {
+        wstring* v = (wstring*)lp;
+        if (SendMessageW(g_updchk, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            if (!IsWindowVisible(g_update)) post_log(L"Version " + *v + L" is out: " UPDATE_PAGE L"\r\n");
+            SetWindowTextW(g_update, (L"Get version " + *v).c_str());
+            ShowWindow(g_update, SW_SHOW);
+        }
+        delete v;
+        return 0;
+    }
     case WM_APP_TASK_DONE:
         g_busy = false;
         reload(selected(g_mods_lv));
@@ -1858,7 +1952,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CTLCOLORBTN: {
         HWND c = (HWND)lp; HDC dc = (HDC)wp;
         if (c == g_log) { SetTextColor(dc, C_TEXT); SetBkColor(dc, C_FIELD); return (LRESULT)g_field_brush; }
-        bool group = (GetWindowLongW(c, GWL_STYLE) & 0xF) == BS_GROUPBOX && msg == WM_CTLCOLORSTATIC;
+        bool group = msg == WM_CTLCOLORSTATIC && ((GetWindowLongW(c, GWL_STYLE) & 0xF) == BS_GROUPBOX || g_title.count(c));
         SetTextColor(dc, group ? C_LAVA : g_dim.count(c) ? C_DIM : C_TEXT);
         SetBkColor(dc, C_BG); SetBkMode(dc, group ? OPAQUE : TRANSPARENT);
         return (LRESULT)g_bg_brush;
@@ -1879,7 +1973,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (d->itemState & ODS_FOCUS) { InflateRect(&r, -4, -4); DrawFocusRect(d->hDC, &r); }
             return TRUE;
         }
-        if (d->hwndItem != g_play) break;
+        if (d->hwndItem != g_play && d->hwndItem != g_update) break;
         bool off = d->itemState & ODS_DISABLED, down = d->itemState & ODS_SELECTED;
         RECT r = d->rcItem;
         /* Lava gradient: hot top, deep orange bottom. */
@@ -1889,7 +1983,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         v[1].Red = GetRValue(b) << 8; v[1].Green = GetGValue(b) << 8; v[1].Blue = GetBValue(b) << 8;
         GRADIENT_RECT gr = {0, 1};
         GradientFill(d->hDC, v, 2, &gr, 1, GRADIENT_FILL_RECT_V);
-        wchar_t t[64]; GetWindowTextW(g_play, t, 64);
+        wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
         SetBkMode(d->hDC, TRANSPARENT);
         SetTextColor(d->hDC, off ? C_DIM : RGB(30, 12, 8));
         DrawTextW(d->hDC, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1941,6 +2035,14 @@ static wstring env(const wchar_t* n)
     return k && k < 512 ? b : L"";
 }
 
+/* A path as one quoted argument. A backslash at its end (a mounted disc, "G:\\") would escape the closing
+ * quote, so those are doubled. */
+static wstring quoted(const wstring& p)
+{
+    size_t n = 0; while (n < p.size() && p[p.size() - 1 - n] == L'\\') n++;
+    return L"\"" + p + wstring(n, L'\\') + L"\"";
+}
+
 /* --prepare: RecompLauncher's setup step. Builds the game (installer\windows\build_game.ps1) with no
  * window, printing "progress" lines; when this release is already built it says so and stops.
  *   --disc=<.iso, disc folder or PS3_DISC.SFB>   left out when rebuilding from what was kept
@@ -1951,8 +2053,8 @@ static int cli_prepare(int argc, wchar_t** argv)
                   L"\\installer\\windows\\build_game.ps1\" -Machine -IfNeeded";
     for (int i = 1; i < argc; i++) {
         wstring a = argv[i];
-        if (!a.compare(0, 7, L"--disc=") && a.size() > 7) cmd += L" -Disc \"" + a.substr(7) + L"\"";
-        else if (!a.compare(0, 8, L"--eboot=") && a.size() > 8) cmd += L" -Eboot \"" + a.substr(8) + L"\"";
+        if (!a.compare(0, 7, L"--disc=") && a.size() > 7) cmd += L" -Disc " + quoted(a.substr(7));
+        else if (!a.compare(0, 8, L"--eboot=") && a.size() > 8) cmd += L" -Eboot " + quoted(a.substr(8));
         else if (a == L"--install-vs") cmd += L" -InstallVs";
         else if (a == L"--background") cmd += L" -Background";
     }
@@ -2010,7 +2112,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     }
     if (g_root.empty()) {
         if (prepare || play_now) return 2;
-        MessageBoxW(nullptr, L"Put MotorStormLauncher.exe in the MotorStorm PC-ific Rift folder (next to play.bat).", L"PCific Rift Recomp", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Put MotorStormLauncher.exe in the MotorStorm PCific Rift folder (next to play.bat).", L"PCific Rift Recomp", MB_ICONERROR);
         return 1;
     }
     g_mods_dir = g_root + L"\\mods";
@@ -2071,6 +2173,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     HWND h = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, wx, wy,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, show);
+    update_start();
     /* Linux: say at once when the helper is missing, rather than after a Build game press times out.
      * Any helper answers a request, an unknown verb included (exit code 2). */
     if (g_wine)

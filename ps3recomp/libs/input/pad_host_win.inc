@@ -25,7 +25,16 @@ enum { GK_KBM = 0, GK_XBOX = 1, GK_PS = 2, GK_SWITCH = 3, GK_GENERIC = 4 };
 static volatile LONG s_glyph_kind = -1;    /* -1 = nothing seen yet */
 static int s_glyph_forced = -2;
 
-static void pad_glyph_touch(int kind) { InterlockedExchange(&s_glyph_kind, kind); }
+/* The device used last, for everything that is not one player's own (cellPad_host_glyph_kind_player).
+ * Two devices in use at once do not take turns: the shown one stays until it has been idle a moment. */
+static void pad_glyph_touch(int kind)
+{
+    static volatile LONGLONG at;
+    const LONGLONG now = (LONGLONG)GetTickCount64();
+    if (s_glyph_kind != kind && s_glyph_kind >= 0 && now - at < 700) return;
+    at = now;
+    InterlockedExchange(&s_glyph_kind, kind);
+}
 
 /* --------------------------------------------------------------- Steam filter */
 
@@ -387,6 +396,7 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
     ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (dv->kind == HK_SWITCH) pad_switch_init(dv);
     unsigned long long last_report = GetTickCount64(), sw_retry = GetTickCount64();
+    int quiet_said = 0, quiet_now = 0;
     int sw_got30 = 0;
     for (;;) {
         DWORD rd = 0;
@@ -395,8 +405,30 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
         if (!ReadFile(dv->h, buf, len, &rd, &ov)) {
             if (GetLastError() != ERROR_IO_PENDING) break;
             DWORD w = WaitForSingleObject(ov.hEvent, 500);
+            /* A generic pad may report only when something changes (the Stadia pad over
+             * Bluetooth sends nothing while held still), so its silence never means "let
+             * go": keep the last report and keep waiting on the same read. Taken for idle
+             * after 1.5 s, it lost every trigger and stick held steady. A pad that is
+             * switched off ends the read with an error. */
+            while (w == WAIT_TIMEOUT && dv->kind == HK_GENERIC) {
+                if (!quiet_now && quiet_said < 20 && GetTickCount64() - last_report > 1500) {
+                    EnterCriticalSection(&dv->cs);
+                    const PadHostState q = dv->st;
+                    LeaveCriticalSection(&dv->cs);
+                    quiet_now = 1;
+                    if (q.buttons || q.analog_lx != 128 || q.analog_ly != 128 || q.trigger_l2 || q.trigger_r2) {
+                        quiet_said++;
+                        printf("[cellPad] controller held still, no reports: kept (buttons 0x%04X, stick %d,%d, triggers %d,%d)\n",
+                               q.buttons, q.analog_lx, q.analog_ly, q.trigger_l2, q.trigger_r2);
+                        fflush(stdout);
+                    }
+                }
+                w = WaitForSingleObject(ov.hEvent, 500);
+            }
             if (w == WAIT_TIMEOUT) {
-                CancelIo(dv->h); GetOverlappedResult(dv->h, &ov, &rd, TRUE);
+                CancelIo(dv->h);
+                /* A report that came in just as the wait ran out is a report. */
+                if (GetOverlappedResult(dv->h, &ov, &rd, TRUE) && rd >= 10) goto got;
                 if (GetTickCount64() - last_report > 1500) {   /* silent: show as idle */
                     EnterCriticalSection(&dv->cs);
                     pad_host_release(&dv->st); dv->st.connected = 1;
@@ -410,7 +442,9 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
             if (!GetOverlappedResult(dv->h, &ov, &rd, FALSE)) break;
         }
         if (rd < 10) continue;
+    got:
         last_report = GetTickCount64();
+        quiet_now = 0;
         PadHostState s = dv->st;
         int ok = 1;
         const u8 id = buf[0];
@@ -669,7 +703,7 @@ static void pad_poll_hid(void)
         PadHidDev* dv = &s_hid[i];
         if (!dv->live) continue;
         if (pad_wheel_claims_hid(dv->vid, dv->pid)) continue;   /* claimed by the wheel since */
-        while (port < PAD_MAX_HOST_PORTS && s_host_state[port].connected) port++;
+        while (port < PAD_MAX_HOST_PORTS && s_host_state[port].connected && !s_port_stale[port]) port++;
         if (port >= PAD_MAX_HOST_PORTS) return;
         PadHostState s;
         EnterCriticalSection(&dv->cs);
@@ -690,6 +724,8 @@ static void pad_poll_hid(void)
         s.press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
         s.connected = 1;
         s_host_state[port] = s;
+        s_raw_gk[port] = pad_hid_glyph(dv);
+        s_port_stale[port] = 0;
         port++;
     }
 }
@@ -717,9 +753,23 @@ static void pad_merge_keyboard(PadHostState* pad, const PadHostState* kb)
     if (b & CELL_PAD_CTRL_R1) pad->press_r1 = 255;
 }
 
+int cellPad_host_glyph_kind(void);
+/* In split screen the icons are the players' own devices, from their places, and never follow
+ * what was touched last: player p's (0-based) in that player's view, player 1's in what is
+ * drawn once for all (the menus, which player 1 works). A place keeps its device's icons
+ * when the device is away for a moment. */
+static int pad_glyph_split(void) { return cellPad_split_on && cellPad_split_on(); }
+int cellPad_host_glyph_kind_player(int p)
+{
+    if (s_glyph_forced >= 0) return s_glyph_forced;
+    if (p >= 0 && p < PAD_MAX_HOST_PORTS && pad_glyph_split()) return s_port_gk[p];
+    return cellPad_host_glyph_kind();
+}
+
 int cellPad_host_glyph_kind(void)
 {
     if (s_glyph_forced >= 0) return s_glyph_forced;
+    if (pad_glyph_split()) return s_port_gk[0];
     LONG k = s_glyph_kind;
     if (k >= 0) return (int)k;
     /* Nothing touched yet: the first connected pad, else the keyboard. */

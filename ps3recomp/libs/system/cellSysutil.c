@@ -416,6 +416,10 @@ static s32 sysutil_language(void)
     return lang;
 }
 
+/* The system language (CELL_SYSUTIL_LANG_*) for host code: sceNpTrophy picks the
+ * trophy text in that language. */
+s32 cellSysutil_host_language(void) { return sysutil_language(); }
+
 s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
 {
     if (!value_ea)

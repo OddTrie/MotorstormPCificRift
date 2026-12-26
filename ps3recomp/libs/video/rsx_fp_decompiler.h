@@ -108,6 +108,9 @@ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy);
  * divided by S in the shader. Read once; S=1 leaves every program unchanged. */
 unsigned rsx_res_scale(void);
 unsigned rsx_res_scale2(void);   /* in halves: 3 = 1.5x */
+void rsx_res_scale2_split(int need2);   /* live: split screen on several monitors, in halves (0 = off) */
+unsigned rsx_res_scale2_wanted(void);
+void rsx_res_scale2_set(unsigned v);
 
 /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a

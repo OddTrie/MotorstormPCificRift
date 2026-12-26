@@ -254,6 +254,13 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
 
 static int s_port_xi[PAD_MAX_HOST_PORTS];   /* port is fed by a real XInput pad (rumble) */
 static int s_port_slot[PAD_MAX_HOST_PORTS]; /* ...and from which XInput slot */
+static int s_raw_gk[PAD_MAX_HOST_PORTS];    /* GK_*: the kind of pad the controller polls put here */
+static int s_port_gk[PAD_MAX_HOST_PORTS];   /* ...and what plays this port once players are placed */
+/* A port no XInput pad filled this poll. It is released only at the end of
+ * the poll (keyboard placement), not in between: a read from another thread
+ * must not see player 2 unplugged while an HID pad is about to refill it
+ * (the game pauses for a missing player). */
+static int s_port_stale[PAD_MAX_HOST_PORTS];
 #ifdef _WIN32
 #include "pad_host_win.inc"
 #endif
@@ -319,6 +326,15 @@ int (*volatile cellPad_host_menu_input)(unsigned buttons) = 0;
 volatile int cellPad_host_select_chord = 0;
 
 volatile int cellPad_pad_bind[CELLPAD_PB_COUNT] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+volatile int cellPad_kb_player = 0;
+int (*volatile cellPad_split_on)(void) = 0;   /* cellPad_ui.h */
+volatile int cellPad_ctl_n;
+volatile int cellPad_ctl_key[CELLPAD_CTL_MAX];
+volatile unsigned cellPad_ctl_btn[CELLPAD_CTL_MAX];
+volatile int cellPad_claim[4] = { -1, -1, -1, -1 };
+volatile unsigned cellPad_ctl_kb;
+volatile int cellPad_block_others;
+volatile unsigned cellPad_file_btn[4];
 volatile unsigned cellPad_host_pad_raw;
 
 /* A pad button's pressure: the trigger for L2/R2, the pressure byte where the
@@ -502,6 +518,13 @@ static int pad_host_window_focused(void)
     return pid == GetCurrentProcessId();
 }
 
+/* The port the keyboard plays on. With no controller it is port 0. With one,
+ * the keyboard is a player of its own on the next free port, so a controller
+ * and the keyboard can play split-screen; PAD_KB_SHARED=1 keeps it on port 0
+ * with the controller as before. */
+static int s_kb_port = 0;
+static int s_kb_own = 0;          /* s_kb_port is the keyboard's alone (not merged) */
+static PadHostState s_kb_wrote;   /* what the keyboard last put on its port */
 /* Fills *hs from the keyboard; returns 0 when the keyboard is off. */
 static int pad_poll_keyboard(PadHostState* hs)
 {
@@ -597,7 +620,7 @@ static int pad_poll_keyboard(PadHostState* hs)
     } else {
         for (int a = 0; a < CELLPAD_KB_COUNT; a++)
             if (act_btn[a] && pad_kb_act(a)) btns |= act_btn[a];
-        btns = pad_menu_keys(btns, s_host_state[0].connected ? s_host_state[0].buttons : 0);
+        btns = pad_menu_keys(btns, !s_kb_own && s_host_state[0].connected ? s_host_state[0].buttons : 0);
     }
 
     /* Look keys (I/J/K/L): right stick, drive layout only. Real keys even
@@ -639,7 +662,7 @@ static int pad_poll_keyboard(PadHostState* hs)
 
     { static int said = 0;
       if (!said && btns) { said = 1;
-          printf("[cellPad] keyboard active on port 0%s\n", s_kb_hooked ? " (physical keys only)" : "");
+          printf("[cellPad] keyboard active on port %d%s\n", s_kb_port, s_kb_hooked ? " (physical keys only)" : "");
           fflush(stdout); } }
     return 1;
 }
@@ -747,14 +770,23 @@ static void pad_poll_xinput(void)
             printf("[cellPad] XInput %d is port %d\n", i, port);
             fflush(stdout);
         }
+        if (s_kb_own && port == s_kb_port) { s_port_xi[port] = 0; port++; }   /* the keyboard's player */
+        if (port >= PAD_MAX_HOST_PORTS) break;
         s_host_state[port] = got[i];
+        s_port_stale[port] = 0;
         s_port_xi[port] = 1;
         s_port_slot[port] = i;
+        s_raw_gk[port] = GK_XBOX;
         port++;
     }
     for (; port < PAD_MAX_HOST_PORTS; port++) {
-        pad_host_release(&s_host_state[port]);
         s_port_xi[port] = 0;
+        /* The keyboard's own port: it is filled again later in this poll, and
+         * a read from another thread in between must not see it unplugged
+         * (the game pauses for a missing player 2). Merged into port 0 it is
+         * not its own, and port 0 is released like the rest. */
+        if (s_kb_own && port == s_kb_port) continue;
+        s_port_stale[port] = s_host_state[port].connected;   /* released at the end of the poll */
     }
 }
 
@@ -1072,21 +1104,115 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
+    /* The keyboard's port still holds what it wrote last poll (left there for
+     * readers on other threads): the controller polls skip it. */
+    const int kb_kept = s_kb_own && !memcmp(&s_host_state[s_kb_port], &s_kb_wrote, sizeof s_kb_wrote);
 #if PAD_BACKEND_XINPUT && defined(_WIN32)   /* controller bindings (cellPad_ui.h) */
-    cellPad_host_pad_raw = s_host_state[0].connected ? s_host_state[0].buttons : 0;
-    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) pad_remap(&s_host_state[_i]);
+    { int c = 0;   /* the first controller's physical buttons, wherever the keyboard is */
+      while (c < PAD_MAX_HOST_PORTS && (!s_host_state[c].connected || s_port_stale[c] || (kb_kept && c == s_kb_port))) c++;
+      cellPad_host_pad_raw = c < PAD_MAX_HOST_PORTS ? s_host_state[c].buttons : 0; }
+    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++)
+        if (!(kb_kept && _i == s_kb_port)) pad_remap(&s_host_state[_i]);   /* keys have their own bindings */
 #endif
 #ifdef _WIN32
-    const u16 pad0 = s_host_state[0].connected ? s_host_state[0].buttons : 0;
-    u16 kb0 = 0;
+    u16 pad0 = 0, kb0 = 0;
     { PadHostState kb;
-      if (pad_poll_keyboard(&kb)) {
+      /* PAD_TEST_PAD=<n> (1 if no number): act as if n idle controllers were
+       * connected, in the free ports (tests of the keyboard beside them;
+       * PAD_FILE / PAD_FILE_PORT then plays one). */
+      static int shared = -1, test_pad = 0;
+      if (shared < 0) { shared = !MS_SPLIT_EXTRAS || getenv("PAD_KB_SHARED") ? 1 : 0;
+          const char* t = getenv("PAD_TEST_PAD");
+          test_pad = t ? (atoi(t) > 0 ? atoi(t) : 1) : 0;
+          if (test_pad > PAD_MAX_HOST_PORTS) test_pad = PAD_MAX_HOST_PORTS; }
+      /* The controllers, in port order, the keyboard's own port left out. */
+      PadHostState ctl[PAD_MAX_HOST_PORTS]; int cxi[PAD_MAX_HOST_PORTS], csl[PAD_MAX_HOST_PORTS], cgk[PAD_MAX_HOST_PORTS], nctl = 0;
+      for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
+          if (s_host_state[p].connected && !s_port_stale[p] && !(kb_kept && p == s_kb_port)) {
+              ctl[nctl] = s_host_state[p]; cxi[nctl] = s_port_xi[p]; csl[nctl] = s_port_slot[p]; cgk[nctl] = s_raw_gk[p]; nctl++; }
+      if (s_nohost && test_pad) nctl = 0;   /* nothing re-reads a test pad: keys merged into it would stay held */
+      while (nctl < test_pad) { pad_host_release(&ctl[nctl]); ctl[nctl].connected = 1; cxi[nctl] = 0; csl[nctl] = 0; cgk[nctl] = GK_XBOX; nctl++; }
+      /* Claimed controllers (cellPad_claim) first, at their players' places, then the rest:
+       * ctl[] becomes the order the ports are filled in. Keys: XInput slot, else 16 + place. */
+      { int key[PAD_MAX_HOST_PORTS];
+        for (int i = 0, h = 0; i < nctl; i++) key[i] = cxi[i] ? csl[i] : 16 + h++;
+        cellPad_ctl_n = 0;
+        for (int i = 0; i < nctl && i < CELLPAD_CTL_MAX; i++) { cellPad_ctl_key[i] = key[i]; cellPad_ctl_btn[i] = ctl[i].buttons; }
+        cellPad_ctl_n = nctl < CELLPAD_CTL_MAX ? nctl : CELLPAD_CTL_MAX;
+        int any = 0; for (int p = 0; p < 4; p++) any |= cellPad_claim[p] >= 0;
+        if (any) {
+            PadHostState c2[PAD_MAX_HOST_PORTS]; int x2[PAD_MAX_HOST_PORTS], s2[PAD_MAX_HOST_PORTS], g2[PAD_MAX_HOST_PORTS], used[PAD_MAX_HOST_PORTS] = {0};
+            int slot[PAD_MAX_HOST_PORTS]; for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) slot[p] = -1;
+            for (int p = 0; p < 4 && p < PAD_MAX_HOST_PORTS; p++)
+                for (int i = 0; i < nctl; i++) if (!used[i] && cellPad_claim[p] == key[i]) { slot[p] = i; used[i] = 1; break; }
+            int n2 = 0, next = 0;
+            for (int p = 0; p < PAD_MAX_HOST_PORTS && n2 < nctl; p++) {
+                if (p < 4 && cellPad_claim[p] == -2) continue;   /* the keyboard's player (cellPad_kb_player) */
+                int i = slot[p];
+                if (i < 0) { while (next < nctl && used[next]) next++; if (next >= nctl) continue; i = next; used[i] = 1; }
+                c2[n2] = ctl[i]; x2[n2] = cxi[i]; s2[n2] = csl[i]; g2[n2] = cgk[i]; n2++;
+            }
+            for (int i = 0; i < n2; i++) { ctl[i] = c2[i]; cxi[i] = x2[i]; csl[i] = s2[i]; cgk[i] = g2[i]; }
+        } }
+      const int pad_on = nctl > 0 && (!s_nohost || test_pad);
+      if (!pad_on) nctl = 0;
+      const int kb_on = pad_poll_keyboard(&kb);
+      cellPad_ctl_kb = kb_on ? kb.buttons : 0;
+      /* Where the keyboard plays: its own player (cellPad_kb_player, or after
+       * the controllers), or merged into port 0 (alone, PAD_KB_SHARED=1, or
+       * four controllers and no player chosen). */
+      int kp = 0, own = 0;
+      if (kb_on && pad_on && !shared) {
+          const int want = cellPad_kb_player;
+          kp = (want >= 1 && want <= PAD_MAX_HOST_PORTS) ? want - 1 : nctl;
+          if (kp > nctl) kp = nctl;   /* no gaps */
+          own = kp < PAD_MAX_HOST_PORTS;
+          if (!own) kp = 0;
+      }
+      if (kb_on && (kp != s_kb_port || own != s_kb_own)) {
+          if (own) printf("[cellPad] keyboard is player %d (%d controller%s)\n", kp + 1, nctl, nctl == 1 ? "" : "s");
+          else printf("[cellPad] keyboard is on port 0%s\n", pad_on ? " with the controller" : "");
+          fflush(stdout);
+      }
+      /* The controllers fill the other ports in order. Unchanged ports are not
+       * rewritten, so a reader on another thread never sees a port swap. */
+      for (int p = 0, q = 0; p < PAD_MAX_HOST_PORTS; p++) {
+          s_port_stale[p] = 0;
+          if (own && p == kp) { s_port_xi[p] = 0; s_port_gk[p] = GK_KBM; continue; }
+          if (q < nctl) {
+              if (memcmp(&s_host_state[p], &ctl[q], sizeof ctl[q])) s_host_state[p] = ctl[q];
+              s_port_xi[p] = cxi[q]; s_port_slot[p] = csl[q]; s_port_gk[p] = cgk[q]; q++;
+          } else if (s_host_state[p].connected && !(p == 0 && kb_on && !own)) {
+              pad_host_release(&s_host_state[p]); s_port_xi[p] = 0;
+          }
+      }
+      if (nctl) pad0 = s_host_state[own && kp == 0 ? 1 : 0].buttons;
+      s_kb_port = kp; s_kb_own = own;
+      if (kb_on) {
           kb0 = kb.buttons;
-          if (s_host_state[0].connected && !s_nohost) pad_merge_keyboard(&s_host_state[0], &kb);
+          /* The port's own settings page (PCific) is read from port 0: there
+           * the keyboard and the first controller both drive it, as they do in
+           * every menu and race outside split screen. */
+          const int split = !cellPad_split_on || cellPad_split_on();
+          const int host = !split || (cellPad_host_ui_state && cellPad_host_ui_state() == CELLPAD_UI_HOST);
+          static int said_split = -1;
+          if (own && split != said_split) { said_split = split;
+              printf("[cellPad] keyboard %s\n", split ? "plays its own player" : "and the first controller both drive player 1"); fflush(stdout); }
+          if (own) {
+              s_host_state[kp] = kb;
+              if (host && kp) {
+                  pad_merge_keyboard(&s_host_state[0], &kb);
+                  PadHostState idle; pad_host_release(&idle); idle.connected = 1;
+                  s_host_state[kp] = idle;
+              } else if (host && nctl) pad_merge_keyboard(&s_host_state[0], &s_host_state[1]);
+              s_kb_wrote = s_host_state[kp];
+          }
+          else if (pad_on) pad_merge_keyboard(&s_host_state[0], &kb);
           else s_host_state[0] = kb;
       } }
 #if PAD_BACKEND_XINPUT
-    if (!s_nohost || cellPad_wheel_active()) pad_wheel_merge(&s_host_state[0]);
+    /* The wheel joins the first controller's port, not the keyboard's own. */
+    if (!s_nohost || cellPad_wheel_active()) pad_wheel_merge(&s_host_state[s_kb_own && s_kb_port == 0 ? 1 : 0]);
 #endif
     /* One line per Start press and per pause, with where the Start came from:
      * a pad (XInput/HID on port 0) or the keyboard (Enter/Esc, or keys that
@@ -1376,31 +1502,40 @@ skip_inject: ;
      *   echo 0x0040 4 > pad.txt  # DOWN for 4 reports (menus auto-repeat a
      *                            # long hold; the default is 40)
      */
-    { static int s_pf = -1; static char pf_path[512];
-      static unsigned held_mask = 0; static int held_n = 0;
-      if (s_pf < 0) { const char* e = getenv("PAD_FILE");
-                      s_pf = (e && *e) ? 1 : 0;
-                      if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
-      if (s_pf && port_no == 0) {
-          if (held_n <= 0) {
-              FILE* f = fopen(pf_path, "rb");
+    /* PAD_FILE_PORT=<n> moves PAD_FILE to port n; PAD_FILE2..PAD_FILE4 play
+     * ports 1..3 the same way (tests of up to four players). */
+    { static int s_pf = -1; static char pf_path[PAD_MAX_HOST_PORTS][512];
+      static unsigned held_mask[PAD_MAX_HOST_PORTS]; static int held_n[PAD_MAX_HOST_PORTS];
+      if (s_pf < 0) { s_pf = 0;
+          const char* e = getenv("PAD_FILE"); const char* pp = getenv("PAD_FILE_PORT");
+          const int p0 = pp ? atoi(pp) : 0;
+          if (e && *e && p0 >= 0 && p0 < PAD_MAX_HOST_PORTS) { snprintf(pf_path[p0], sizeof pf_path[p0], "%s", e); s_pf = 1; }
+          for (int k = 1; k < PAD_MAX_HOST_PORTS; k++) {
+              char nm[16]; snprintf(nm, sizeof nm, "PAD_FILE%d", k + 1);
+              const char* f = getenv(nm);
+              if (f && *f) { snprintf(pf_path[k], sizeof pf_path[k], "%s", f); s_pf = 1; } } }
+      const int pk = (int)port_no;
+      if (s_pf && pk < PAD_MAX_HOST_PORTS && pf_path[pk][0]) {
+          if (held_n[pk] <= 0) {
+              FILE* f = fopen(pf_path[pk], "rb");
               if (f) {
                   char buf[64]; buf[0] = 0;
                   if (fgets(buf, sizeof buf, f)) {
                       char* rest;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
                       int n = (int)strtol(rest, 0, 0);
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
-                               printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                      if (m) { held_mask[pk] = m; held_n[pk] = n > 0 ? n : 40;
+                               printf("[cellPad] PAD_FILE press 0x%04X (port %d)\n", m, pk); fflush(stdout); }
                   }
                   fclose(f);
-                  if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
+                  if (held_n[pk] > 0) { FILE* w = fopen(pf_path[pk], "wb"); if (w) fclose(w); }
               }
           }
-          if (held_n > 0) {
-              if (data->len > 0) held_n--;
-              data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
-              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+          if (pk < 4) cellPad_file_btn[pk] = held_n[pk] > 0 ? held_mask[pk] : 0;
+          if (held_n[pk] > 0) {
+              if (data->len > 0) held_n[pk]--;
+              data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask[pk] & 0xFF);
+              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask[pk] >> 8) & 0xFF); }
       } }
 
     /* Analog sticks */
@@ -1517,6 +1652,13 @@ skip_inject: ;
         if (!chord && !sel && now < give_until) chord_add = SEL;
         prev_start = start;
     }
+    if (port_no != 0 && cellPad_block_others) {   /* the split-screen pop-up is open */
+        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = 0;
+        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = 0;
+        data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 128;
+        data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128;
+        for (int k = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; k <= CELL_PAD_BTN_OFFSET_PRESS_R2; k++) data->button[k] = 0;
+    } else
     if (port_no == 0 && cellPad_host_menu_input &&
         cellPad_host_menu_input((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) |
                                 (unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8)) {

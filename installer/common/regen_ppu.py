@@ -287,6 +287,15 @@ def main(root, elf, sdk_tools, src_tools):
     patch_dir(out)
     verify(out)
 
+# The game's screen shape (func_00437FA8): split screen gives every view the shape it is
+# shown at (ms_aspect_get, src/main.cpp).
+def patch_aspect(s):
+    a, b = fn_body(s, "00437FA8"); body = s[a:b]
+    for off in ("0x72E4", "0x72E0"):
+        t = "{ uint32_t tmp = vm_read32(ctx->gpr[2] + %s); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[1] = ftmp; }\n        return;" % off
+        body = once(body, t, t.replace("return;", "ms_aspect_get(ctx);\n        return;"))
+    return s[:a] + 'extern "C" void ms_aspect_get(ppu_context* ctx);\n' + body + s[b:]
+
 def patch_dir(out):
     edit(os.path.join(out, "ppu_recomp.h"), patch_header)
     # The function edits: find the chunk that holds each function (chunking is stable, but look anyway).
@@ -301,7 +310,8 @@ def patch_dir(out):
                       ("void func_000E3600(ppu_context* ctx) {", patch_keys),
                       ("void func_0044D5E8(ppu_context* ctx) {", patch_cells),
                       ("void func_003C2270(ppu_context* ctx) {", patch_prefetch),
-                      ("void func_00BD3E00(ppu_context* ctx) {", patch_sweep)):
+                      ("void func_00437FA8(ppu_context* ctx) {", patch_aspect),
+                       ("void func_00BD3E00(ppu_context* ctx) {", patch_sweep)):
         hit = [n for n in sorted(os.listdir(out)) if n.endswith(".cpp") and fn in open(os.path.join(out, n), encoding="latin-1").read()]
         if len(hit) != 1:
             sys.exit(f"{fn}: found in {len(hit)} files")

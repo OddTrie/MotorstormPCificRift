@@ -1,4 +1,4 @@
-/* mod_loader.cpp -- mods for MotorStorm PC-ific Rift.
+/* mod_loader.cpp -- mods for MotorStorm PCific Rift.
  *
  * Layout (mods/ beside the exe, or one folder up, or MODS_DIR):
  *
@@ -28,6 +28,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../ui_font.h"
+#include "../../ps3recomp/libs/input/cellPad_ui.h"   /* MS_SPLIT_EXTRAS */
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -340,7 +342,7 @@ static void save_config_locked()
     std::string p = g_dir + "\\mods.toml";
     FILE* f = fopen(p.c_str(), "wb");
     if (!f) { MLOG("can't write %s", p.c_str()); return; }
-    fprintf(f, "# MotorStorm PC-ific Rift mods. Written by the game; edit freely while it is closed.\n"
+    fprintf(f, "# MotorStorm PCific Rift mods. Written by the game; edit freely while it is closed.\n"
                "# Mods load top to bottom: when two replace the same file, the lower one wins.\n"
                "# F10 in game toggles mods and cheats.\n\n[mods]\n");
     for (auto& m : g_mods) fprintf(f, "\"%s\" = %s\n", m.id.c_str(), m.enabled ? "true" : "false");
@@ -553,6 +555,9 @@ static bool read_at(HANDLE fh, uint64_t off, void* dst, size_t n)
 struct Gfx { int shadows = 2, effects = 2, detail = 2, blur = 1, debris = 1; };
 static Gfx g_gfx;
 static bool g_gfx_on = false;
+/* Split screen on several monitors (MS_MULTISCREEN): each player's view fills a
+ * monitor, so it gets the one-view model detail (gfx_patch). */
+static bool g_gfx_ms = false;
 static const char kGfxFile[] = "scripts/viewportquality.xml";
 
 static void gfx_load()
@@ -572,6 +577,8 @@ static void gfx_load()
     const Gfx d;
     g_gfx_on = g_gfx.shadows != d.shadows || g_gfx.effects != d.effects || g_gfx.detail != d.detail ||
                g_gfx.blur != d.blur || g_gfx.debris != d.debris;
+    { const char* m = getenv("MS_MULTISCREEN"); g_gfx_ms = MS_SPLIT_EXTRAS && m && *m && strcmp(m, "0") != 0; }
+    if (g_gfx_ms) { g_gfx_on = true; MLOG("graphics: split screen on several monitors, one-view model detail for every view"); }
     MLOG("graphics: shadows %d, effects %d, detail %d, motion blur %d, debris %d%s", g_gfx.shadows, g_gfx.effects,
          g_gfx.detail, g_gfx.blur, g_gfx.debris, g_gfx_on ? "" : " (defaults, game file unchanged)");
 }
@@ -581,7 +588,27 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
 {
     std::string s(in.begin(), in.end()), out, group;
     out.reserve(s.size() + 256);
-    int edits = 0;
+    int edits = 0, nvp = 0;
+    /* The one-view model detail, per group (g_gfx_ms). */
+    static const char* const kLod[] = { "lodBias", "minimumLod", "cullThreshold", "shadowCullThreshold" };
+    std::map<std::string, std::vector<std::string>> one;
+    if (g_gfx_ms) {
+        const size_t a = s.find("<ViewportConfig numViewports=\"1\"");
+        const size_t z = a == std::string::npos ? a : s.find("</ViewportConfig>", a);
+        std::string g;
+        for (size_t p = a; p != std::string::npos && p < z; ) {
+            const size_t lt = s.find('<', p + 1); if (lt == std::string::npos || lt >= z) break;
+            const size_t gt = s.find('>', lt); if (gt == std::string::npos) break;
+            const std::string t = s.substr(lt, gt + 1 - lt);
+            auto attr = [&](const char* k) { const std::string q = std::string(k) + "=\"";
+                size_t b = t.find(" " + q); if (b == std::string::npos) b = t.find("\t" + q);
+                if (b == std::string::npos) return std::string("\x01");
+                b += q.size() + 1; return t.substr(b, t.find('"', b) - b); };
+            if (!t.compare(0, 7, "<Group ")) g = attr("name");
+            else if (!t.compare(0, 14, "<GroupSettings")) { auto& v = one[g]; for (const char* k : kLod) v.push_back(attr(k)); }
+            p = gt;
+        }
+    }
     size_t i = 0;
     while (i < s.size()) {
         const size_t lt = s.find('<', i);
@@ -611,6 +638,16 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
         };
         auto setf = [&](const char* a, double v) { char t[32]; snprintf(t, sizeof t, "%.6f", v); set(a, t); };
         auto scale = [&](const char* a, double f) { double v; if (num(a, v)) setf(a, v * f); };
+        if (name == "ViewportConfig" || name == "GlobalConfig") { double n; nvp = num("numViewports", n) ? (int)n : 0; }
+        /* Split screen on several monitors: no dynamic resolution. Each view shrank to 70%
+         * of its quarter whenever a frame ran long (blurry, and the split detection lost it).
+         * Minimum scale 1 rather than variableScaling="false": the file must keep its length
+         * (two bytes longer hung the boot on an SPU wait). */
+        if (name == "ViewportScaling" && g_gfx_ms && nvp > 1) setf("variableScalingMin", 1.0);
+        if (name == "GroupSettings" && g_gfx_ms && nvp > 1 && one.count(group)) {
+            const auto& v = one[group];
+            for (size_t k = 0; k < v.size(); k++) if (v[k] != "\x01") set(kLod[k], v[k]);
+        }
         if (name == "Group") {
             size_t b, e; group = find_attr("name", b, e) ? tag.substr(b, e - b) : "";
         } else if (name == "General") {
@@ -1444,9 +1481,9 @@ static const wchar_t* glyph_cap_label(int g)
 static int draw_glyph(HDC dc, int x, int yc, int g, int kind, COLORREF bg)
 {
     const int Q = 4, H = kGlyph;
-    static HFONT cap1 = CreateFontA(-11, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI");
-    static HFONT cap4 = CreateFontA(-11 * Q, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI");
-    static HFONT let4 = CreateFontA(-12 * Q, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI");
+    static HFONT cap1 = CreateFontA(-11, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name());
+    static HFONT cap4 = CreateFontA(-11 * Q, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name());
+    static HFONT let4 = CreateFontA(-12 * Q, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name());
     const wchar_t* cap = glyph_cap_label(g);
     int W = H;
     if (cap) {
@@ -1508,9 +1545,9 @@ static int draw_glyph(HDC dc, int x, int yc, int g, int kind, COLORREF bg)
 
 static void menu_paint(HDC dc, int w, int h)
 {
-    static HFONT big = CreateFontA(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-    static HFONT fnt = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-    static HFONT sml = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    static HFONT big = CreateFontA(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_font_name());
+    static HFONT fnt = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_font_name());
+    static HFONT sml = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_font_name());
     const COLORREF bgc = RGB(16, 18, 24);
     RECT rc = { 0, 0, w, h };
     HBRUSH bg = CreateSolidBrush(bgc); FillRect(dc, &rc, bg); DeleteObject(bg);
@@ -1728,7 +1765,7 @@ static bool hud_surface(int d)
     mk(g_hud_dc, g_hud_bmp, g_hud_px);
     mk(g_txt_dc, g_txt_bmp, g_txt_px);
     for (HFONT* f : { &g_f_num, &g_f_lab, &g_f_unit }) if (*f) { DeleteObject(*f); *f = NULL; }
-    auto font = [&](int px, int wt) { return CreateFontA(-px, 0, 0, 0, wt, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); };
+    auto font = [&](int px, int wt) { return CreateFontA(-px, 0, 0, 0, wt, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name()); };
     g_f_num = font(std::max(10, d * 23 / 100), FW_BOLD);
     g_f_lab = font(std::max(7, d * 66 / 1000), FW_SEMIBOLD);
     g_f_unit = font(std::max(7, d * 72 / 1000), FW_SEMIBOLD);
@@ -1881,7 +1918,7 @@ static void toast_tick()
             SelectObject(dc, bm); px = (uint32_t*)bits; cw = w; ch = h;
         }
         if (!f || fh != h) { if (f) DeleteObject(f); fh = h;
-            f = CreateFontA(-(int)(24 * s), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); }
+            f = CreateFontA(-(int)(24 * s), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name()); }
         RECT all = { 0, 0, w, h }; FillRect(dc, &all, (HBRUSH)GetStockObject(BLACK_BRUSH));
         SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
         DrawTextA(dc, text, -1, &all, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -2028,7 +2065,8 @@ extern "C" void mods_init(void)
         Mod m; m.id = *it; m.enabled = o.second; g_mods.push_back(m);
         found.erase(it);
     }
-    for (auto& f : found) { Mod m; m.id = f; m.enabled = true; g_mods.push_back(m); MLOG("new mod '%s', enabled", f.c_str()); }
+    /* new ones: on, but the bundled examples start off (the zip has no mods.toml) */
+    for (auto& f : found) { Mod m; m.id = f; m.enabled = lower(f).rfind("example_", 0) != 0; g_mods.push_back(m); MLOG("new mod '%s', %s", f.c_str(), m.enabled ? "enabled" : "off (example)"); }
 
     for (int i = 0; i < (int)g_mods.size(); i++) {
         Mod& m = g_mods[i];
@@ -2068,7 +2106,9 @@ extern "C" void mods_init(void)
             mix(kv.first.data(), kv.first.size() + 1);
             mix(&a.nFileSizeLow, 4); mix(&a.nFileSizeHigh, 4); mix(&a.ftLastWriteTime, 8);
         }
-        if (g_gfx_on) { static const char tag[] = "gfx1"; mix(tag, sizeof tag); mix(&g_gfx, sizeof g_gfx); }
+        /* Bump the tag whenever gfx_patch writes different bytes: the FIOS cache keeps the old
+         * TOC otherwise (stale offsets: boot hang or "fios read archive error"). */
+        if (g_gfx_on) { static const char tag[] = "gfx2"; mix(tag, sizeof tag); mix(&g_gfx, sizeof g_gfx); mix(&g_gfx_ms, sizeof g_gfx_ms); }
         if (g_cam_on) { static const char tag[] = "cam3"; mix(tag, sizeof tag); mix(&g_cam_shake, sizeof g_cam_shake); mix(&g_cam_zoom, sizeof g_cam_zoom); }
         char stamp[32]; snprintf(stamp, sizeof stamp, "%016llx", (unsigned long long)h);
         const std::string root = g_dir + "\\_cache\\hdd1";

@@ -4,6 +4,7 @@
  * cellPad_host_glyph_kind() says which device was used last. */
 #pragma once
 #include <windows.h>
+#include "ui_font.h"
 #include <string.h>
 #include <algorithm>
 #include <string>
@@ -27,7 +28,7 @@ inline int pad_glyph_draw(HDC dc, int x, int yc, int H, int g, int kind, COLORRE
 {
     const int Q = 4;
     auto mk = [](int px, int weight) {
-        return CreateFontA(-std::max(6, px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); };
+        return CreateFontA(-std::max(6, px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name()); };
     const int cap_px = H * 11 / 18, let_px = H * 12 / 18;
     int W = H;
     std::wstring wcap;                           /* cap is UTF-8 (Ø, Ä...) */

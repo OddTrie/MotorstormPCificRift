@@ -208,6 +208,8 @@ static inline int mfc_is_fence(uint32_t cmd)
 
 /* PUT copy plus the reservation-line contract (see the comment in
  * mfc_do_transfer_full's PUT branch). Shared by the fast path. */
+/* Film pictures: see rsx_film_put in cellGcmSys.c. */
+extern volatile int g_film_n; extern void rsx_film_put(uint32_t ea, uint32_t size);
 static inline void mfc_put_coherent(spu_context* spu, uint32_t ea, uint8_t* ls_ptr,
                                     uint8_t* ea_ptr, uint32_t size)
 {
@@ -853,6 +855,7 @@ static int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t ea,
          * reserved between the scan and the end of the copy. That peer's
          * snapshot may be torn, so it gets its event and loses its reservation
          * rather than committing against a line it never saw whole. */
+        if (g_film_n) rsx_film_put((uint32_t)ea, size);
         mfc_put_coherent(spu, (uint32_t)ea, ls_ptr, ea_ptr, size);
         /* Tell whoever is listening where this PUT landed.
          *
@@ -992,6 +995,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             }
         } else if (mfc_is_put(cmd) && !(e < 0x40005000u && e + size > 0x40003000u)) {
             extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+            if (__builtin_expect(g_film_n, 0)) rsx_film_put(e, size);
             mfc_put_coherent(spu, e, ls_ptr, ea_ptr, size);
             if (g_spu_put_hook) g_spu_put_hook(e, size);
             return 0;
