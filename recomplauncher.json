@@ -204,7 +204,7 @@
     "{install}/mods/mods.toml"
   ],
   "folders": {
-    "game": [{ "path": "{install}/game" }],
+    "game": [{ "path": "{install}/game/disc" }],
     "logs": [{ "path": "{install}/analysis/play60" }],
     "mods": [{ "path": "{install}/mods" }]
   },
