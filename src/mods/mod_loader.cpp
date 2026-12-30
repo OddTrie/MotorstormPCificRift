@@ -700,7 +700,9 @@ static std::vector<uint8_t> gfx_patch(const std::vector<uint8_t>& in)
  * reads its tuning from data/camera_config_files/: each vehicle's
  * <name>_cams.txt and chase_cameras/<name>_chase_cam_standard.txt.
  *  - Camera shake off: CHASE_SHAKE_SLOW/FAST_AMOUNT become 0 (the camera's own
- *    shake, which grows with speed, so it is strongest when boosting).
+ *    shake, which grows with speed, so it is strongest when boosting), and so
+ *    does VIBRATION in <name>_cams.txt: a second one, which turns the view back
+ *    and forth every 1/60 s (speed-scaled, x5 when boosting).
  *  - Camera zoom off: the view holds its widest, the width the game zooms out
  *    to when boosting, instead of swinging with acceleration and boost. The
  *    acceleration terms (FOV_ZOOM_ACCEL/DECEL/ACCEL_BOOST_FACTOR) make almost
@@ -746,6 +748,7 @@ static std::vector<uint8_t> cam_patch(const std::vector<uint8_t>& in, int* edits
     struct Key { const char* name; const char* value; bool zoom; };
     static const Key kKeys[] = {
         { "CHASE_SHAKE_SLOW_AMOUNT", "  0.0 0.0 0.0", false }, { "CHASE_SHAKE_FAST_AMOUNT", "  0.0 0.0 0.0", false },
+        { "VIBRATION", " 0.0 0.0 0.0 0.0 0.0", false },
         { "FOV_ZOOM_SPEED_MINIMUM", " -100.0", true }, { "FOV_ZOOM_SPEED_FACTOR", " 100.0", true },
         { "FOV_ZOOM_SPEED_BOOST_FACTOR", " 100.0", true },
         { "FOV_ZOOM_ACCEL_FACTOR", " 0.0", true }, { "FOV_ZOOM_DECEL_FACTOR", " 0.0", true },
@@ -2109,7 +2112,7 @@ extern "C" void mods_init(void)
         /* Bump the tag whenever gfx_patch writes different bytes: the FIOS cache keeps the old
          * TOC otherwise (stale offsets: boot hang or "fios read archive error"). */
         if (g_gfx_on) { static const char tag[] = "gfx2"; mix(tag, sizeof tag); mix(&g_gfx, sizeof g_gfx); mix(&g_gfx_ms, sizeof g_gfx_ms); }
-        if (g_cam_on) { static const char tag[] = "cam3"; mix(tag, sizeof tag); mix(&g_cam_shake, sizeof g_cam_shake); mix(&g_cam_zoom, sizeof g_cam_zoom); }
+        if (g_cam_on) { static const char tag[] = "cam4"; mix(tag, sizeof tag); mix(&g_cam_shake, sizeof g_cam_shake); mix(&g_cam_zoom, sizeof g_cam_zoom); }
         char stamp[32]; snprintf(stamp, sizeof stamp, "%016llx", (unsigned long long)h);
         const std::string root = g_dir + "\\_cache\\hdd1";
         std::string old;

@@ -51,6 +51,8 @@ extern volatile float cellAudio_host_volume;
 extern int (*volatile rsx_host_overlay)(unsigned bw, unsigned bh, unsigned* w, unsigned* h,
                                         unsigned char* dst, unsigned pitch, unsigned cap);
 void rsx_host_set_fullscreen(int on);
+void rsx_host_set_vsync(int mode);
+int rsx_host_vsync_choice(int mode);
 /* rsx_d3d12_backend.c: squeeze for 2D overlays on a window not shaped like the frame. */
 void rsx_host_hud_scale(float* sx, float* sy);
 /* cellSaveData.c: asks whether another user's save may be removed (1) or the game quits (0). */
@@ -85,9 +87,10 @@ struct Setting {
     bool live;
     int value, booted;
 };
-enum { S_FPS, S_RES, S_FULL, S_SHADOWS, S_EFFECTS, S_DETAIL, S_BLUR, S_DEBRIS, S_SHAKE, S_ZOOM, S_VOL, S_O3, S_LOGO, S_COUNT };
+enum { S_FPS, S_VSYNC, S_RES, S_FULL, S_SHADOWS, S_EFFECTS, S_DETAIL, S_BLUR, S_DEBRIS, S_SHAKE, S_ZOOM, S_VOL, S_O3, S_LOGO, S_KBP, S_COUNT };
 static Setting g_set[S_COUNT] = {
-    { "fps", "Frame rate", "30 is the original speed. 60 is optional and not steady yet.", 30, 60, 30, 30, false, 0, 0 },
+    { "fps", "Frame rate", "30 is the original speed. 60+ has no limit and is not steady yet.", 30, 60, 30, 30, false, 0, 0 },
+    { "vsync", "VSync", "Pick a lower rate if your PC can't keep up. Off can tear, but 60+ has no limit.", 0, 4, 1, 1, true, 0, 0 },
     /* res_scale is held in halves (3 = 1.5x); launcher.ini keeps "1.5". */
     { "res_scale", "Resolution", "Higher is sharper, but needs a faster graphics card.", 2, 8, 1, 2, false, 0, 0 },
     { "fullscreen", "Fullscreen", "Fills the screen the game is on.", 0, 1, 1, 0, true, 0, 0 },
@@ -103,6 +106,7 @@ static Setting g_set[S_COUNT] = {
     { "volume", "Volume", "Volume of the whole game. Music and effects are under Audio.", 0, 100, 5, 100, true, 0, 0 },
     { "fxc_o3", "Faster shaders", "Takes longer to prepare shaders the first time they are used.", 0, 1, 1, 1, false, 0, 0 },
     { "recomp_logo", "PCific logo", "Shows the PCific logo when the game starts.", 0, 1, 1, 1, false, 0, 0 },
+    { "kb_player", "Keyboard player", "Split screen: which player the keyboard is beside controllers.", 0, 4, 1, 0, true, 0, 0 },
 };
 enum { R_NAME = S_COUNT, R_KEYS, R_PAD, R_TROPHY, R_COUNT };  /* the last rows: the online name, the keys, controller and trophy pages */
 static std::mutex g_lock;
@@ -459,9 +463,15 @@ static int pad_page_input(unsigned btn, unsigned edge)
 static std::string value_text(const Setting& s)
 {
     char b[32];
-    if (&s == &g_set[S_FPS]) snprintf(b, sizeof b, "%d fps", s.value);
+    if (&s == &g_set[S_FPS]) snprintf(b, sizeof b, s.value >= 60 ? "%d+ fps" : "%d fps", s.value);
     else if (&s == &g_set[S_RES]) snprintf(b, sizeof b, "%gx (%dp)", s.value * 0.5, 360 * s.value);
     else if (&s == &g_set[S_VOL]) snprintf(b, sizeof b, "%d%%", s.value);
+    else if (&s == &g_set[S_VSYNC]) {   /* 1 the screen's rate, 2 half, 3 a third, 4 60 */
+        if (!s.value) return "Off";
+        const int hz = s.value == 1 ? 0 : rsx_host_vsync_choice(s.value);
+        if (hz) snprintf(b, sizeof b, "%d Hz", hz); else snprintf(b, sizeof b, "On (%d Hz)", rsx_host_vsync_choice(1));
+    }
+    else if (&s == &g_set[S_KBP]) { if (!s.value) return "Auto"; snprintf(b, sizeof b, "Player %d", s.value); }
     else if (&s == &g_set[S_SHADOWS] || &s == &g_set[S_EFFECTS] || &s == &g_set[S_DETAIL]) {
         static const char* const lv[4] = { "Low", "Medium", "High", "Ultra" };
         return lv[std::clamp(s.value, 0, 3)];
@@ -516,11 +526,21 @@ static void change(int dir)
     int v = s.value + dir * s.step;
     if (g_sel == S_RES && v == 7) v += dir;   /* 1x 1.5x 2x 2.5x 3x 4x, as in the launcher */
     if (s.step == s.hi - s.lo) v = s.value == s.lo ? s.hi : s.lo;   /* two values: toggle */
+    if (g_sel == S_VSYNC) {   /* the rates this screen has, from low to high */
+        std::vector<std::pair<int, int>> c = { { 0, 0 } };   /* Hz, choice */
+        for (int m = 1; m <= 4; m++) if (const int hz = rsx_host_vsync_choice(m)) c.push_back({ hz, m });
+        std::sort(c.begin(), c.end());
+        int k = (int)c.size() - 1;   /* a choice this screen does not have is shown as On */
+        for (int i = 0; i < (int)c.size(); i++) if (c[i].second == s.value) k = i;
+        v = c[std::clamp(k + dir, 0, (int)c.size() - 1)].second;
+    }
     v = std::clamp(v, s.lo, s.hi);
     if (v == s.value) return;
     s.value = v; g_dirty = true; g_version++;
     if (g_sel == S_VOL) cellAudio_host_volume = v / 100.0f;
     if (g_sel == S_FULL) rsx_host_set_fullscreen(v);
+    if (g_sel == S_VSYNC) rsx_host_set_vsync(v);
+    if (g_sel == S_KBP) cellPad_kb_player = v;
 }
 
 /* The split-screen question's answer (g_lock held). */
@@ -789,8 +809,8 @@ static void paint(int w, int h)
             SelectObject(g_dc, row);
             char q[96]; snprintf(q, sizeof q, "%d players, %d screens. How do you want to play?", g_mplayers, g_mmons);
             text(5 * u, 17 * u, w - 5 * u, 25 * u, white, q, DT_CENTER);
-            const char* const title[2] = { "All on this screen", "Each player on a screen" };
-            const char* const sub[2] = { "The game's own split screen.", "Choose who is on which screen next." };
+            const char* const title[2] = { "All on this screen", "Each player on a screen (experimental)" };
+            const char* const sub[2] = { "The game's own split screen.", "Uses more GPU power: needs a good graphics card." };
             for (int i = 0; i < 2; i++) {
                 const int y = 31 * u + i * 19 * u;
                 const bool sel = i == g_msel;
@@ -872,10 +892,12 @@ static void paint(int w, int h)
         if (g_tsel >= g_tfirst + shown) g_tfirst = g_tsel - shown + 1;
         g_tfirst = std::clamp(g_tfirst, 0, std::max(0, n - shown));
         HFONT detail_f = font(4 * u, FW_NORMAL);
+        auto width = [&](const char* t) {
+            const std::wstring ws = kb_wide(t); SIZE z{}; GetTextExtentPoint32W(g_dc, ws.c_str(), (int)ws.size(), &z); return (int)z.cx; };
         for (int t = g_tfirst; t < n && t < g_tfirst + shown; t++) {
             const char* name = ""; const char* det = ""; int g = 4, hid = 0, un = 0; unsigned long long when = 0;
             sceNpTrophy_host_info(t, &name, &det, &g, &hid, &un, &when);
-            const int y = top + (t - g_tfirst) * rh, yb = y + rh - u;
+            const int y = top + (t - g_tfirst) * rh, yb = y + rh - u / 2;
             const bool sel = t == g_tsel;
             const COLORREF bg = sel ? RGB(70, 60, 20) : RGB(44, 44, 44);
             fill(4 * u, y, w - 4 * u, yb, bg);
@@ -903,22 +925,31 @@ static void paint(int w, int h)
             double pf = 0; std::string pt;
             const bool has_p = !un && trophy_progress_get(t, got[0], n, &pf, &pt);
             const bool masked = hid && !un;
-            SelectObject(g_dc, row);
-            text(tx, y, rx - 24 * u, y + 5 * u + u / 2, un ? white : dim, masked ? "Hidden trophy" : name, DT_LEFT);
-            SelectObject(g_dc, detail_f);
-            text(tx, y + 5 * u, rx - (has_p ? 31 * u : 0), yb, dim, masked ? "Keep playing to find out." : det, DT_LEFT);
             char right[64];
             if (un && when) { time_t tt = (time_t)when; struct tm lt; localtime_s(&lt, &tt); char d[24]; strftime(d, sizeof d, "%Y-%m-%d", &lt); snprintf(right, sizeof right, "%s   %s", trophy_grade_name(g), d); }
             else snprintf(right, sizeof right, "%s", trophy_grade_name(g));
-            SetTextColor(g_dc, gcol);
-            RECT rr = { rx - 24 * u, y, rx, y + 5 * u + u / 2 };
-            DrawTextA(g_dc, right, -1, &rr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            /* the right column first: the name and the description get all the width it leaves */
+            SelectObject(g_dc, detail_f);
+            const int rw = width(right), pw = has_p ? std::max(24 * u, width(pt.c_str())) : 0;
+            text(rx - rw - 2, y, rx, y + 6 * u, gcol, right, DT_RIGHT);
+            SelectObject(g_dc, row);
+            text(tx, y - u, rx - rw - 2 * u, y + 6 * u + u / 2, un ? white : dim, masked ? "Hidden trophy" : name, DT_LEFT);   /* 7 u: room for g and y */
+            const char* const what = masked ? "Keep playing to find out." : det;
+            const int dr = has_p ? rx - pw - 2 * u : rx;
+            SelectObject(g_dc, detail_f);
+            HFONT fit_f = nullptr;                 /* a long description in smaller letters, not cut off */
+            for (int sz = 4 * u - 1; width(what) > dr - tx && sz >= 5 * u / 2; sz--) {
+                SelectObject(g_dc, detail_f); if (fit_f) DeleteObject(fit_f);
+                fit_f = font(sz, FW_NORMAL); SelectObject(g_dc, fit_f);
+            }
+            text(tx, y + 5 * u - u / 2, dr, yb, dim, what, DT_LEFT);
+            SelectObject(g_dc, detail_f); if (fit_f) DeleteObject(fit_f);
             if (has_p) {   /* how far along: text over a thin bar */
                 const int bx0 = rx - 24 * u, by = yb - u - u / 2, bh = std::max(2, u / 2);
                 fill(bx0, by, rx, by + bh, RGB(70, 70, 70));
                 fill(bx0, by, bx0 + (int)((rx - bx0) * std::clamp(pf, 0.0, 1.0)), by + bh, lava);
                 SelectObject(g_dc, detail_f);
-                text(bx0 - 6 * u, y + 5 * u - u / 2, rx, by - u / 2, white, pt.c_str(), DT_RIGHT);   /* wider than the bar: Arial (Wine) needs it for "57.6 / 500 km" */
+                text(rx - pw - 2, y + 5 * u - u / 2, rx, by, white, pt.c_str(), DT_RIGHT);   /* can be wider than the bar: "57.6 / 500 km" in Arial (Wine) */
             }
         }
         DeleteObject(detail_f);
@@ -930,7 +961,7 @@ static void paint(int w, int h)
         char pos[32]; snprintf(pos, sizeof pos, "%d / %d", g_tsel + 1, n);
         text(5 * u, 88 * u, w - 5 * u, 93 * u, dim, pos, DT_LEFT);
         if (ms_mods_any_on())
-            text(15 * u, 88 * u, w - 5 * u, 93 * u, RGB(255, 110, 80), "Mods are on: no trophies are earned until they are off (F10).", DT_LEFT);
+            text(5 * u + width(pos) + 3 * u, 88 * u, w - 5 * u, 93 * u, RGB(255, 110, 80), "Mods are on: no trophies are earned until they are off (F10).", DT_LEFT);
         hints(nullptr, { { PG_EAST, CELLPAD_KB_PAUSE, "back" } });
         SelectObject(g_dc, old);
         DeleteObject(big); DeleteObject(row); DeleteObject(small_);
@@ -1079,7 +1110,7 @@ static void paint(int w, int h)
         : g_set[g_sel].help;
     text(5 * u, 82 * u, w - 5 * u, 88 * u, g_name_bad && g_sel == R_NAME ? RGB(255, 110, 80) : white, help, DT_LEFT);
     text(5 * u, 88 * u, w - 5 * u, 93 * u, restart ? lava : dim,
-         restart ? "* Restart the game to use this setting." : "Volume and Fullscreen change right away. The others need a restart.", DT_LEFT);
+         restart ? "* Restart the game to use this setting." : "Volume, VSync and Fullscreen change right away. The others need a restart.", DT_LEFT);
     if (g_editing && kind == GK_KBM)
         hints("Type your name", { { PG_KEY, -1, "done", VK_RETURN }, { PG_KEY, -1, "delete", VK_BACK },
                                   { PG_KEY, -1, "cancel", VK_ESCAPE } });
@@ -1604,7 +1635,8 @@ extern "C" void settings_menu_init()
     if (!GetFullPathNameA("launcher.ini", sizeof g_ini, g_ini, nullptr)) return;
     keys_load();             /* the keyboard's keys, with or without this page */
     pad_load();              /* and the controller's buttons */
-    if (MS_SPLIT_EXTRAS) cellPad_split_on = split_on;       /* the keyboard is a player of its own only in split screen */
+    cellPad_split_on = split_on;       /* the keyboard is a player of its own only in split screen */
+    cellPad_kb_player = boot_value(g_set[S_KBP], "MS_KB_PLAYER");   /* also with the menu off */
     /* MS_TROPHY_PAGE=<n>: open the trophy list on trophy n once the set is read (testing). */
     if (const char* tp = getenv("MS_TROPHY_PAGE")) {
         static int at; at = atoi(tp);
@@ -1626,15 +1658,16 @@ extern "C" void settings_menu_init()
         }
         fclose(vf);
     }
-    static const char* const env[S_COUNT] = { "MOTORSTORM_FPS", "RSX_RES_SCALE", "PS3_FULLSCREEN",
+    static const char* const env[S_COUNT] = { "MOTORSTORM_FPS", "D3D12_VSYNC", "RSX_RES_SCALE", "PS3_FULLSCREEN",
                                               "MS_GFX_SHADOWS", "MS_GFX_EFFECTS", "MS_GFX_DETAIL",
                                               "MS_GFX_MOTION_BLUR", "MS_GFX_DEBRIS", "MS_CAM_SHAKE", "MS_CAM_ZOOM",
-                                              "PS3_VOLUME", "FXC_O3", "MS_RECOMP_LOGO" };
+                                              "PS3_VOLUME", "FXC_O3", "MS_RECOMP_LOGO", "MS_KB_PLAYER" };
     for (int i = 0; i < S_COUNT; i++) {
         Setting& s = g_set[i];
         s.value = s.booted = i == S_FULL ? (getenv(env[i]) && *getenv(env[i]) == '1') : boot_value(s, env[i]);
     }
     g_set[S_FPS].value = g_set[S_FPS].booted = g_set[S_FPS].value >= 60 ? 60 : 30;
+    cellPad_kb_player = g_set[S_KBP].value;
     CloseHandle(CreateThread(nullptr, 0, volume_watch, nullptr, 0, nullptr));
     {   /* main has put launcher.ini's name in PS3_NP_ONLINE_ID, unless it was set */
         const char* id = getenv("PS3_NP_ONLINE_ID");
@@ -1666,8 +1699,7 @@ extern "C" void settings_menu_init()
     wr32(OPD_QUIT, EA_QUIT);
     wr32(OPD_TROPHY, EA_TROPHY);
     { const char* m = getenv("MS_MULTISCREEN"); g_ms_booted = m && *m && strcmp(m, "0") != 0; }
-    if (!MS_SPLIT_EXTRAS) {}
-    else if (rd32(OPD_SSNUM) == FN_SSNUM) { ppu_register_function(EA_SSNUM, guest_ssnum); wr32(OPD_SSNUM, EA_SSNUM); }
+    if (rd32(OPD_SSNUM) == FN_SSNUM) { ppu_register_function(EA_SSNUM, guest_ssnum); wr32(OPD_SSNUM, EA_SSNUM); }
     else SLOG("unexpected game executable: no split-screen question");
     cellPad_host_menu_input = menu_input;
     rsx_host_overlay = overlay;

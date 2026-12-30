@@ -11,6 +11,7 @@ decrypted EBOOT.elf. Nothing lifted from the game ships with the installer.
   6. Tag the lifted functions with SPU_FN (spu_fn_abi.py); make constant-target
      indirect branches direct (spu_const_ib.py).
   7. Check every generated file against spu_hashes.json.
+  8. Turn it all into functions with local registers, in spu_native/ (spu_native.py); this is what the build compiles.
 
     python regen_spu.py <root> <EBOOT.elf> <sdk tools dir>
 """
@@ -104,6 +105,10 @@ def main(root, elf, tools):
         print("These lifted files differ from the tested build:", *bad[:20], sep="\n  ")
         sys.exit(1)
     print(f"STEP SPU code checked ({len(want)} files)", flush=True)
+    r = subprocess.run([sys.executable, "-I", os.path.join(here, "spu_native.py"), spu, os.path.join(root, "spu_native")])
+    if r.returncode:
+        sys.exit("spu_native.py failed")
+    print("STEP SPU code converted", flush=True)
 
 if __name__ == "__main__":
     main(*sys.argv[1:4])

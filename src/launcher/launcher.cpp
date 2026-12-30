@@ -329,9 +329,9 @@ static void ini_set(const wchar_t* k, const wstring& v) { WritePrivateProfileStr
 /* ---------------------------------------------------------------- UI */
 enum {
     ID_MODS = 100, ID_UP, ID_DOWN, ID_BUILD, ID_BUILD_ALL, ID_FOLDER, ID_DESC, ID_LOG,
-    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_BUILD_GAME, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS, ID_TAB0, ID_TAB1, ID_TAB2, ID_TAB3, ID_UPDATE, ID_UPDCHK,
+    ID_CHEATS, ID_CHEAT_DESC, ID_MONITOR, ID_FPS, ID_VOLUME, ID_VOLUME_TXT, ID_PLAY, ID_STATUS, ID_DISCORD, ID_RES, ID_FXC, ID_LOGO, ID_FULLSCREEN, ID_VSYNC, ID_BUILD_GAME, ID_DISC, ID_LAST_LOG, ID_NAME, ID_WHEEL, ID_GFX, ID_LANG, ID_KEYS, ID_TAB0, ID_TAB1, ID_TAB2, ID_TAB3, ID_UPDATE, ID_UPDCHK,
     TIMER_WATCH = 1,
-    WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT, WM_APP_UPDATE,
+    WM_APP_LOG = WM_APP + 1, WM_APP_TASK_DONE, WM_APP_LAUNCH_DONE, WM_APP_GAME_BUILT, WM_APP_UPDATE, WM_APP_ASK_VS,
 };
 /* Resolution choices (launcher.ini res_scale; RSX_RES_SCALE takes halves). */
 static const wchar_t* const kResVal[] = { L"1", L"1.5", L"2", L"2.5", L"3", L"4" };
@@ -343,7 +343,7 @@ static int res_index(const wstring& v)
         if (std::abs(_wtof(kResVal[i]) - d) < std::abs(_wtof(kResVal[best]) - d)) best = i;
     return best;
 }
-static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_build_game, g_last_log, g_name, g_lang, g_update, g_updchk;
+static HWND g_wnd, g_mods_lv, g_cheats_lv, g_desc, g_cheat_desc, g_log, g_monitor, g_fps, g_volume, g_volume_txt, g_play, g_status, g_res, g_fxc, g_logo, g_fullscreen, g_vsync, g_build_game, g_disc, g_last_log, g_name, g_lang, g_update, g_updchk;
 static HWND g_btn[5];
 static void load_settings(); static void wheel_env();
 static bool backup_save(const wchar_t* why);   /* saves.inc */
@@ -361,6 +361,41 @@ static double g_scale = 1;
 static bool g_filling = false;            /* ignore list notifications while refilling */
 static bool g_game_running = false, g_launching = false, g_busy = false;
 static std::vector<wstring> g_monitor_dev;
+
+/* The VSync list: 0 off, 1 the chosen screen's own rate, 2 half of it, 3 a third, 4 60 (the numbers in
+ * launcher.ini and D3D12_VSYNC). Listed high to low, only what makes sense there, as rsx_host_vsync_choice
+ * (rsx_d3d12_backend.c) does it. */
+static int vsync_sel()
+{
+    const LRESULT i = SendMessageW(g_vsync, CB_GETCURSEL, 0, 0);
+    return i == CB_ERR ? 1 : (int)SendMessageW(g_vsync, CB_GETITEMDATA, i, 0);
+}
+static wstring vsync_text()
+{
+    wchar_t t[32] = L""; const LRESULT i = SendMessageW(g_vsync, CB_GETCURSEL, 0, 0);
+    if (i != CB_ERR) SendMessageW(g_vsync, CB_GETLBTEXT, i, (LPARAM)t);
+    return t;
+}
+static void fill_vsync(int want)
+{
+    const LRESULT mi = SendMessageW(g_monitor, CB_GETCURSEL, 0, 0);
+    DEVMODEW dm = {}; dm.dmSize = sizeof dm;
+    int hz = 60;
+    if (EnumDisplaySettingsW(mi >= 0 && mi < (LRESULT)g_monitor_dev.size() ? g_monitor_dev[mi].c_str() : nullptr, ENUM_REGISTRY_SETTINGS, &dm) &&
+        dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000 && dm.dmDisplayFrequency != 59) hz = (int)dm.dmDisplayFrequency;
+    SendMessageW(g_vsync, CB_RESETCONTENT, 0, 0);
+    auto add = [&](int mode, const wstring& t) {
+        const LRESULT i = SendMessageW(g_vsync, CB_ADDSTRING, 0, (LPARAM)t.c_str());
+        SendMessageW(g_vsync, CB_SETITEMDATA, i, mode);
+        if (mode == want || mode == 1) SendMessageW(g_vsync, CB_SETCURSEL, i, 0);
+    };
+    add(1, L"On (" + std::to_wstring(hz) + L" Hz)");
+    auto part = [&](int n) { const int r = hz / n; if (r >= 40 && (r < 59 || r > 61)) add(n, std::to_wstring(r) + L" Hz"); };
+    for (const int n : {2, 3}) if (hz / n > 60) part(n);
+    if (hz > 61) add(4, L"60 Hz");
+    for (const int n : {2, 3}) if (hz / n <= 60) part(n);
+    add(0, L"Off");
+}
 static std::vector<std::pair<int, int>> g_cheat_rows;    /* list row -> (mod, cheat) */
 
 static int S(int v) { return (int)(v * g_scale + 0.5); }
@@ -394,7 +429,7 @@ static void post_log(const wstring& s) { if (g_wnd) PostMessageW(g_wnd, WM_APP_L
 static void set_status(const wstring& s) { SetWindowTextW(g_status, s.c_str()); }
 /* 60 fps is not steady yet (README): people report the camera stutter as a bug. */
 static const wchar_t FPS60_WARN[] =
-    L"60 FPS is experimental: the camera can stutter and the frame rate dips. Pick 30 for a steady game.";
+    L"60+ FPS is experimental: the camera can stutter and the frame rate dips. Pick 30 for a steady game.";
 
 static int selected(HWND lv) { return (int)SendMessageW(lv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED); }
 
@@ -473,6 +508,7 @@ static void update_buttons()
     }
     EnableWindow(g_play, idle);
     EnableWindow(g_build_game, idle);
+    EnableWindow(g_disc, idle);
     SetWindowTextW(g_play, g_game_running ? L"Running" : g_launching ? L"Starting..." : L"Play");
     if (g_page == PAGE_SAVES) saves_refresh();
 }
@@ -497,6 +533,14 @@ static wstring powershell_exe()
 }
 
 /* ---------------------------------------------------------------- Linux (Proton/Wine) */
+/* A path as one quoted argument. A backslash at its end (a mounted disc, "G:\\") would escape the closing
+ * quote, so those are doubled. */
+static wstring quoted(const wstring& p)
+{
+    size_t n = 0; while (n < p.size() && p[p.size() - 1 - n] == L'\\') n++;
+    return L"\"" + p + wstring(n, L'\\') + L"\"";
+}
+
 /* On Linux the launcher runs under Proton, which cannot start Linux programs for it (CreateProcess
  * on a Linux binary reports success and runs nothing). installer/linux/launch.sh --launcher runs a
  * small helper next to it instead: the launcher drops a request file in launcher_ipc\, the helper
@@ -504,9 +548,18 @@ static wstring powershell_exe()
  * exit code back, which the launcher shows in its log as it does on Windows. */
 static bool g_wine = false;
 
-/* Z:\home\me\x -> /home/me/x (Wine maps the Linux root to Z:). */
+/* Z:\home\me\x -> /home/me/x (Wine maps the Linux root to Z:; another drive letter, an SD card say, is
+ * asked of Wine itself). */
 static wstring unix_path(const wstring& p)
 {
+    if (p.size() >= 3 && towupper(p[0]) != L'Z' && p[1] == L':') {
+        typedef char* (CDECL *fn_t)(const wchar_t*);
+        const fn_t fn = (fn_t)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "wine_get_unix_file_name");
+        char* const u = fn ? fn(p.c_str()) : nullptr;
+        if (!u) return L"";
+        const wstring r = W(u); HeapFree(GetProcessHeap(), 0, u);
+        return r;
+    }
     if (p.size() < 3 || towupper(p[0]) != L'Z' || p[1] != L':') return L"";
     wstring u = p.substr(2);
     for (auto& c : u) if (c == L'\\') c = L'/';
@@ -747,9 +800,79 @@ static wstring file_text(const wstring& path)
     return out;
 }
 
-static DWORD WINAPI game_build_thread(LPVOID)
+/* ---- The game disc: the player's .iso or disc folder. build_game.ps1 / build_game.sh check it, copy an
+ * .iso's data into game\disc and write the place to disc.txt. */
+/* The disc folder or .iso in disc.txt as a path this program can open, or "". */
+static wstring disc_txt()
+{
+    auto l = read_lines(g_root + L"\\disc.txt");
+    if (l.empty()) return L"";
+    string s = l[0];
+    if (s.compare(0, 3, "\xEF\xBB\xBF") == 0) s.erase(0, 3);
+    s = trim(s);
+    if (s.empty()) return L"";
+    wstring d = W(s);
+    if (g_wine && d[0] == L'/') { for (auto& c : d) if (c == L'/') c = L'\\'; d = L"Z:" + d; }
+    return d;
+}
+static bool is_iso(const wstring& p) { return p.size() > 4 && !_wcsicmp(p.c_str() + p.size() - 4, L".iso"); }
+/* Is the game's data where the build and the game look for it? */
+static bool disc_known()
+{
+    static const wchar_t* const EB = L"\\PS3_GAME\\USRDIR\\EBOOT.BIN";
+    if (is_file(g_root + L"\\game\\disc" + EB)) return true;
+    const wstring d = disc_txt();
+    if (d.empty()) return false;
+    if (is_iso(d)) return is_file(d);
+    if (is_file(d + EB) || is_file(d + L"\\USRDIR\\EBOOT.BIN")) return true;     /* the folder, or its PS3_GAME */
+    return is_file(d) && is_file(d.substr(0, d.find_last_of(L'\\')) + EB);          /* PS3_DISC.SFB */
+}
+static bool pick_disc(wstring& out)
+{
+    static wchar_t file[4096]; file[0] = 0;
+    wchar_t home[512] = L""; GetEnvironmentVariableW(L"MSPR_HOME", home, 512);      /* Linux: launch.sh's; Windows: its own choice */
+    OPENFILENAMEW o = {sizeof o}; o.hwndOwner = g_wnd;
+    o.lpstrFilter = L"MotorStorm disc (*.iso, PS3_DISC.SFB)\0*.iso;PS3_DISC.SFB\0All files\0*.*\0";
+    o.lpstrFile = file; o.nMaxFile = 4096; if (home[0]) o.lpstrInitialDir = home;
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    o.lpstrTitle = L"Your MotorStorm disc: the decrypted .iso, or PS3_DISC.SFB in the disc folder";
+    if (!GetOpenFileNameW(&o)) return false;
+    out = file;
+    return true;
+}
+
+/* arg: the disc just picked (a new wstring), or null to build with the one from before. With a disc the
+ * script checks and keeps it, then builds only when this version is not built yet. */
+static DWORD WINAPI game_build_thread(LPVOID arg);
+/* build_game.ps1 with these arguments. Exit code 3: Microsoft's C++ tools are missing (nothing done yet), so
+ * ask, and run it again with their install. */
+static DWORD run_build_script(const wstring& args)
+{
+    const wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"" + args;
+    DWORD code = run_logged(cmd + L" -AskVs", g_root);
+    if (code == 3) {
+        if (SendMessageW(g_wnd, WM_APP_ASK_VS, 0, 0)) code = run_logged(cmd + L" -InstallVs", g_root);
+        else post_log(L"   Not built: the build needs Microsoft's C++ tools. Press Build game to be asked again.\r\n");
+    }
+    return code;
+}
+static DWORD WINAPI game_build_thread(LPVOID arg)
 {
     DWORD code;
+    wstring disc;
+    if (arg) { disc = *(wstring*)arg; delete (wstring*)arg; }
+    if (!disc.empty()) {
+        post_log(L"\r\n== Your disc: " + disc + L"\r\n");
+        if (g_wine) {
+            const wstring u = unix_path(disc);
+            if (u.empty()) { post_log(L"   That place has no Linux path. Pick the disc through drive Z:, which is your whole PC.\r\n"); code = 1; }
+            else code = run_unix(L"disc", u);
+        } else
+            code = run_build_script(L" -IfNeeded -NewDisc -Disc " + quoted(disc));
+        post_log(code == 0 ? wstring(L"== Done\r\n") : L"== That did not work (exit code " + std::to_wstring((int)code) + L")\r\n");
+        PostMessageW(g_wnd, WM_APP_GAME_BUILT, code == 0, 1);
+        return 0;
+    }
     if (g_wine) {
         /* build_game.sh decides itself between a full first build and an update. */
         post_log(L"\r\n== Building the game (installer/linux/build_game.sh). The first build needs your disc and takes 30 to 90 minutes.\r\n");
@@ -767,16 +890,16 @@ static DWORD WINAPI game_build_thread(LPVOID)
     const std::string want = first_line(g_root + L"\\version.txt");
     if (!want.empty() && is_file(g_root + L"\\build\\build.ninja") && built != want) {
         post_log(L"\r\n== This build folder is from another version: running the full build (installer\\windows\\build_game.ps1).\r\n"
-                 L"   It needs your disc, which Setup asked for, and takes 30 to 90 minutes.\r\n");
-        code = run_logged(powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
-        if (code != 0) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
+                 L"   It uses the disc you picked before and takes 30 to 90 minutes.\r\n");
+        code = run_build_script(L"");
+        if (code != 0 && code != 3) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
     } else if (!is_file(g_root + L"\\build\\build.ninja")) {
         /* Never configured (Setup's build was skipped or failed): build.cmd only updates an existing
            build, so run the full first build, the same script as Rebuild game in the Start menu. */
         post_log(L"\r\n== The game was never built here: running the full first build (installer\\windows\\build_game.ps1).\r\n"
-                 L"   It needs your disc, which Setup asked for, and takes 30 to 90 minutes.\r\n");
-        code = run_logged(powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\installer\\windows\\build_game.ps1\"", g_root);
-        if (code != 0) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
+                 L"   It uses the disc you picked before and takes 30 to 90 minutes.\r\n");
+        code = run_build_script(L"");
+        if (code != 0 && code != 3) post_log(L"   The logs are in installer\\work. Rebuild game in the Start menu also runs this build.\r\n");
     } else {
         post_log(L"\r\n== Building the game (build\\MotorStormPR.exe). This can take a long time.\r\n");
         code = run_logged(L"cmd.exe /c \"\"" + g_root + L"\\tools\\build.cmd\" 4 MotorStormPR\"", g_root);
@@ -785,9 +908,46 @@ static DWORD WINAPI game_build_thread(LPVOID)
     PostMessageW(g_wnd, WM_APP_GAME_BUILT, code == 0, 0);
     return 0;
 }
+/* What a first build on Linux downloads needs the player's word (install.sh and setup.py ask it too). */
+static wstring sdk_note()
+{
+    if (!g_wine || GetFileAttributesW((g_root + L"\\tools\\xwin\\sdk\\include").c_str()) != INVALID_FILE_ATTRIBUTES) return L"";
+    return L"\n\nThe build downloads Microsoft's Windows SDK and C runtime. Continuing accepts Microsoft's license for them:\n"
+           L"https://go.microsoft.com/fwlink/?LinkId=2086102";
+}
+static void set_disc(const wstring& disc)
+{
+    g_busy = true; update_buttons();
+    set_status(is_file(g_root + L"\\build\\MotorStormPR.exe") ? L"Checking your disc..." : L"Checking your disc, then building the game...");
+    CloseHandle(CreateThread(nullptr, 0, game_build_thread, new wstring(disc), 0, nullptr));
+}
+/* Game disc...: pick the disc, or another place for it. */
+static void choose_disc()
+{
+    if (game_running()) { set_status(L"Close the game before changing its disc."); return; }
+    wstring d;
+    if (!pick_disc(d)) return;
+    if (!is_file(g_root + L"\\build\\MotorStormPR.exe") &&
+        MessageBoxW(g_wnd, (L"The game is not built yet, so it is built from this disc next. That takes 30 to 90 minutes." + sdk_note() + L"\n\nStart now?").c_str(),
+                    L"PCific Rift Recomp", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    set_disc(d);
+}
 static void build_game()
 {
     if (game_running()) { set_status(L"Close the game before building it."); return; }
+    if (!disc_known()) {
+        const wstring was = disc_txt();
+        const wstring text = (was.empty() ? wstring(L"The game is built from your own MotorStorm Pacific Rift disc (the European one, BCES00129).")
+                                          : L"Your disc is no longer at:\n    " + was) +
+                             L"\n\nPick it next: the decrypted .iso, or PS3_DISC.SFB in your disc folder." + sdk_note();
+        wstring d;
+        if (MessageBoxW(g_wnd, text.c_str(), L"PCific Rift Recomp", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK || !pick_disc(d)) {
+            set_status(L"Not built: the build needs your disc.");
+            return;
+        }
+        set_disc(d);
+        return;
+    }
     g_busy = true; update_buttons();
     set_status(L"Building the game...");
     CloseHandle(CreateThread(nullptr, 0, game_build_thread, nullptr, 0, nullptr));
@@ -821,6 +981,7 @@ static void save_choice(int id)
     case ID_FXC: ini_set(L"fxc_o3", box(g_fxc)); break;
     case ID_LOGO: ini_set(L"recomp_logo", box(g_logo)); break;
     case ID_FULLSCREEN: ini_set(L"fullscreen", box(g_fullscreen)); break;
+    case ID_VSYNC: ini_set(L"vsync", std::to_wstring(vsync_sel())); break;
     }
 }
 
@@ -838,6 +999,13 @@ static void play()
     }
     if (game_running()) { set_status(L"The game is already running."); return; }
     if (!is_file(g_root + L"\\build\\MotorStormPR.exe")) { set_status(L"build\\MotorStormPR.exe is missing: press Build game first."); return; }
+    if (!disc_known()) {
+        const wstring was = disc_txt();
+        if (MessageBoxW(g_wnd, ((was.empty() ? wstring(L"The game has no disc set.") : L"Your disc is no longer at:\n    " + was) +
+                                L"\n\nPick it now: the decrypted .iso, or PS3_DISC.SFB in your disc folder?").c_str(),
+                        L"PCific Rift Recomp", MB_OKCANCEL | MB_ICONWARNING) == IDOK) { wstring d; if (pick_disc(d)) set_disc(d); }
+        return;
+    }
     if (game_build_stale()) {
         int r = MessageBoxW(g_wnd, L"build\\MotorStormPR.exe is older than the source code.\n\nBuild the game now? (No starts the old build.)",
                             L"PCific Rift Recomp", MB_YESNOCANCEL | MB_ICONQUESTION);
@@ -866,15 +1034,17 @@ static void play()
     ini_set(L"recomp_logo", std::to_wstring(logo));
     int fs = SendMessageW(g_fullscreen, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
     ini_set(L"fullscreen", std::to_wstring(fs));
+    const int vs = vsync_sel();
+    ini_set(L"vsync", std::to_wstring(vs));
     ini_set(L"display", display); ini_set(L"fps", std::to_wstring(fps)); ini_set(L"volume", std::to_wstring(vol));
     { const int li = (int)SendMessageW(g_lang, CB_GETCURSEL, 0, 0);
       ini_set(L"language", li > 0 && li < (int)(sizeof kLang / sizeof kLang[0]) ? kLang[li].code : L"auto"); }
     wheel_env();
     wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) +
-                  L" -ResScale " + kResVal[res] + L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
+                  L" -ResScale " + kResVal[res] + L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs) + L" -VSync " + std::to_wstring(vs);
     if (!display.empty()) cmd += L" -Display " + display;
-    post_log(L"\r\n== Starting the game on " + display + L", " + std::to_wstring(fps) + L" FPS, volume " + std::to_wstring(vol) + L"%, resolution " +
+    post_log(L"\r\n== Starting the game on " + display + L", " + std::to_wstring(fps) + (fps == 60 ? L"+" : L"") + L" FPS, VSync " + vsync_text() + L", volume " + std::to_wstring(vol) + L"%, resolution " +
              kResVal[res] + L"x" + (o3 ? L", faster shaders" : L"") + (fs ? L", fullscreen" : L"") + L"\r\n");
     if (fps == 60) post_log(wstring(L"   ") + FPS60_WARN + L"\r\n");
     if (!backup_save(L"before Play")) post_log(L"   Could not back up the save (save-backups folder).\r\n");
@@ -1011,6 +1181,8 @@ static void create_controls()
     ctl(L"STATIC", L"Screen", SS_LEFT, 22, 70, 64, 20, 0);
     g_monitor = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 92, 66, 250, 200, ID_MONITOR);
     g_fullscreen = ctl(L"BUTTON", L"Fullscreen", BS_AUTOCHECKBOX | WS_TABSTOP, 362, 68, 100, 22, ID_FULLSCREEN);
+    ctl(L"STATIC", L"VSync", SS_LEFT, 466, 70, 40, 20, 0);
+    g_vsync = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 508, 66, 110, 160, ID_VSYNC);
     ctl(L"STATIC", L"Resolution", SS_LEFT, 22, 104, 64, 20, 0);
     g_res = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 92, 100, 250, 120, ID_RES);
     for (const wchar_t* t : {L"1x  1280 x 720 (native 720p)", L"1.5x  1920 x 1080 (1080p)", L"2x  2560 x 1440 (1440p)",
@@ -1018,7 +1190,7 @@ static void create_controls()
         SendMessageW(g_res, CB_ADDSTRING, 0, (LPARAM)t);
     ctl(L"STATIC", L"Frame rate", SS_LEFT, 362, 104, 64, 20, 0);
     g_fps = ctl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 430, 100, 188, 100, ID_FPS);
-    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"60 (experimental)");
+    SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"60+ (experimental)");
     SendMessageW(g_fps, CB_ADDSTRING, 0, (LPARAM)L"30 (stable)");
     ctl(L"BUTTON", L"Graphics...", BS_PUSHBUTTON | WS_TABSTOP, 22, 134, 110, 28, ID_GFX);
     hint(L"Shadows, effects, detail and camera.", 142, 140, 400);
@@ -1042,11 +1214,12 @@ static void create_controls()
     ctl(L"BUTTON", L"Wheel...", BS_PUSHBUTTON | WS_TABSTOP, 470, 301, 90, 28, ID_WHEEL);
 
     group(L"Advanced", 10, 350, 620, 66);
-    g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 22, 376, 120, 22, ID_FXC);
-    g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 150, 376, 100, 22, ID_LOGO);
-    g_updchk = ctl(L"BUTTON", L"Check for updates", BS_AUTOCHECKBOX | WS_TABSTOP, 254, 376, 138, 22, ID_UPDCHK);
-    g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 400, 373, 100, 28, ID_BUILD_GAME);
-    g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 508, 373, 110, 28, ID_LAST_LOG);
+    g_fxc = ctl(L"BUTTON", L"Faster shaders", BS_AUTOCHECKBOX | WS_TABSTOP, 22, 376, 104, 22, ID_FXC);
+    g_logo = ctl(L"BUTTON", L"PCific logo", BS_AUTOCHECKBOX | WS_TABSTOP, 128, 376, 88, 22, ID_LOGO);
+    g_updchk = ctl(L"BUTTON", L"Check for updates", BS_AUTOCHECKBOX | WS_TABSTOP, 218, 376, 128, 22, ID_UPDCHK);
+    g_disc = ctl(L"BUTTON", L"Game disc...", BS_PUSHBUTTON | WS_TABSTOP, 350, 373, 86, 28, ID_DISC);
+    g_build_game = ctl(L"BUTTON", L"Build game", BS_PUSHBUTTON | WS_TABSTOP, 442, 373, 82, 28, ID_BUILD_GAME);
+    g_last_log = ctl(L"BUTTON", L"Open last log", BS_PUSHBUTTON | WS_TABSTOP, 530, 373, 88, 28, ID_LAST_LOG);
 
     /* ---- Mods and cheats */
     g_page_build = PAGE_MODS;
@@ -1128,6 +1301,7 @@ static void load_settings()
     SendMessageW(g_logo, BM_SETCHECK, ini_get(L"recomp_logo", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(g_updchk, BM_SETCHECK, ini_get(L"update_check", L"1") == L"0" ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(g_fullscreen, BM_SETCHECK, ini_get(L"fullscreen", L"0") == L"1" ? BST_CHECKED : BST_UNCHECKED, 0);
+    fill_vsync(_wtoi(ini_get(L"vsync", L"1").c_str()));
     SetWindowTextW(g_name, ini_get(L"name", L"").c_str());
 }
 
@@ -1661,17 +1835,27 @@ static void pad_settings()
     ShowWindow(p, SW_SHOW);
 }
 
-/* Controls...: a small menu, keyboard or controller. */
+/* Controls...: a small menu, keyboard or controller, and which player the
+   keyboard is beside controllers (launcher.ini kb_player, read by the game). */
 static void controls_menu(HWND btn)
 {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"Keyboard keys...");
     AppendMenuW(m, MF_STRING, 2, L"Controller buttons...");
+    HMENU kp = CreatePopupMenu();
+    const int cur = std::clamp(_wtoi(ini_get(L"kb_player", L"0").c_str()), 0, 4);
+    static const wchar_t* const kpn[5] = { L"Auto (after the controllers)", L"Player 1", L"Player 2", L"Player 3", L"Player 4" };
+    for (int i = 0; i < 5; i++) AppendMenuW(kp, MF_STRING | (i == cur ? MF_CHECKED : 0), 10 + i, kpn[i]);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)kp, L"Keyboard player");
     RECT r; GetWindowRect(btn, &r);
     const int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, r.left, r.bottom, 0, g_wnd, nullptr);
     DestroyMenu(m);
     if (pick == 1) keys_settings();
     else if (pick == 2) pad_settings();
+    else if (pick >= 10 && pick <= 14) {
+        ini_set(L"kb_player", std::to_wstring(pick - 10));
+        set_status(pick == 10 ? L"Keyboard player: auto." : (L"Keyboard player: player " + std::to_wstring(pick - 10) + L".").c_str());
+    }
 }
 
 /* ---------------------------------------------------------------- graphics */
@@ -1762,7 +1946,15 @@ static void gfx_settings()
         for (int k = 0; k < g.nopt; k++) SendMessageW(g_gfx_cb[i], CB_ADDSTRING, 0, (LPARAM)g.opts[k]);
         const int v = std::clamp(_wtoi(ini_get(g.key, std::to_wstring(g.def).c_str()).c_str()), 0, g.nopt - 1);
         SendMessageW(g_gfx_cb[i], CB_SETCURSEL, v, 0);
-        wctl(p, L"STATIC", g.hint, SS_LEFT | SS_NOPREFIX, 234, y + 4, 196, 20, 0);
+        /* A hint too long for one line gets two, centred on the row. */
+        HWND hint = wctl(p, L"STATIC", g.hint, SS_LEFT | SS_NOPREFIX, 234, y + 4, 196, 20, 0);
+        HDC dc = GetDC(hint);
+        HGDIOBJ of = SelectObject(dc, (HGDIOBJ)SendMessageW(hint, WM_GETFONT, 0, 0));
+        RECT tr = {0, 0, S(196), 0};
+        DrawTextW(dc, g.hint, -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, of);
+        ReleaseDC(hint, dc);
+        if (tr.bottom > S(20)) SetWindowPos(hint, nullptr, S(234), S(y + 12) - tr.bottom / 2, S(196), tr.bottom, SWP_NOZORDER);
         y += 36;
     }
     y += 12;
@@ -1785,6 +1977,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_game_running = game_running();
         update_buttons();
         set_status(g_game_running ? L"The game is running. Mods and cheats unlock when it closes."
+                                  : !is_file(g_root + L"\\build\\MotorStormPR.exe")
+                                        ? (disc_known() ? L"Not built yet: press Build game." : L"Not built yet: press Build game. It asks for your disc (.iso or folder).")
                                   : game_build_stale() ? STALE_MSG : L"Ready to play.");
         SetTimer(h, TIMER_WATCH, 1000, nullptr);
         return 0;
@@ -1859,20 +2053,25 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         case ID_FOLDER: open_path(h, g_mods_dir); break;
         case ID_MONITOR: case ID_RES: case ID_LANG:
-            if (HIWORD(wp) == CBN_SELCHANGE) save_choice(LOWORD(wp));
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                save_choice(LOWORD(wp));
+                if (LOWORD(wp) == ID_MONITOR) fill_vsync(_wtoi(ini_get(L"vsync", L"1").c_str()));   /* its own rates */
+            }
             break;
+        case ID_VSYNC: if (HIWORD(wp) == CBN_SELCHANGE) save_choice(ID_VSYNC); break;
         case ID_FXC: case ID_LOGO: case ID_FULLSCREEN: save_choice(LOWORD(wp)); break;
         case ID_FPS:
             if (HIWORD(wp) == CBN_SELCHANGE)
             {
                 save_choice(ID_FPS);
                 const bool f60 = SendMessageW(g_fps, CB_GETCURSEL, 0, 0) != 1;
-                set_status(f60 ? L"60 FPS is experimental." : L"30 FPS: steady.");
+                set_status(f60 ? L"60+ FPS is experimental." : L"30 FPS: steady.");
                 if (f60) post_log(wstring(L"\r\n") + FPS60_WARN + L"\r\n");
             }
             break;
         case ID_PLAY: play(); break;
         case ID_BUILD_GAME: build_game(); break;
+        case ID_DISC: choose_disc(); break;
         case ID_WHEEL: wheel_settings(); break;
         case ID_KEYS: controls_menu((HWND)lp); break;
         case ID_GFX: gfx_settings(); break;
@@ -1921,9 +2120,15 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         update_buttons();
         return 0;
+    case WM_APP_ASK_VS:
+        return MessageBoxW(h, L"Building the game needs Microsoft's C++ tools (Visual Studio Build Tools 2022), and they are not installed.\n\n"
+                              L"Download and install them now? They are free. It downloads about 4 GB, needs 10 GB on your Windows drive, "
+                              L"and Windows asks for administrator permission.\n\nYes accepts Microsoft's license for them:\n"
+                              L"https://visualstudio.microsoft.com/license-terms/",
+                           L"PCific Rift Recomp", MB_YESNO | MB_ICONQUESTION) == IDYES;
     case WM_APP_GAME_BUILT:
         g_busy = false;
-        set_status(!wp ? L"Game build failed: see the log above." : game_build_stale() ? STALE_MSG : L"Game build finished.");
+        set_status(!wp ? (lp ? L"That did not work: see the log above." : L"Game build failed: see the log above.") : game_build_stale() ? STALE_MSG : lp ? L"The game disc is set. Ready to play." : L"Game build finished.");
         update_buttons();
         return 0;
     case WM_GETMINMAXINFO: {
@@ -2035,14 +2240,6 @@ static wstring env(const wchar_t* n)
     return k && k < 512 ? b : L"";
 }
 
-/* A path as one quoted argument. A backslash at its end (a mounted disc, "G:\\") would escape the closing
- * quote, so those are doubled. */
-static wstring quoted(const wstring& p)
-{
-    size_t n = 0; while (n < p.size() && p[p.size() - 1 - n] == L'\\') n++;
-    return L"\"" + p + wstring(n, L'\\') + L"\"";
-}
-
 /* --prepare: RecompLauncher's setup step. Builds the game (installer\windows\build_game.ps1) with no
  * window, printing "progress" lines; when this release is already built it says so and stops.
  *   --disc=<.iso, disc folder or PS3_DISC.SFB>   left out when rebuilding from what was kept
@@ -2090,9 +2287,14 @@ static int cli_play()
     /* Big Picture mode is played from the couch: full screen. */
     const int fs = ini_get(L"fullscreen", L"0") == L"1" || env(L"RECOMPLAUNCHER_MODE") == L"bigpicture" ? 1 : 0;
     const wstring display = ini_get(L"display", L"");
+    /* Split screen on several monitors, the last answer to the in-game question
+     * (src/settings_menu.cpp): the game starts at a higher resolution for the bigger
+     * views (ps3recomp/libs/video/rsx_multiscreen.inc). */
+    SetEnvironmentVariableW(L"MS_MULTISCREEN", ini_get(L"multiscreen", L"0") == L"1" ? L"1" : nullptr);
     wstring cmd = powershell_exe() + L" -NoProfile -ExecutionPolicy Bypass -File \"" + g_root + L"\\tools\\play60.ps1\" -Volume " +
                   std::to_wstring(vol) + L" -Fps " + std::to_wstring(fps) + L" -ResScale " + res +
-                  L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs);
+                  L" -FxcO3 " + std::to_wstring(o3) + L" -RecompLogo " + std::to_wstring(logo) + L" -Fullscreen " + std::to_wstring(fs) +
+                  L" -VSync " + std::to_wstring(std::clamp(_wtoi(ini_get(L"vsync", L"1").c_str()), 0, 4));
     if (!display.empty()) cmd += L" -Display " + display;
     return (int)run_inherited(cmd);
 }

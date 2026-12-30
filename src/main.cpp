@@ -324,6 +324,38 @@ static void widescreen_on_frame(void) {}
 extern "C" float rsx_multiscreen_aspect(int p);
 extern "C" volatile unsigned long long rsx_split_view_ms;   /* rsx_d3d12_backend.c hud_pin_edges */
 extern "C" volatile int rsx_split_view_layout;
+/* The camera's shake (func_00372E98; r3 = camera, r4 = vehicle) compares how far the vehicle moved since the last
+ * frame (+0x1B0) with the frame before (camera +0x9F0, times vehicle +0x10 / 30) and shakes when that jumps. The
+ * distance also jumps with every longer or shorter frame, so a PC that drops frames shook about ten times as much.
+ * While frames are uneven only a change of direction counts: the kept distance gets the new one's length. With even
+ * frames nothing changes. MS_SHAKE_RATE=0: as before. */
+extern "C" void ms_shake_rate(ppu_context* ctx)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("MS_SHAKE_RATE"); on = !e || atoi(e); }
+    if (!on) return;
+    static struct Cam { uint32_t cam; uint64_t last; float ms[6]; unsigned n; } cams[8];
+    static unsigned next;
+    const uint32_t cam = (uint32_t)ctx->gpr[3], veh = (uint32_t)ctx->gpr[4];
+    unsigned i = 0;
+    while (i < 8 && cams[i].cam != cam) i++;
+    if (i == 8) { i = next++ & 7; cams[i] = Cam{}; cams[i].cam = cam; }
+    Cam& c = cams[i];
+    const uint64_t now = ps3_ft_now();
+    c.ms[c.n++ % 6] = (float)((double)(now - c.last) / 1e6); c.last = now;
+    float lo = 1e9f, hi = 0;
+    for (float m : c.ms) { if (m < lo) lo = m; if (m > hi) hi = m; }
+    if (hi < lo * 1.25f) return;
+    auto rd = [](uint32_t a) { const uint32_t w = vm_read32(a); float f; memcpy(&f, &w, 4); return f; };
+    float v = 0, k = 0;
+    for (uint32_t a = 0; a < 12; a += 4) { const float x = rd(veh + 0x1B0 + a), y = rd(cam + 0x9F0 + a); v += x * x; k += y * y; }
+    v = sqrtf(v) * rd(veh + 0x10) / 30.0f; k = sqrtf(k);
+    if (!(k > 1e-3f) || !(v > 1e-3f) || v > k * 3 || k > v * 3) return;   /* standing still, a reset, a crash */
+    for (uint32_t a = cam + 0x9F0; a < cam + 0x9FC; a += 4) {
+        const float f = rd(a) * (v / k); uint32_t w; memcpy(&w, &f, 4); vm_write32(a, w);
+    }
+}
+
 extern "C" void ms_aspect_get(ppu_context* ctx)
 {
     /* Everyone else (shadow area, object culling): the widest view's value when it is
@@ -400,6 +432,26 @@ static void host_timed_log(const char* name, ULONGLONG ms)
 #define HOST_TIMED(name, expr) do { ULONGLONG ht0_ = GetTickCount64(); expr; ULONGLONG htd_ = GetTickCount64() - ht0_; if (htd_ > 300) host_timed_log(name, htd_); } while (0)
 
 extern "C" volatile int g_lat_flags;   /* sys_timer.c */
+/* 60+ mode (MOTORSTORM_FPS=60 or more): with VSync the game may go as fast as the monitor (60, 120, 144...) or the lower rate picked, without it
+ * the beat is 1000 Hz, so nothing holds it back. MS_FPS_LIMIT=<fps>: another beat (60: the old limit, for tests).
+ * Online keeps to 60, the rate it was made and tested at. */
+extern "C" double rsx_host_vsync_fps(void);
+extern "C" void rsx_host_frame_sync(int plus, int online);
+extern "C" int ms_online_active(void);
+static bool motorstorm_60plus()
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("MOTORSTORM_FPS"); on = e && atoi(e) >= 60; }
+    return on != 0;
+}
+static double motorstorm_beat_hz()
+{
+    static int lim = -1;
+    if (lim < 0) { const char* e = getenv("MS_FPS_LIMIT"); lim = e ? std::clamp(atoi(e), 0, 1000) : 0; }
+    if (lim) return lim;
+    if (ms_online_active()) return 60;
+    return rsx_host_vsync_fps();
+}
 static DWORD WINAPI frame_clock(LPVOID)
 {
     SetThreadDescription(GetCurrentThread(), L"frame clock");
@@ -414,7 +466,8 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     unsigned  last_flip = 0;
     const char* legacy_env = getenv("GCM_TICK_LEGACY");
-    const uint64_t tick_ns = legacy_env && legacy_env[0] == '1' ? 16000000ull : 1000000000ull / 60;
+    uint64_t tick_ns = legacy_env && legacy_env[0] == '1' ? 16000000ull : 1000000000ull / 60;
+    const bool plus = motorstorm_60plus();
     uint64_t next_tick = ps3_ft_now();
 
     /* GCM_FAST_FLIP=0 turns this off. After presenting a flip the walker is
@@ -438,6 +491,13 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (early_ns) fprintf(stderr, "[rsx] early flip on, gap %.1f ms%c", early_ns / 1e6, 10);
 
     for (;;) {
+        /* 60+ mode: the game shows a frame a vblank, so this beat is its limit. */
+        if (plus) {
+            rsx_host_frame_sync(!getenv("MS_FPS_LIMIT"), ms_online_active());
+            const double hz = motorstorm_beat_hz(); static double hz_was = 60;
+            tick_ns = (uint64_t)(1e9 / hz);
+            if (hz != hz_was) { hz_was = hz; next_tick = ps3_ft_now(); fprintf(stderr, "[fps60] display beat %.1f Hz\n", hz); }
+        }
         /* Was Sleep(4). A game thread whose fence wait finds the queue dry
          * signals the kick event; waiting on it drains on demand instead of
          * paying the whole 4 ms per fence. Same 4 ms ceiling otherwise. */
@@ -731,7 +791,7 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
      * never timebase/sys_time. The root clock observer below selects elapsed time. Verify the handler and
      * TOC before touching this build's settings. Opt in while 60 is tested. */
     static int fps60 = -1;
-    if (fps60 < 0) { const char* e = getenv("MOTORSTORM_FPS"); fps60 = e && strcmp(e, "60") == 0; }
+    if (fps60 < 0) fps60 = motorstorm_60plus();
     if (fps60 && opd == 0x0108C588u && vm_read32(opd) == 0x00522448u &&
         vm_read32(opd + 4) == 0x010AFBE4u) {
         const uint32_t settings = vm_read32(0x010A91ACu);
@@ -781,7 +841,8 @@ extern "C" void ppu_gcm_pump(void);
  * vblanks, so motion per shown frame wobbled. Hand the switched clocks time
  * that advances in whole vblanks, rounding the real elapsed time so the error
  * never exceeds half a vblank: a frame that misses a vblank steps 33.3 ms,
- * exactly as long as it stays on screen. MOTORSTORM_DT_SNAP=0 turns it off. */
+ * exactly as long as it stays on screen. MOTORSTORM_DT_SNAP=0 turns it off.
+ * The vblank is the monitor's (motorstorm_beat_hz); with VSync off a frame is shown at once, so time is the real time. */
 static int motorstorm_dt_snap(ppu_context* ctx)
 {
     static int on = -1;
@@ -791,17 +852,23 @@ static int motorstorm_dt_snap(ppu_context* ctx)
     if (clock < 0x10000028u || clock >= 0x30000000u) return 0;
     const uint32_t settings = vm_read32(clock + 0x18u);
     if (settings != clock - 0x28u || vm_read32(settings + 0x1Cu) != 1u) return 0;
-    struct Snap { uint32_t clock; uint64_t shown; };
+    struct Snap { uint32_t clock; uint64_t shown; double frac; };
     static Snap snaps[8];
     Snap* s = nullptr;
     for (Snap& e : snaps) if (e.clock == clock) { s = &e; break; }
     const uint64_t real = ps3_system_time_us();
-    if (!s) { static unsigned next; s = &snaps[next++ & 7u]; *s = Snap{clock, real}; }
+    if (!s) { static unsigned next; s = &snaps[next++ & 7u]; *s = Snap{clock, real, 0.0}; }
     /* diff: how far real time is past the expected next vblank. Step one
      * vblank while it stays within 3/4 of a vblank either way (hysteresis, so
      * a steady 60 fps steps exactly 16.667 ms every frame); otherwise catch up
      * in whole vblanks, or hold one frame. Time never runs backwards. */
-    const int64_t vb = 1000000 / 60;
+    const double hz = motorstorm_beat_hz(); const int64_t vb = (int64_t)(1e6 / hz);
+    if (hz >= 1000) {                                    /* no vblanks to keep to */
+        if (real > s->shown) s->shown = real;
+        if (ps3_systime_fast_mode() != 2) ppu_gcm_pump();
+        ctx->gpr[3] = s->shown;
+        return 1;
+    }
     const int64_t diff = (int64_t)(real - s->shown) - vb;
     static unsigned resyncs, holds, catchups;
     if (diff > 250000 || diff < -250000) {               /* pause, load or first call */
@@ -811,7 +878,8 @@ static int motorstorm_dt_snap(ppu_context* ctx)
         int64_t k = 1;
         if (diff > vb * 3 / 4) { k = 1 + (diff + vb / 2) / vb; catchups++; }
         else if (diff < -vb * 3 / 4) { k = 0; holds++; }
-        s->shown += (uint64_t)((k * 1000000 + 30) / 60);
+        s->frac += (double)k * 1000000.0 / hz;   /* whole microseconds, the rest kept */
+        const uint64_t us = (uint64_t)s->frac; s->shown += us; s->frac -= (double)us;
     }
     { static unsigned n; if (!(++n % 1200)) fprintf(stderr, "[dtsnap] clock %08X drift %lld us resync %u hold %u catchup %u\n",
           clock, (long long)(real - s->shown), resyncs, holds, catchups); }
@@ -927,7 +995,7 @@ extern "C" int motorstorm_ring_spawn_skip(ppu_context* ctx)
 {
     static int fps60 = -1;
     if (fps60 < 0) { const char* e = getenv("MOTORSTORM_FPS"); const char* o = getenv("RING_GATE");
-                     fps60 = e && strcmp(e, "60") == 0 && !(o && o[0] == '0'); }
+                     fps60 = e && atoi(e) >= 60 && !(o && o[0] == '0'); }
     if (!fps60) return 0;
     const uint32_t obj = (uint32_t)ctx->gpr[3];
     if (obj < 0x00010000u || obj >= 0xF0000000u) return 0;
@@ -2156,7 +2224,7 @@ int main(int argc, char** argv)
     rsx_online_active = ms_online_active;
     rsx_shader_list_text = ms_shader_list;
     { const char* fps = getenv("MOTORSTORM_FPS"); const char* mode = getenv("MOTORSTORM_CLOCK");
-      if (fps && !strcmp(fps, "60") && !(mode && !strcmp(mode, "fixed")))
+      if (fps && atoi(fps) >= 60 && !(mode && !strcmp(mode, "fixed")))
           ps3_hle_register_fast(0x8461E528u, motorstorm_clock_observer);
       else if (getenv("MS_IDLE_YIELD") && ps3_systime_fast_mode())
           ps3_hle_register_fast(0x8461E528u, motorstorm_systime); }

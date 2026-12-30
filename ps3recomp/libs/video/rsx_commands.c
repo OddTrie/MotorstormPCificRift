@@ -509,7 +509,9 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
         u32 i = 0;
         if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
             u32 v; memcpy(&v, src, 4);
-            rsx_process_method(state, method, __builtin_bswap32(v));   /* the load slot */
+            static int ld = -1; if (ld < 0) ld = getenv("LOAD_DBG") ? 1 : 0;
+            if (ld) rsx_process_method(state, method, __builtin_bswap32(v));
+            else state->transform_constant_load = __builtin_bswap32(v);   /* the load slot */
             i = 1;
         } else if (method < NV4097_SET_TRANSFORM_CONSTANT) {
             return 0;
@@ -595,6 +597,22 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     { static int _rt=-1; if(_rt<0){ const char* e=getenv("RSX_TRACE");
         _rt = e ? (atoi(e) > 1 ? atoi(e) : 250) : 0; }
       if(_rt){ static int _m=0; if(PS3_LOG_FIRST(_m, _rt)) fprintf(stderr,"[rsxm] method=0x%04X data=0x%08X\n", method, data); } }
+    /* The methods below are most of what MotorStorm sends one at a time, and each walked up to a hundred
+     * comparisons to its handler. Same handlers, reached at once; everything else takes the chain. */
+    switch (method) {
+    case NV4097_SET_BEGIN_END:            goto m_begin_end;
+    case NV4097_DRAW_INDEX_ARRAY:         goto m_draw_index;
+    case NV4097_SET_INDEX_ARRAY_ADDRESS:
+    case NV4097_SET_INDEX_ARRAY_DMA:
+    case NV4097_SET_SHADER_CONTROL:       goto m_shader_control;
+    case NV4097_SET_SHADER_PROGRAM:       goto m_shader_program;
+    case NV4097_SET_DEPTH_TEST_ENABLE:
+    case NV4097_SET_DEPTH_FUNC:           goto m_depth;
+    case NV4097_SET_DEPTH_MASK:           goto m_depth_mask;
+    default: break;
+    }
+    if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20) return process_texture_method(state, method, data);
+    if (method >= 0x0B00 && method < NV4097_SET_TRANSFORM_PROGRAM) goto m_unknown;      /* no handler */
     /* Vertex-program constants and microcode are most of a frame's method
      * stream (God of War HD: about 140k constant vec4s and 70k microcode
      * headers a second), and their handlers sat behind every check below.
@@ -850,6 +868,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
 
     /* Depth */
+m_depth:;
     if (method == NV4097_SET_DEPTH_TEST_ENABLE) {
         state->depth_test_enable = data ? 1 : 0;
         state->depth_dirty = 1;
@@ -888,6 +907,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     }
+m_depth_mask:;
     if (method == NV4097_SET_DEPTH_MASK) {
         state->depth_mask = data ? 1 : 0;
         state->depth_dirty = 1;
@@ -974,6 +994,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
 
     /* Shader programs */
+m_shader_program:;
     if (method == NV4097_SET_SHADER_PROGRAM) {
         /*
          * Fragment program address register:
@@ -1084,6 +1105,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 
 
     /* Draw */
+m_begin_end:;
     if (method == NV4097_SET_BEGIN_END) {
         if (data != 0) {
             state->primitive_type = data;
@@ -1201,6 +1223,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
+m_shader_control:;
     if (method == NV4097_SET_SHADER_CONTROL) {
         { static int _sc=0; if (PS3_LOG_FIRST(_sc, 12) && getenv("RTT_DUMP"))
             fprintf(stderr, "[RSXSC] shader_control=0x%X\n", data); }
@@ -1224,6 +1247,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         state->restart_index = data;
         return 0;
     }
+m_draw_index:;
     if (method == NV4097_DRAW_INDEX_ARRAY) {
         /* [23:0] first index, [31:24] count-1 (same packing as DRAW_ARRAYS). */
         u32 first = data & 0xFFFFFF;
@@ -1292,6 +1316,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
       }
     }
 
+m_unknown:;
     /* Unrecognized method -- log in debug builds */
 #ifndef NDEBUG
     static int s_unknown_count = 0;

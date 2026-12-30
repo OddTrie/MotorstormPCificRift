@@ -4,7 +4,7 @@ decrypted EBOOT.elf. Nothing lifted from the game ships with the installer.
   1. Lift with ppu_lifter.py (functions/imports JSON ship; they hold addresses only).
   2. Generate the HLE NID table with gen_hle_nids.py.
   3. Re-apply the port's hand edits (inline helpers, FASTMEM paths, 60 fps ring gate, lock diag, Options entry,
-     driving-control getters, keyframe player, NaN collision boxes).
+     driving-control getters, keyframe player, NaN collision boxes, menu fades).
   4. Check every file against ppu_hashes.json.
 
     python regen_ppu.py <root> <EBOOT.elf> <sdk tools dir> <ps3recomp tools dir>
@@ -271,6 +271,20 @@ def patch_sweep(s):
                 "".join(f"            if ((uint32_t)ctx->gpr[{r}] > 0xFFFFu) ctx->gpr[{r}] = 1;\n" for r in regs) +
                 "        } else ms_box_ok(vm_read32(vm_read32(ctx->gpr[1] + 0x78)));\n")
 
+# Menu pages fade in along keys for a set time (page +84), and the keys are read only up to that time (page +6C and the
+# options' own +1C, which run together). At 30 FPS the steps of 33333 us land just short of the end; at 60 FPS those of
+# 16667 us pass it, so the last step was never drawn and the last option stayed half see-through (GitHub #36).
+# func_0057EA38 moves the page and all on it by f1 seconds: the step that would pass the end is cut to land on it
+# (never past it, however it rounds; within 0.5 ms of the end the page counts as there and goes on as before).
+def patch_fade(s):
+    a = s.index("void func_0057EA38(ppu_context* ctx) {")
+    b = s.index("\nvoid func_", a)
+    step = "        ctx->fpr[31] = ctx->fpr[1];\n"
+    load = "        { uint32_t tmp = vm_read32(ctx->gpr[4] + 0x%X); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[%d] = ftmp; }\n"
+    return s[:a] + once(s[a:b], step, step + load % (0x6C, 0) + load % (0x84, 2) +
+        "        if (ctx->fpr[2] - ctx->fpr[0] > 0.0005 && ctx->fpr[0] + ctx->fpr[31] > ctx->fpr[2]) "
+        "ctx->fpr[31] = __builtin_nextafterf((float)(ctx->fpr[2] - ctx->fpr[0]), 0.0f); /* the fade's last step */\n") + s[b:]
+
 def main(root, elf, sdk_tools, src_tools):
     out = os.path.join(root, "recompiled")
     if os.path.isdir(out):
@@ -286,6 +300,13 @@ def main(root, elf, sdk_tools, src_tools):
     tool(src_tools, "gen_hle_nids.py", "--all", "--out", os.path.join(out, "ppu_hle_nids.cpp"))
     patch_dir(out)
     verify(out)
+    # The lifted code -> ordinary C++ functions; this is what the build compiles.
+    print("STEP Converting the PPU code to C++ (about 2 minutes)", flush=True)
+    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "ppu_native.py"), out, os.path.join(an, "EBOOT.functions.json"),
+                        elf, os.path.join(root, "recompiled_native")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode or ", 0 kept in the old form" not in r.stdout:
+        sys.exit("Converting the PPU code failed:\n" + r.stdout[-3000:])
+    print("STEP PPU code converted", flush=True)
 
 # The game's screen shape (func_00437FA8): split screen gives every view the shape it is
 # shown at (ms_aspect_get, src/main.cpp).
@@ -295,6 +316,13 @@ def patch_aspect(s):
         t = "{ uint32_t tmp = vm_read32(ctx->gpr[2] + %s); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[1] = ftmp; }\n        return;" % off
         body = once(body, t, t.replace("return;", "ms_aspect_get(ctx);\n        return;"))
     return s[:a] + 'extern "C" void ms_aspect_get(ppu_context* ctx);\n' + body + s[b:]
+
+# The camera's shake (func_00372E98) adds a jolt when the distance the vehicle moved in a frame changes, so every
+# longer or shorter frame shook the view (ms_shake_rate, src/main.cpp).
+def patch_shake(s):
+    a, b = fn_body(s, "00372E98"); body = s[a:b]
+    body = once(body, "    PPU_MM_SNAP\n", "    PPU_MM_SNAP\n        ms_shake_rate(ctx);\n")
+    return s[:a] + 'extern "C" void ms_shake_rate(ppu_context* ctx);\n' + body + s[b:]
 
 def patch_dir(out):
     edit(os.path.join(out, "ppu_recomp.h"), patch_header)
@@ -308,9 +336,11 @@ def patch_dir(out):
                       ("void func_000ACD90(ppu_context* ctx) {", patch_ai_update),
                       ("void func_007DE4C0(ppu_context* ctx) {", patch_boost),
                       ("void func_000E3600(ppu_context* ctx) {", patch_keys),
+                      ("void func_0057EA38(ppu_context* ctx) {", patch_fade),
                       ("void func_0044D5E8(ppu_context* ctx) {", patch_cells),
                       ("void func_003C2270(ppu_context* ctx) {", patch_prefetch),
                       ("void func_00437FA8(ppu_context* ctx) {", patch_aspect),
+                      ("void func_00372E98(ppu_context* ctx) {", patch_shake),
                        ("void func_00BD3E00(ppu_context* ctx) {", patch_sweep)):
         hit = [n for n in sorted(os.listdir(out)) if n.endswith(".cpp") and fn in open(os.path.join(out, n), encoding="latin-1").read()]
         if len(hit) != 1:

@@ -14,6 +14,8 @@
 #ifndef SPU_BEND_H
 #define SPU_BEND_H
 #include "spu_helpers.h"
+#include "spu_njob.h"
+extern spu_nat g_nat_bendm;
 #if defined(__AVX2__) && defined(__FMA__) && defined(SPU_X86_NATIVE_RZ) && !defined(SPU_XR_LEGACY) && !defined(SPU_SCALAR_HELPERS)
 #define SPU_BEND_OK 1
 #include <immintrin.h>
@@ -182,6 +184,27 @@ static __attribute__((noinline)) int bend_can(const spu_context* ctx) {
  * after 4560 the module reads only registers that 4654 restores.
  * state: vertices the lifted loop still has to do before the next try. */
 typedef struct { int left, n, exact; uint32_t at; uint8_t want[128]; } bend_state;
+static int bend_run(spu_context* ctx, bend_state* s);
+/* The job's main: moves the vertices of an object (4-byte position, joint, two weights each) and turns
+ * their normals along a chain of joints. t: joints' data, vertices, normals, chain, count. */
+static int bend_main(spu_context* ctx) {
+    const uint32_t t = ctx->gpr[3]._u32[0], sp = ctx->gpr[1]._u32[0] - 352, head = bend_w(ctx, t), box = bend_w(ctx, t + 8), n = bend_w(ctx, t + 0x6C), joints = bend_w(ctx, t + 0x2C) >> 13, out = bend_w(ctx, t + 0x20);
+    if (!n) return 1;
+    if (!joints) {      /* only makes the normals one long */
+        for (uint32_t i = 0; i < n; i++) {
+            const u128 v = spu_ls_read128(ctx, out + 16 * i), y = bend_s(v._u32[1]), z = bend_s(v._u32[2]), d = bend_s(spu_fma(z, z, spu_fma(y, y, spu_fm(v, v)))._u32[0]), e = spu_fi(d, spu_frsqest(d));
+            const u128 r = spu_fm(v, spu_fma(spu_fnms(e, spu_fm(e, d), bend_s(0x3F800001u)), spu_fm(e, bend_s(0x3F000000u)), e)); spu_ls_write128(ctx, out + 16 * i, bend_c(r._u32[0], r._u32[1], r._u32[2], v._u32[3]));
+        }
+        return 1;
+    }
+    const u128 a = spu_ls_read128(ctx, head), b = spu_ls_read128(ctx, box + 16); u128* g = ctx->gpr; const u128 r1 = g[1]; g[1] = bend_s(sp);
+    spu_ls_write128(ctx, sp + 0x20, bend_s(head)); spu_ls_write128(ctx, sp + 0x30, bend_s(bend_w(ctx, t + 0x28))); spu_ls_write128(ctx, sp + 0x40, bend_s(bend_w(ctx, t + 0x10))); spu_ls_write128(ctx, sp + 0x50, bend_s(box));
+    g[80] = bend_s(bend_w(ctx, t + 0x18)); g[81] = bend_s(out); g[82] = bend_s(0); g[83] = bend_s(0x3B808080u); g[84] = bend_c(b._u32[2], b._u32[3], b._u32[0], b._u32[1]); g[85] = bend_c(a._u32[2], a._u32[3], a._u32[0], a._u32[1]);
+    g[86] = bend_s(n); g[87] = bend_s(joints); g[88] = b; g[89] = a; g[90] = bend_s(0x3F800000u); g[91] = bend_s(sp + 0x60);
+    g[92] = bend_c(0x10111213u, 0x14151617u, 0x00010203u, 0x1C1D1E1Fu); g[93] = bend_c(0x00010203u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu); g[94] = bend_c(0x10111213u, 0x00010203u, 0x18191A1Bu, 0x1C1D1E1Fu);
+    bend_state s = {0}; const int ok = bend_can(ctx) && bend_run(ctx, &s); g[1] = r1; return ok;
+}
+/* bend_run writes nothing when it is off or cannot: the translated main then does the job */
 #define SPU_BEND_DRIVER(batch) \
 static __attribute__((noinline)) int bend_run(spu_context* ctx, bend_state* s) { \
     static int s_on = -1; \
@@ -210,8 +233,10 @@ static __attribute__((noinline)) int bend_run(spu_context* ctx, bend_state* s) {
         ctx->gpr[80] = spu_ai(ctx->gpr[80], 16 * k); ctx->gpr[81] = spu_ai(ctx->gpr[81], 16 * k); ctx->gpr[82] = spu_ai(ctx->gpr[82], k); \
     } \
 }
+#define SPU_BEND_MAIN(ctx, self) SPU_NCTX(ctx, g_nat_bendm, bend_main, self)
 #define SPU_BEND_STEP(ctx, s) (((s).left <= 0 && bend_run(ctx, &(s))) || ((s).left--, 0))
 #else
 #define SPU_BEND_OK 0
+#define SPU_BEND_MAIN(ctx, self) ((void)0)
 #endif
 #endif

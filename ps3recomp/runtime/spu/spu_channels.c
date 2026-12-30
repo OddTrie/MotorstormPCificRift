@@ -1190,6 +1190,13 @@ static __attribute__((noinline)) void spu_wrch_other(spu_context* ctx, uint32_t 
 
 /* SPU_MFC_DIRECT entries (spu_helpers.h): the MFC_Cmd and MFC_WrTagUpdate
  * branches of spu_wrch_slow, reached without its two call levels. */
+void (*g_spu_line_watch)(uint32_t cmd, uint32_t ea, const uint8_t* line, uint32_t status) = 0;   /* after an atomic line command: spu_nj_hk_impl.h */
+static inline int spu_mfc_line(spu_context* ctx, uint32_t cmd)
+{
+    const int did = spu_mfc_atomic(ctx, cmd);
+    if (did && g_spu_line_watch) g_spu_line_watch(cmd, ctx->mfc_eal & ~127u, ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK), ctx->atomic_stat);
+    return did;
+}
 int g_spu_mfc_direct = 1;
 __attribute__((constructor)) static void spu_mfc_direct_init(void)
 {
@@ -1200,7 +1207,7 @@ __attribute__((constructor)) static void spu_mfc_direct_init(void)
 void spu_mfc_cmd_direct(spu_context* ctx, uint32_t v)
 {
     if ((v == MFC_GETLLAR_CMD || v == MFC_PUTLLC_CMD || v == MFC_PUTLLUC_CMD || v == MFC_PUTQLLUC_CMD) &&
-        spu_mfc_atomic(ctx, v))
+        spu_mfc_line(ctx, v))
         return;
     mfc_submit(mfc_for(ctx), ctx, v);
 }
@@ -1225,7 +1232,7 @@ static __attribute__((noinline)) void spu_wrch_slow(spu_context* ctx, uint32_t c
          * returns 0 for any other command, so the pre-check changes nothing. */
         if (channel == MFC_Cmd && (v == MFC_GETLLAR_CMD || v == MFC_PUTLLC_CMD ||
                                    v == MFC_PUTLLUC_CMD || v == MFC_PUTQLLUC_CMD) &&
-            spu_mfc_atomic(ctx, v))
+            spu_mfc_line(ctx, v))
             return;
         mfc_channel_write(mfc_for(ctx), ctx, channel, v);
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
@@ -1481,8 +1488,10 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
 /* ===========================================================================
  * Channel read (returns value in the preferred word slot)
  * ===========================================================================*/
+extern SPU_THREAD_LOCAL int g_pm_rec; void spu_pm_saw(spu_context* ctx, uint32_t stat);   /* spu_pm.c: a lock line operation for its comparison */
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+    if (__builtin_expect(g_pm_rec, 0) && channel == MFC_RdAtomicStat) spu_pm_saw(ctx, ctx->atomic_stat);
     spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
@@ -2941,6 +2950,13 @@ static int spu_smc_microstep(spu_context* ctx)
                 uint8_t* p = ctx->ls + (a & SPU_LS_MASK & ~15u);
                 u128* r = &ctx->gpr[wf & 0x7F];
                 if (op9f == 0x041 || op8f == 0x24) {
+#if defined(__SSSE3__) || defined(__AVX2__)
+                    const __m128i sw = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)r), sw));
+                } else {
+                    const __m128i sw = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                    _mm_storeu_si128((__m128i*)r, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p), sw));
+#else
                     const uint32_t q[4] = { SPU_BSWAP32(r->_u32[0]), SPU_BSWAP32(r->_u32[1]),
                                             SPU_BSWAP32(r->_u32[2]), SPU_BSWAP32(r->_u32[3]) };
                     memcpy(p, q, 16);
@@ -2948,6 +2964,7 @@ static int spu_smc_microstep(spu_context* ctx)
                     uint32_t q[4];
                     memcpy(q, p, 16);
                     for (int k = 0; k < 4; k++) r->_u32[k] = SPU_BSWAP32(q[k]);
+#endif
                 }
             }
             if (steps >= 4096) break;
@@ -3988,6 +4005,20 @@ void spu_trace_rt(spu_context* ctx, uint32_t rt)
             (unsigned)(rt & 0x7F),
             (unsigned long long)v._u64[0],
             (unsigned long long)v._u64[1]);
+}
+
+/* What the hand-written routines watch while they are compared with the translated code
+ * (SPU_<NAME>=2): spu_dma.h calls this for every DMA command once g_dma_src_on is set. */
+int g_dma_src_on = 0;
+void (*g_spu_get_watch)(uint32_t ea, uint32_t size) = 0;   /* before a GET: spu_nj_hk_impl.h */
+SPU_THREAD_LOCAL const uint8_t* g_spu_put_from = 0;           /* what that PUT is about to write */
+void (*g_spu_put_watch)(uint32_t ea, uint32_t size) = 0;   /* before a PUT: spu_nj_mixer_impl.h's comparison */
+void spu_pm_got(uint32_t ea, uint32_t size);
+void dma_src_note(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size, uint32_t cmd)
+{
+    if (g_pm_rec && (cmd & 0x40)) spu_pm_got(ea, size);
+    if (g_spu_put_watch && mfc_is_put(cmd)) { g_spu_put_from = spu->ls + lsa; g_spu_put_watch(ea, size); g_spu_put_from = 0; }
+    if (g_spu_get_watch && mfc_is_get(cmd)) g_spu_get_watch(ea, size);
 }
 
 #ifdef __cplusplus

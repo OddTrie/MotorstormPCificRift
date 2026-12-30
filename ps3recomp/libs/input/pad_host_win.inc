@@ -7,6 +7,9 @@
  *  - Direct HID pads: DualShock 4, DualSense (+Edge), Switch Pro and generic
  *    HID gamepads/joysticks fill the ports XInput left empty. XInput-class HID
  *    devices ("IG_" in the path) and Valve devices are skipped.
+ *    Rumble: DualShock 4, DualSense, Switch Pro and pads that declare two
+ *    motors in their HID descriptor (Stadia) from here (pad_hid_rumble_send),
+ *    other generic pads through DirectInput (pad_ff_thread, pad_wheel_win.inc).
  *  - Keyboard through a low-level hook that drops injected key events
  *    (Steam's desktop/keyboard bindings, macro tools). PAD_ALLOW_INJECTED=1
  *    accepts them again.
@@ -18,6 +21,7 @@
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
+#include <math.h>
 #pragma comment(lib, "hid.lib")
 #pragma comment(lib, "setupapi.lib")
 
@@ -141,16 +145,28 @@ typedef struct {
     PHIDP_PREPARSED_DATA pp;      /* generic only */
     CRITICAL_SECTION cs;
     PadHostState st;              /* last parsed report */
+    short mot[4]; int has_mot;    /* SIXAXIS words from the last report (pad_motion.h) */
     u16   prev_btn;
     u8    prev_lx, prev_ly;
     int   sw_bt;
     u8    sw_cnt;
     int   xlayout;                /* generic: Xbox/Android button numbering (A1 B2 X4 Y5 ...) */
     USHORT vid, pid;
+    volatile LONG rumble;         /* wanted motors: large << 8 | small, 0-255 each (Sony pads) */
+    volatile LONGLONG rumble_at;  /* when the pad poll last asked (GetTickCount64) */
+    USHORT act_link; u8 act_id;   /* generic: the two motors' output report (HID page 0x0F, usage 0x97), id 0 = none */
+    volatile LONG gen;            /* counts the devices this slot has held */
+    LONG  rumble_sent;
+    ULONGLONG rumble_sent_at;
+    u8    rumble_seq;
+    OVERLAPPED wov;               /* the rumble report on its way; its event is NULL until used */
+    int   wbusy;
+    u8    wbuf[1024];
 } PadHidDev;
 
 static PadHidDev s_hid[PAD_HID_MAX];
 static int pad_wheel_claims_hid(USHORT vid, USHORT pid);   /* pad_wheel_win.inc */
+static void pad_ff_start(void);                            /* pad_wheel_win.inc */
 static CRITICAL_SECTION s_hid_list_cs;
 static int s_hid_off;
 static int pad_hid_any_live(void)
@@ -385,7 +401,170 @@ static void pad_switch_init(PadHidDev* dv)
         pad_hid_write(dv, c2, 2); Sleep(20);
     }
     pad_switch_subcmd(dv, 0x03, 0x30); Sleep(20);   /* full input report mode */
-    pad_switch_subcmd(dv, 0x30, 0x01);              /* player 1 light */
+    pad_switch_subcmd(dv, 0x30, 0x01); Sleep(20);   /* player 1 light */
+    pad_switch_subcmd(dv, 0x40, 0x01); Sleep(20);   /* motion sensors on */
+    pad_switch_subcmd(dv, 0x48, 0x01);              /* vibration on */
+}
+
+/* Rumble for DualShock 4 and DualSense, in the report each takes over its
+ * cable or Bluetooth. A Bluetooth report ends in a CRC32 over 0xA2 (HID
+ * output) + the report; the pad ignores one that is wrong. */
+static u32 pad_crc32(u32 c, const u8* d, size_t n)
+{
+    while (n--) {
+        c ^= *d++;
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return c;
+}
+
+/* Fills r (at least 78 bytes, zeroed) and returns the report's length. */
+static size_t pad_rumble_report(int kind, int bt, u8 seq, u8 large, u8 small_m, u8* r)
+{
+    size_t n;
+    if (kind == HK_DS5) {
+        u8* c = r + 1;                       /* the part both reports share */
+        if (bt) { r[0] = 0x31; r[1] = (u8)(seq << 4); r[2] = 0x10; c = r + 3; }
+        else r[0] = 0x02;
+        c[0] = 0x03;                         /* motors like a DualShock's, not the haptics' sound */
+        c[2] = small_m; c[3] = large;        /* lights, triggers: flags left 0 = not touched */
+        n = bt ? 78 : 48;
+    } else {
+        u8* c = r + 1;
+        if (bt) { r[0] = 0x11; r[1] = 0xC4; c = r + 3; }   /* HID + CRC, a report every 4 ms */
+        else r[0] = 0x05;
+        c[0] = 0x01;                         /* motors only */
+        c[3] = small_m; c[4] = large;
+        n = bt ? 78 : 32;
+    }
+    if (bt) {
+        const u8 hdr = 0xA2;
+        const u32 crc = ~pad_crc32(pad_crc32(0xFFFFFFFFu, &hdr, 1), r, 74);
+        r[74] = (u8)crc; r[75] = (u8)(crc >> 8); r[76] = (u8)(crc >> 16); r[77] = (u8)(crc >> 24);
+    }
+    return n;
+}
+
+/* Switch Pro: both sides get the same wave, large motor -> the low band, small
+ * -> the high band at half strength. The amplitude code stops at 100 (1.0);
+ * higher ones exist and can damage the actuators. */
+static u8 pad_switch_amp(float a)
+{
+    if (a <= 0.0f) return 0;
+    if (a > 1.0f) a = 1.0f;
+    const float c = a > 0.23f ? log2f(a * 8.7f) * 32.0f : a > 0.12f ? log2f(a * 17.0f) * 16.0f : a / 0.12f * 16.0f;
+    return c < 1.0f ? 1 : c > 100.0f ? 100 : (u8)(c + 0.5f);
+}
+static size_t pad_rumble_switch(u8 cnt, u8 large, u8 small_m, u8* r)
+{
+    r[0] = 0x10; r[1] = cnt & 0x0F;
+    u8 s[4] = { 0x00, 0x01, 0x40, 0x40 };                     /* neutral */
+    if (large || small_m) {
+        const u8 lo = pad_switch_amp((float)large / 255.0f), hi = pad_switch_amp((float)small_m / 510.0f);
+        s[0] = 0x74; s[1] = (u8)(hi * 2);                     /* high band */
+        s[2] = (u8)(0x3D | ((lo & 1) << 7)); s[3] = (u8)(0x40 + lo / 2);
+    }
+    memcpy(r + 2, s, 4); memcpy(r + 6, s, 4);
+    return 10;
+}
+
+/* A generic pad whose descriptor has the "DC Enable Actuators" output, two
+ * 16-bit levels, as the Stadia pad's does. */
+static void pad_hid_find_motors(PadHidDev* dv)
+{
+    HIDP_VALUE_CAPS vc[32]; USHORT nv = 32;
+    dv->act_id = 0;
+    if (HidP_GetValueCaps(HidP_Output, vc, &nv, dv->pp) != HIDP_STATUS_SUCCESS) return;
+    for (int i = 0; i < nv; i++) {
+        const USAGE u = vc[i].IsRange ? vc[i].Range.UsageMin : vc[i].NotRange.Usage;
+        if (vc[i].UsagePage != 0x0F || u != 0x97 || vc[i].BitSize != 16 || vc[i].ReportCount != 2) continue;
+        dv->act_id = vc[i].ReportID; dv->act_link = vc[i].LinkCollection;
+        return;
+    }
+}
+
+static int pad_hid_has_motors(const PadHidDev* dv)
+{
+    return dv->kind == HK_DS4 || dv->kind == HK_DS5 || (dv->kind == HK_SWITCH && dv->pid == 0x2009)
+        || (dv->kind == HK_GENERIC && dv->act_id);
+}
+
+/* From the reader thread, after each report and while it waits for one. The
+ * write is not waited for, so input is never held up; a new level goes out
+ * once the last one is through. Renewed while it runs (a Switch pad stops
+ * within a moment, a DualShock 4 after some seconds) and stopped when the
+ * title has not polled for PAD_RUMBLE_HOLD_MS. */
+static volatile LONG s_hid_quit;
+static void pad_hid_rumble_send(PadHidDev* dv)
+{
+    static volatile LONG said_ok, said_bad;
+    if (!pad_hid_has_motors(dv)) return;
+    const int sw = dv->kind == HK_SWITCH;
+    const ULONGLONG now = GetTickCount64();
+    LONG want = s_hid_quit ? 0 : dv->rumble;
+    if (want && (LONGLONG)now - dv->rumble_at > PAD_RUMBLE_HOLD_MS) want = 0;
+    if (want == dv->rumble_sent && !(want && now - dv->rumble_sent_at > (sw ? 45u : 2000u))) return;
+    if (now - dv->rumble_sent_at < (sw ? 30u : 10u)) return;
+    DWORD err = 0;
+    if (dv->wbusy) {
+        DWORD wr;
+        if (!GetOverlappedResult(dv->h, &dv->wov, &wr, FALSE)) {
+            err = GetLastError();
+            if (err == ERROR_IO_INCOMPLETE) return;
+        }
+        dv->wbusy = 0;
+    }
+    if (!dv->wov.hEvent) dv->wov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!dv->wov.hEvent) return;
+    memset(dv->wbuf, 0, sizeof dv->wbuf);
+    const u8 large = (u8)(want >> 8), small_m = (u8)want;
+    size_t n;
+    if (sw) n = pad_rumble_switch(dv->sw_cnt++, large, small_m, dv->wbuf);
+    else if (dv->kind == HK_GENERIC) {
+        USHORT v[2] = { (USHORT)(large * 257u), (USHORT)(small_m * 257u) };
+        n = dv->out_len;
+        if (!n || n > sizeof dv->wbuf) return;
+        dv->wbuf[0] = dv->act_id;
+        if (HidP_SetUsageValueArray(HidP_Output, 0x0F, dv->act_link, 0x97, (PCHAR)v, sizeof v, dv->pp,
+                                    (PCHAR)dv->wbuf, (ULONG)n) != HIDP_STATUS_SUCCESS) return;
+    } else n = pad_rumble_report(dv->kind, dv->sw_bt, dv->rumble_seq++ & 15, large, small_m, dv->wbuf);
+    if (dv->out_len > n && dv->out_len <= sizeof dv->wbuf) n = dv->out_len;   /* Windows wants the longest report's length */
+    dv->rumble_sent = want;
+    dv->rumble_sent_at = now;
+    ResetEvent(dv->wov.hEvent);
+    if (WriteFile(dv->h, dv->wbuf, (DWORD)n, NULL, &dv->wov)) dv->wbusy = 1;
+    else { const DWORD e = GetLastError(); dv->wbusy = e == ERROR_IO_PENDING; if (!dv->wbusy) err = e; }
+    if (dv->wbusy && !InterlockedExchange(&said_ok, 1)) {
+        printf("[cellPad] rumble to the %s (%s)\n", dv->kind == HK_DS5 ? "DualSense" : dv->kind == HK_DS4 ? "DualShock 4" :
+               sw ? "Switch Pro" : "generic pad's motors", dv->sw_bt || wcsstr(dv->path, L"00001812") ? "Bluetooth" : "USB");
+        fflush(stdout);
+    }
+    if (err && err != ERROR_OPERATION_ABORTED && !InterlockedExchange(&said_bad, 1)) {
+        printf("[cellPad] rumble to the controller failed (error %lu)\n", (unsigned long)err);
+        fflush(stdout);
+    }
+}
+
+/* WaitForSingleObject, with the rumble kept going: some pads report only when
+ * something changes. */
+static DWORD pad_hid_wait(PadHidDev* dv, HANDLE ev, DWORD ms)
+{
+    if (!pad_hid_has_motors(dv)) return WaitForSingleObject(ev, ms);
+    const ULONGLONG end = GetTickCount64() + ms;
+    for (;;) {
+        const DWORD w = WaitForSingleObject(ev, 15);
+        if (w != WAIT_TIMEOUT || GetTickCount64() >= end) return w;
+        pad_hid_rumble_send(dv);
+    }
+}
+
+/* Process exit: a Sony pad keeps its motors at what they were last sent. */
+static void pad_hid_rumble_exit(void)
+{
+    InterlockedExchange(&s_hid_quit, 1);
+    int on = 0;
+    for (int i = 0; i < PAD_HID_MAX; i++) on |= s_hid[i].live && s_hid[i].rumble_sent;
+    if (on) Sleep(60);      /* the reader threads send the stop */
 }
 
 static DWORD WINAPI pad_hid_reader(LPVOID arg)
@@ -404,7 +583,7 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
         DWORD len = dv->in_len && dv->in_len <= sizeof buf ? dv->in_len : (DWORD)sizeof buf;
         if (!ReadFile(dv->h, buf, len, &rd, &ov)) {
             if (GetLastError() != ERROR_IO_PENDING) break;
-            DWORD w = WaitForSingleObject(ov.hEvent, 500);
+            DWORD w = pad_hid_wait(dv, ov.hEvent, 500);
             /* A generic pad may report only when something changes (the Stadia pad over
              * Bluetooth sends nothing while held still), so its silence never means "let
              * go": keep the last report and keep waiting on the same read. Taken for idle
@@ -423,7 +602,7 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
                         fflush(stdout);
                     }
                 }
-                w = WaitForSingleObject(ov.hEvent, 500);
+                w = pad_hid_wait(dv, ov.hEvent, 500);
             }
             if (w == WAIT_TIMEOUT) {
                 CancelIo(dv->h);
@@ -431,7 +610,7 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
                 if (GetOverlappedResult(dv->h, &ov, &rd, TRUE) && rd >= 10) goto got;
                 if (GetTickCount64() - last_report > 1500) {   /* silent: show as idle */
                     EnterCriticalSection(&dv->cs);
-                    pad_host_release(&dv->st); dv->st.connected = 1;
+                    pad_host_release(&dv->st); dv->st.connected = 1; dv->has_mot = 0;
                     LeaveCriticalSection(&dv->cs);
                 }
                 if (dv->kind == HK_SWITCH && !sw_got30 && GetTickCount64() - sw_retry > 1000) {
@@ -448,19 +627,25 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
         PadHostState s = dv->st;
         int ok = 1;
         const u8 id = buf[0];
+        short mot[4]; int has_mot = 0;
         switch (dv->kind) {
         case HK_DS4:
+            if (id == 0x01 && rd >= 25)       has_mot = pad_motion_sony(buf + 13, mot);
+            else if (id == 0x11 && rd >= 27)  has_mot = pad_motion_sony(buf + 15, mot);
             if (id == 0x01)       pad_parse_sony(&s, buf + 1, buf + 5, buf[8], buf[9]);
             else if (id == 0x11)  pad_parse_sony(&s, buf + 3, buf + 7, buf[10], buf[11]);
             else ok = 0;
             break;
         case HK_DS5:
+            if (id == 0x01 && rd >= 64)       has_mot = pad_motion_sony(buf + 16, mot);
+            else if (id == 0x31 && rd >= 29)  has_mot = pad_motion_sony(buf + 17, mot);
             if (id == 0x01 && rd >= 64) pad_parse_sony(&s, buf + 1, buf + 8, buf[5], buf[6]);
             else if (id == 0x01)        pad_parse_sony(&s, buf + 1, buf + 5, buf[8], buf[9]);
             else if (id == 0x31)        pad_parse_sony(&s, buf + 2, buf + 9, buf[6], buf[7]);
             else ok = 0;
             break;
         case HK_SWITCH:
+            if (id == 0x30 && rd >= 25)       has_mot = pad_motion_switch(buf + 13, mot);
             if (id == 0x30 || id == 0x21) { pad_parse_switch30(&s, buf); sw_got30 = 1; }
             else if (id == 0x3F)          pad_parse_switch3f(&s, buf);
             else ok = 0;
@@ -469,15 +654,20 @@ static DWORD WINAPI pad_hid_reader(LPVOID arg)
             EnterCriticalSection(&dv->cs);
             pad_parse_generic(dv, (char*)buf, rd);
             LeaveCriticalSection(&dv->cs);
+            pad_hid_rumble_send(dv);
             continue;
         }
         if (!ok) continue;
         s.connected = 1;
         EnterCriticalSection(&dv->cs);
         dv->st = s;
+        if (has_mot) { memcpy(dv->mot, mot, sizeof mot); dv->has_mot = 1; }
         LeaveCriticalSection(&dv->cs);
+        pad_hid_rumble_send(dv);
     }
     CloseHandle(ov.hEvent);
+    if (dv->wbusy) { DWORD wr; CancelIoEx(dv->h, &dv->wov); GetOverlappedResult(dv->h, &dv->wov, &wr, TRUE); dv->wbusy = 0; }
+    if (dv->wov.hEvent) { CloseHandle(dv->wov.hEvent); dv->wov.hEvent = NULL; }
     CloseHandle(dv->h); dv->h = INVALID_HANDLE_VALUE;
     if (dv->pp) { HidD_FreePreparsedData(dv->pp); dv->pp = NULL; }
     printf("[cellPad] HID pad gone: %ls\n", dv->path); fflush(stdout);
@@ -542,15 +732,19 @@ static void pad_hid_scan(void)
         dv->kind = kind; dv->h = h;
         dv->vid = at.VendorID; dv->pid = at.ProductID;
         dv->in_len = caps.InputReportByteLength; dv->out_len = caps.OutputReportByteLength;
-        dv->xlayout = 0;
+        dv->xlayout = 0; dv->has_mot = 0;
         if (kind == HK_GENERIC) {
             dv->pp = pp;
             const char* xl = getenv("PAD_HID_XLAYOUT");   /* 0 = old 1..12 map, 1 = force */
+            pad_hid_find_motors(dv);
             dv->xlayout = xl ? atoi(xl) != 0 : pad_hid_xlayout(pp);
         } else { HidD_FreePreparsedData(pp); dv->pp = NULL; }
         dv->sw_bt = (wcsstr(path, L"00001124") || wcsstr(path, L"{00001124")) ? 1 : 0;
+        if ((kind == HK_DS4 || kind == HK_DS5) && caps.InputReportByteLength > 64) dv->sw_bt = 1;   /* Wine's paths do not say */
         if (kind == HK_SWITCH && caps.InputReportByteLength != 64) dv->sw_bt = 1;
-        pad_host_release(&dv->st); dv->st.connected = 1;
+        pad_host_release(&dv->st); dv->st.connected = 1; dv->has_mot = 0;
+        InterlockedIncrement(&dv->gen);
+        dv->rumble = 0; dv->rumble_sent = 0; dv->rumble_sent_at = 0; dv->wbusy = 0;
         dv->prev_btn = 0; dv->prev_lx = dv->prev_ly = 128;
         LeaveCriticalSection(&dv->cs);
         InterlockedExchange(&dv->live, 1);
@@ -560,6 +754,7 @@ static void pad_hid_scan(void)
         fflush(stdout);
         HANDLE th = CreateThread(NULL, 0, pad_hid_reader, dv, 0, NULL);
         if (th) CloseHandle(th); else InterlockedExchange(&dv->live, 0);
+        if (kind == HK_GENERIC && !dv->act_id) pad_ff_start();
     }
     SetupDiDestroyDeviceInfoList(di);
 }
@@ -657,6 +852,7 @@ static void pad_host_ext_init(void)
     if (done) return;
     done = 1;
     pad_steamfilter_load();
+    atexit(pad_hid_rumble_exit);
     InitializeCriticalSection(&s_hid_list_cs);
     for (int i = 0; i < PAD_HID_MAX; i++) {
         InitializeCriticalSection(&s_hid[i].cs);
@@ -725,8 +921,37 @@ static void pad_poll_hid(void)
         s.connected = 1;
         s_host_state[port] = s;
         s_raw_gk[port] = pad_hid_glyph(dv);
+        s_port_slot[port] = PAD_SLOT_HID + i;
         s_port_stale[port] = 0;
         port++;
+    }
+}
+
+/* The end of a poll, the controllers in their places: each HID pad gets the
+ * rumble of the port it plays, none if it plays none. */
+/* The motion words of the HID pad that plays port p; 0 = it has none. */
+static int pad_hid_motion(int p, short out[4])
+{
+    const int i = s_port_slot[p] - PAD_SLOT_HID;
+    if (s_port_xi[p] || i < 0 || i >= PAD_HID_MAX || !s_hid[i].live) return 0;
+    EnterCriticalSection(&s_hid[i].cs);
+    const int ok = s_hid[i].has_mot;
+    if (ok) memcpy(out, s_hid[i].mot, sizeof s_hid[i].mot);
+    LeaveCriticalSection(&s_hid[i].cs);
+    return ok;
+}
+
+static void pad_hid_rumble_poll(void)
+{
+    LONG want[PAD_HID_MAX] = {0};
+    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
+        const int i = s_port_slot[p] - PAD_SLOT_HID;
+        if (s_port_xi[p] || i < 0 || i >= PAD_HID_MAX || !s_host_state[p].connected) continue;
+        want[i] = ((s_rumble[p].lo >> 8) << 8) | (s_rumble[p].hi >> 8);
+    }
+    for (int i = 0; i < PAD_HID_MAX; i++) {
+        s_hid[i].rumble_at = (LONGLONG)GetTickCount64();
+        s_hid[i].rumble = want[i];
     }
 }
 

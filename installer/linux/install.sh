@@ -42,6 +42,21 @@ done
 have() { command -v "$1" >/dev/null 2>&1; }
 DESKTOP=0; { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; } && DESKTOP=1
 
+# ---- Not as root: the menu entry, the motorstorm-pr command and Steam would be root's, and the game folder
+# could not be written by the player, so nothing would start (#37). MSPR_UID: a test's own id.
+if [ "${MSPR_UID:-$(id -u)}" = 0 ] && [ "${MSPR_ALLOW_ROOT:-0}" != 1 ]; then
+    M="Setup was started as root (with sudo or su). Then the game does not show up in your menu or in Steam, and does not start.
+
+Close this, open a new terminal without sudo, and run Setup again as your normal user. It never needs your password."
+    if [ "$FRONT" = machine ]; then echo "ERROR ${M//$'\n'/\\n}"; exit 1; fi
+    echo "$M" >&2
+    if [ "$FRONT" != cli ] && [ "$DESKTOP" = 1 ]; then
+        if have zenity; then zenity --error --width=480 --title="MotorStorm PCific Rift Setup" --text="$M" 2>/dev/null || true
+        elif have kdialog; then kdialog --title "MotorStorm PCific Rift Setup" --error "$M" 2>/dev/null || true; fi
+    fi
+    exit 1
+fi
+
 # ---- Keep the PC awake (install + build can take an hour). Before the front end is picked, so the
 # setup window, the dialogs, the terminal window and the build all run inside the inhibitor.
 if [ -z "${RECOMP_AWAKE:-}" ]; then
@@ -80,7 +95,8 @@ check_dest() {
     case "$d" in /*) ;; *) fail "Give the install folder as a full path: $d" ;; esac
     mkdir -p "$d" 2>/dev/null || fail "Cannot create $d. Is the drive mounted and writable?"
     t="$d/.mspr-check.$$"
-    ( : > "$t" ) 2>/dev/null || fail "Cannot write to $d. Check the drive is mounted read-write and you own the folder."
+    ( : > "$t" ) 2>/dev/null || fail "Cannot write to $d. Check the drive is mounted read-write and you own the folder. If Setup was run with sudo before, this gives the folder back to you:
+  sudo chown -R $(id -un): \"$d\""
     printf '#!/bin/sh\nexit 0\n' > "$t"; chmod +x "$t" 2>/dev/null
     if ! "$t" 2>/dev/null; then rm -f "$t"
         fail "$d is on a drive mounted with 'noexec', so the game cannot run from it. Remount it without noexec, or pick another folder."; fi
@@ -215,6 +231,18 @@ if [ "$BUILD" = 1 ] && ! have python3; then
     fail "Python 3 is missing. Install it, then run Setup again:
   $(pkg_hint python)"
 fi
+# The game's code needs AVX2: say so before the disc is asked for. (The Tk window has its own warning;
+# build_game.sh stops by itself. MSPR_CPUINFO: a test's own file in place of /proc/cpuinfo.)
+CPUINFO="${MSPR_CPUINFO:-/proc/cpuinfo}"
+if [ "$BUILD" = 1 ] && [ "$FRONT" != machine ] && ! { grep -qw avx2 "$CPUINFO" && grep -qw fma "$CPUINFO"; }; then
+    yesno "This PC's processor isn't supported, so the game can't be built here.
+
+Your processor: $(sed -n 's/^model name[^:]*: *//p' "$CPUINFO" | head -n1)
+The game needs a processor with AVX2.
+
+Install the files anyway, without building the game?" N "Install anyway" "Cancel" || exit 0
+    BUILD=0
+fi
 # Ubuntu puts versioned LLVM tools under /usr/lib/llvm-N/bin.
 for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V -r); do PATH="$PATH:$d"; done; export PATH
 
@@ -241,10 +269,13 @@ OLD_DISC=0
 if [ "$BUILD" = 1 ] && [ -z "$DISC" ] && [ "$OLD_DISC" = 0 ]; then
     [ "$FRONT" = machine ] && fail "No disc given."
     if [ "$GUI" = 1 ]; then
-        info "Next, pick your MotorStorm disc: a decrypted .iso, or PS3_DISC.SFB inside a disc folder."
+        info "Next, pick your MotorStorm disc: a decrypted .iso, or PS3_DISC.SFB inside a disc folder.
+
+If you use a disc folder, keep it: the game plays from it. An .iso can be deleted afterwards."
         DISC=$(pick "Your MotorStorm disc (.iso or PS3_DISC.SFB)"); [ -n "$DISC" ] || exit 0
     else
         echo "The game needs your MotorStorm disc (BCES00129, Europe) as a folder or a decrypted .iso."
+        echo "If you use a disc folder, keep it: the game plays from it. An .iso can be deleted afterwards."
         DISC=$(ask "Path to the disc folder, PS3_DISC.SFB or .iso:")
     fi
     [ -n "$DISC" ] || fail "No disc given."
@@ -290,8 +321,8 @@ say "Installing to $DEST"
 mkdir -p "$DEST" || fail "Cannot create $DEST"
 # Keep the player's saves, settings and anything already built.
 tar -C "$SRC" --exclude=./hdd0 --exclude=./launcher.ini --exclude=./mods/mods.toml -cf - . | tar -C "$DEST" -xf -
-[ -f "$DEST/launcher.ini" ] || cp "$SRC/launcher.ini" "$DEST/"
-[ -f "$DEST/mods/mods.toml" ] || cp "$SRC/mods/mods.toml" "$DEST/mods/"
+[ -f "$DEST/launcher.ini" ] || [ ! -f "$SRC/launcher.ini" ] || cp "$SRC/launcher.ini" "$DEST/"   # the .tar.xz has none
+[ -f "$DEST/mods/mods.toml" ] || [ ! -f "$SRC/mods/mods.toml" ] || cp "$SRC/mods/mods.toml" "$DEST/mods/"
 chmod +x "$DEST"/installer/linux/*.sh
 
 # ---- Command and menu entry

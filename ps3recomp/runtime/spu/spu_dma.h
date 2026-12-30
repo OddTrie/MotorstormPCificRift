@@ -973,6 +973,7 @@ static int mfc_dma_fast_ok(void)
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                   uint32_t size, uint32_t cmd)
 {
+    { extern int g_dma_src_on; if (__builtin_expect(g_dma_src_on, 0)) { extern void dma_src_note(spu_context*, uint32_t, uint32_t, uint32_t, uint32_t); dma_src_note(spu, lsa & SPU_LS_MASK, (uint32_t)ea, size, cmd); } }
     extern uint32_t g_barrier_sync_watch;
     const uint32_t e = (uint32_t)ea;
     lsa &= SPU_LS_MASK;

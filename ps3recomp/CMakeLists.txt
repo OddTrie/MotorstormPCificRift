@@ -337,8 +337,13 @@ endif()
 # Compiler flags
 # ---------------------------------------------------------------------------
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    # clang-cl reads -Wall as -Weverything, thousands of warnings per file: off there.
+    if(MSVC)
+        target_compile_options(ps3recomp_runtime PRIVATE -w -Wno-incompatible-function-pointer-types)
+    else()
+        target_compile_options(ps3recomp_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
     target_compile_options(ps3recomp_runtime PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing
         # No spontaneous fused multiply-add. MSVC never contracts, and x86-64
         # without -mfma has nothing to contract into, so every validated

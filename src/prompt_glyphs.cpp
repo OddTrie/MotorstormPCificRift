@@ -49,6 +49,7 @@ const Tex kTex[] = {
     { 0xF7AE7DF7, 56, 56, T_ICON, 3 },    /* Start */
     { 0x0715148F, 500, 84, T_SKIP, 14 },  /* Press Cross to Skip */
     { 0x886ADE89, 600, 100, T_RESET, 0 }, /* SELECT Reset To Track */
+    { 0x69B3222F, 600, 100, T_RESET, 0 }, /* the same in split screen (a shorter strip) */
     { 0x09EF4679, 120, 84, T_MAIL, 0 },   /* invite icon's SELECT */
     /* the menu footer (pause and front end): these never had .rpl art, so they
      * are drawn for every device but the PlayStation one, bound or not */
@@ -740,7 +741,7 @@ int edit(uint32_t hash, uint32_t w, uint32_t h, int variant, uint8_t* rgba)
     case T_PILL: pill(rgba, (int)w, (int)h, slot_label(variant, what)); break;
     case T_RESET: case T_MAIL: {
         const std::string lab = variant == V_KBM ? key_label(what) : pad_label(what, variant);
-        if (t->type == T_RESET) badge(rgba, (int)w, (int)h, 149, 45.5, 68, 34, 6.5, 7, 2.6, lab);
+        if (t->type == T_RESET) badge(rgba, (int)w, (int)h, hash == 0x69B3222Fu ? 151 : 149, 45.5, 68, 34, 6.5, 7, 2.6, lab);
         else badge(rgba, (int)w, (int)h, 72, 57, 56, 22, 0, 4, 2.2, lab);
         break;
     }

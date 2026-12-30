@@ -19,6 +19,52 @@
 #include <string.h>
 #include <math.h>
 #include <immintrin.h>
+#ifndef __AVX2__
+/* A CPU without AVX2: the same 8-wide operations as two halves of 4, with the same results */
+typedef struct { __m128 l, h; } mp3v; typedef struct { __m128i l, h; } mp3vi;
+#define MP3V static inline __attribute__((always_inline))
+MP3V mp3v mp3v_set(__m128 l, __m128 h) { mp3v r; r.l = l; r.h = h; return r; }
+MP3V mp3vi mp3v_seti(__m128i l, __m128i h) { mp3vi r; r.l = l; r.h = h; return r; }
+MP3V mp3v mp3v_load(const float* p) { return mp3v_set(_mm_loadu_ps(p), _mm_loadu_ps(p + 4)); }
+MP3V void mp3v_store(float* p, mp3v a) { _mm_storeu_ps(p, a.l); _mm_storeu_ps(p + 4, a.h); }
+MP3V void mp3v_storei(void* p, mp3vi a) { _mm_storeu_si128((__m128i*)p, a.l); _mm_storeu_si128((__m128i*)p + 1, a.h); }
+MP3V mp3v mp3v_all(float f) { const __m128 x = _mm_set1_ps(f); return mp3v_set(x, x); }
+#define MP3V_OP(n) MP3V mp3v mp3v_##n(mp3v a, mp3v b) { return mp3v_set(_mm_##n##_ps(a.l, b.l), _mm_##n##_ps(a.h, b.h)); }
+MP3V_OP(add) MP3V_OP(sub) MP3V_OP(mul) MP3V_OP(xor) MP3V_OP(min) MP3V_OP(max) MP3V_OP(unpacklo) MP3V_OP(unpackhi)
+MP3V mp3v mp3v_perm2(mp3v a, mp3v b, int m) {
+    const __m128 s[4] = { a.l, a.h, b.l, b.h }; return mp3v_set(s[m & 3], s[m >> 4 & 3]);
+}
+MP3V mp3v mp3v_rev8(mp3v a) { return mp3v_set(_mm_shuffle_ps(a.h, a.h, 0x1B), _mm_shuffle_ps(a.l, a.l, 0x1B)); }
+/* lanes 0, 7, 6 .. 1: the only order permutevar8x32 is used with here */
+MP3V mp3v mp3v_rot(mp3v a) { const mp3v r = mp3v_rev8(a); float t[9]; mp3v_store(t + 1, r); t[0] = t[8]; return mp3v_load(t); }
+MP3V mp3vi mp3v_packs(mp3vi a, mp3vi b) { return mp3v_seti(_mm_packs_epi32(a.l, b.l), _mm_packs_epi32(a.h, b.h)); }
+/* quarters 0, 2, 1, 3 (0xD8) */
+MP3V mp3vi mp3v_quart(mp3vi a) { return mp3v_seti(_mm_unpacklo_epi64(a.l, a.h), _mm_unpackhi_epi64(a.l, a.h)); }
+#define __m256 mp3v
+#define __m256i mp3vi
+#define _mm256_setzero_ps() mp3v_all(0.0f)
+#define _mm256_set1_ps(f) mp3v_all(f)
+#define _mm256_broadcast_ss(p) mp3v_all(*(p))
+#define _mm256_loadu_ps(p) mp3v_load(p)
+#define _mm256_storeu_ps(p, a) mp3v_store(p, a)
+#define _mm256_storeu_si256(p, a) mp3v_storei(p, a)
+#define _mm256_add_ps(a, b) mp3v_add(a, b)
+#define _mm256_sub_ps(a, b) mp3v_sub(a, b)
+#define _mm256_mul_ps(a, b) mp3v_mul(a, b)
+#define _mm256_xor_ps(a, b) mp3v_xor(a, b)
+#define _mm256_min_ps(a, b) mp3v_min(a, b)
+#define _mm256_max_ps(a, b) mp3v_max(a, b)
+#define _mm256_unpacklo_ps(a, b) mp3v_unpacklo(a, b)
+#define _mm256_unpackhi_ps(a, b) mp3v_unpackhi(a, b)
+#define _mm256_permute2f128_ps(a, b, m) mp3v_perm2(a, b, m)
+#define _mm256_shuffle_ps(a, b, m) mp3v_set(_mm_shuffle_ps((a).l, (b).l, m), _mm_shuffle_ps((a).h, (b).h, m))
+#define _mm256_blend_ps(a, b, m) mp3v_set(_mm_move_ss((a).l, (b).l), (a).h)          /* m = 1 only */
+#define _mm256_permutevar8x32_ps(a, order) ((void)(order), mp3v_rot(a))
+#define _mm256_cvtps_epi32(a) mp3v_cvt(a)
+#define _mm256_packs_epi32(a, b) mp3v_packs(a, b)
+#define _mm256_permute4x64_epi64(a, m) mp3v_quart(a)                                 /* m = 0xD8 only */
+MP3V mp3vi mp3v_cvt(mp3v a) { return mp3v_seti(_mm_cvtps_epi32(a.l), _mm_cvtps_epi32(a.h)); }
+#endif
 #include "mp3_tables.h"
 
 typedef struct {
@@ -193,7 +239,11 @@ static inline void mp3d_matrix(const float* s, int kn, float* V)
     _mm256_storeu_ps(V, x2); _mm256_storeu_ps(V + 8, x3);
     x2 = _mm256_xor_ps(x2, sg); x3 = _mm256_xor_ps(x3, sg);
     /* stored in the 8-value blocks the window reads, so its loads forward from these stores */
+#ifdef __AVX2__
     const __m256i rr = _mm256_setr_epi32(0, 7, 6, 5, 4, 3, 2, 1);
+#else
+    const int rr = 0;
+#endif
     const __m256 r3 = _mm256_permutevar8x32_ps(x3, rr), r2 = _mm256_permutevar8x32_ps(x2, rr);
     const __m256 r1 = _mm256_permutevar8x32_ps(x1, rr), r0 = _mm256_permutevar8x32_ps(x0, rr);
     _mm256_storeu_ps(V + 16, _mm256_blend_ps(r3, _mm256_setzero_ps(), 1)); _mm256_storeu_ps(V + 24, _mm256_blend_ps(r2, r3, 1));
@@ -284,7 +334,8 @@ static int mp3d_huffman(mp3d_br* b, const mp3d_gr* g, int part23_end, const uint
 /* Decode one frame. pcm gets 1152 * channels interleaved samples.
  * Returns 1152 (samples per channel), 0 (not enough reservoir yet: pcm is silence),
  * or -1 (unsupported or broken frame). */
-static int mp3d_decode(mp3d_state* st, const uint8_t* f, int fsize, int16_t* pcm, int* out_ch) {
+/* fpcm: samples as big-endian floats (full scale 1) instead, pcm unused */
+static int mp3d_decode_to(mp3d_state* st, const uint8_t* f, int fsize, int16_t* pcm, uint32_t* fpcm, int* out_ch) {
     if (fsize < 4 || f[0] != 0xFF || (f[1] & 0xFE) != 0xFA) return -1;    /* MPEG-1 Layer III */
     const int prot = !(f[1] & 1);
     const int sri = (f[2] >> 2) & 3; if (sri == 3 || (f[2] >> 4) == 0 || (f[2] >> 4) == 15) return -1;
@@ -489,6 +540,11 @@ static int mp3d_decode(mp3d_state* st, const uint8_t* f, int fsize, int16_t* pcm
                     }
                     _mm256_storeu_ps(acc + j, a0); _mm256_storeu_ps(acc + j + 8, a1);
                 }
+                if (fpcm) {
+                    uint32_t* fo = fpcm + (g * 576 + t * 32) * nch + c;
+                    for (int j = 0; j < 32; j++) { uint32_t w; memcpy(&w, &acc[j], 4); fo[j * nch] = __builtin_bswap32(w); }
+                    continue;
+                }
                 int16_t* po = out + (g * 576 + t * 32) * nch + c;
                 int16_t q16[32];
                 const __m256 sc = _mm256_set1_ps(32768.0f), hi = _mm256_set1_ps(40000.0f), lo = _mm256_set1_ps(-40000.0f);
@@ -510,5 +566,6 @@ static int mp3d_decode(mp3d_state* st, const uint8_t* f, int fsize, int16_t* pcm
     }
     return ok ? 1152 : 0;
 }
+static inline int mp3d_decode(mp3d_state* st, const uint8_t* f, int fsize, int16_t* pcm, int* out_ch) { return mp3d_decode_to(st, f, fsize, pcm, 0, out_ch); }
 
 #endif /* MP3_DEC_H */

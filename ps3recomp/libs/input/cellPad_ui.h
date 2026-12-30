@@ -2,10 +2,9 @@
 #ifndef CELLPAD_UI_H
 #define CELLPAD_UI_H
 /* Split screen on several monitors, each player's own button icons and the keyboard as a player
- * of its own: unfinished, so off. 0: split screen on one screen, as the game has it, and the
- * keyboard joins player 1. */
+ * of its own. 0: split screen on one screen, as the game has it, and the keyboard joins player 1. */
 #ifndef MS_SPLIT_EXTRAS
-#define MS_SPLIT_EXTRAS 0
+#define MS_SPLIT_EXTRAS 1
 #endif
 
 #ifdef __cplusplus
@@ -68,6 +67,7 @@ extern volatile int cellPad_ctl_key[CELLPAD_CTL_MAX];
 extern volatile unsigned cellPad_ctl_btn[CELLPAD_CTL_MAX];
 extern volatile int cellPad_claim[4];
 extern volatile unsigned cellPad_ctl_kb;     /* the keyboard's buttons, 0 when it is not in use */
+extern volatile int cellPad_host_hold;      /* split-screen race waits: 1 a player's controller is gone, 2/3 it is back, press a button */
 extern volatile int cellPad_block_others;    /* the pop-up is open: ports 1-3 read idle */
 extern volatile unsigned cellPad_file_btn[4];  /* tests: PAD_FILE presses held now, per port */
 #ifdef __cplusplus

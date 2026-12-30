@@ -108,6 +108,9 @@ void rsx_res_scale2_split(int need2)
     s_scale2_want = v;
 }
 unsigned rsx_res_scale2_wanted(void) { return s_scale2_want; }
+/* The renderer easing the split-screen raise (split_ease): never below the player's own. */
+unsigned rsx_res_scale2_base(void) { rsx_res_scale2(); return s_scale2_base; }
+void rsx_res_scale2_ask(unsigned v) { const unsigned b = rsx_res_scale2_base(); s_scale2_want = v < b ? b : v > 8 ? 8 : v; }
 void rsx_res_scale2_set(unsigned v)
 {
     s_scale2 = v;

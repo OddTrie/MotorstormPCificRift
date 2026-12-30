@@ -47,13 +47,17 @@ w() { echo "Z:${1//\//\\}"; }
 # ---- The launcher (--launcher): MotorStormLauncher.exe under the same Proton/Wine and prefix as the
 # game. Proton cannot start Linux programs for it, so this helper does: the launcher writes
 # launcher_ipc/req-<id>.txt ("verb<TAB>arg"), the helper runs it with the output in out-<id>.txt and
-# the exit code in done-<id>.txt. Only these verbs run; paths must be inside this folder.
+# the exit code in done-<id>.txt. Only these verbs run; paths must be inside this folder
+# (the disc picked with Game disc... aside).
 launcher_do() {
     local verb="$1" arg="$2"
     case "$verb" in
         ping)  ;;   # the launcher checks at start that this helper is running
         play)  MS_UPDATE_CHECK=0 bash "$ROOT/installer/linux/launch.sh" ;;   # the launcher has looked already
         build) bash "$ROOT/installer/linux/build_game.sh" </dev/null ;;
+        disc)  # the player's disc, picked in the launcher; builds the game too when this version is not built yet
+               [ -f "$arg" ] || { echo "Not found: $arg"; return 2; }
+               bash "$ROOT/installer/linux/build_game.sh" --if-needed --new-disc --disc "$arg" </dev/null ;;
         mod)   case "$(realpath -m "$arg")" in "$ROOT"/mods/*.py) ;; *) echo "Not a mod build script: $arg"; return 2 ;; esac
                ( cd "$ROOT" && PYTHONUTF8=1 python3 -u "$arg" ) ;;
         open)  case "$arg" in https://*) ;; *) case "$(realpath -m "$arg")" in "$ROOT"|"$ROOT"/*) ;; *) return 2 ;; esac ;; esac
@@ -75,13 +79,45 @@ launcher_helper() {
         sleep 0.3
     done
 }
+# Game Mode (gamescope) shows a window only when it carries STEAM_GAME = the app id. Our Steam
+# shortcut's game runs outside Steam's usual launch path and nothing sets it: the game ran, but
+# Game Mode kept showing the launch spinner (or a blank screen). Tag the game's windows (class
+# steam_app_<id>) while the game runs. Needs xwininfo and xprop (SteamOS has both); without, nothing.
+tag_steam_windows() {
+    local id="${SteamAppId:-}" me=$$ w tree main seen=" "
+    [ -n "$id" ] && [ "$id" != 0 ] && [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] || return 0
+    command -v xwininfo >/dev/null 2>&1 && command -v xprop >/dev/null 2>&1 || return 0
+    local n=0
+    while kill -0 "$me" 2>/dev/null; do
+        tree=$(xwininfo -root -tree 2>/dev/null | grep -F "\"steam_app_$id\"" || true)
+        # The game's own window (title "MotorStormPR | ...") and the launcher's; Wine's helper windows stay untagged.
+        for w in $(awk '/"(MotorStormPR \||PCific Rift Recomp)/ {print $1}' <<<"$tree"); do
+            xprop -id "$w" STEAM_GAME 2>/dev/null | grep -q '= ' \
+                || xprop -id "$w" -f STEAM_GAME 32c -set STEAM_GAME "$id" 2>/dev/null || true
+        done
+        # The launcher's settings windows, lists and message boxes are windows of their own: the ones
+        # from the same program (same start of the window id), each tagged once.
+        main=$(awk '/"PCific Rift Recomp/ {print $1; exit}' <<<"$tree")
+        if [ -n "$main" ]; then
+            for w in $(awk -v p="${main%?????}" 'index($1, p) == 1 && length($1) == length(p) + 5 && !/ 1x1\+/ {print $1}' <<<"$tree"); do
+                case "$seen" in *" $w "*) continue ;; esac
+                xprop -id "$w" -f STEAM_GAME 32c -set STEAM_GAME "$id" 2>/dev/null || true
+                seen="$seen$w "
+            done
+        fi
+        n=$((n + 1)); if [ $n -lt 300 ] || [ -n "$main" ]; then sleep 0.2; else sleep 2; fi
+    done
+}
+
 if [ "$LAUNCHER" = 1 ]; then
     LEXE="$ROOT/MotorStormLauncher.exe"
     [ -f "$LEXE" ] || { echo "MotorStormLauncher.exe is missing from $ROOT." >&2; exit 1; }
     IPC="$ROOT/launcher_ipc"; rm -rf "$IPC"; mkdir -p "$IPC"
     launcher_helper "$IPC" & HELPER=$!
-    trap 'kill $HELPER 2>/dev/null; rm -rf "$IPC"' EXIT
+    tag_steam_windows & TAGGER=$!
+    trap 'kill $HELPER $TAGGER 2>/dev/null; rm -rf "$IPC"' EXIT
     export WINEDEBUG="${WINEDEBUG:--all}"
+    export MSPR_HOME="$(w "$HOME")"   # where the launcher's file picker opens
     cd "$ROOT"
     P=""; [ "$USE_WINE" = 0 ] && P=$(find_proton || true)
     if [ -n "$P" ]; then
@@ -109,14 +145,14 @@ TREE="$(head -n1 "$ROOT/game/disc_tree.txt")"
 # A dump made to a FAT32 drive splits each file over 4 GB (ms2.psarc) into name.66600, name.66601, ...
 bash "$ROOT/installer/linux/join_split.sh" "$TREE/PS3_GAME" || { echo "Could not join the split files in $TREE (is the drive full?)." >&2; exit 1; }
 
-# launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen, language (the Windows launcher's settings).
+# launcher.ini: fps, volume, res_scale, fxc_o3, recomp_logo, fullscreen, vsync, language (the Windows launcher's settings).
 ini() { [ -f "$ROOT/launcher.ini" ] || return 0; sed -n "s/^$1=//p" "$ROOT/launcher.ini" 2>/dev/null | tail -n1 | tr -d '\r' || true; }
-FPS=$(ini fps); VOL=$(ini volume); RES=$(ini res_scale); O3=$(ini fxc_o3); LOGO=$(ini recomp_logo); FS=$(ini fullscreen)
+FPS=$(ini fps); VOL=$(ini volume); RES=$(ini res_scale); O3=$(ini fxc_o3); LOGO=$(ini recomp_logo); FS=$(ini fullscreen); VS=$(ini vsync)
 LOGS="$ROOT/analysis/play60/$(date +%Y%m%d_%H%M%S)"; mkdir -p "$LOGS" "$ROOT/hdd0" "$ROOT/hdd1"
 
 export PS3_VFS_ROOT="$(w "$TREE")" PS3_HDD0_ROOT="$(w "$ROOT/hdd0")" PS3_HDD1_ROOT="$(w "$ROOT/hdd1")"
 export PS3_TITLE=MotorStormPR PS3_VOLUME="${VOL:-100}" PS3_VERBOSE=0 PS3_WINDOW_NOACTIVATE=0
-export MOTORSTORM_FPS="${FPS:-30}" SPU_FLOAT_RZ=1 D3D12_VSYNC=1
+export MOTORSTORM_FPS="${FPS:-30}" SPU_FLOAT_RZ=1 D3D12_VSYNC="${VS:-1}"
 # Language (launcher.ini language, RecompLauncher's Language setting). Automatic is the
 # system language, which in Steam's Game Mode reaches Proton as English.
 LANGSEL=$(ini language); [ -n "$LANGSEL" ] && [ "$LANGSEL" != auto ] && export PS3_LANG="$LANGSEL"
@@ -124,8 +160,8 @@ LANGSEL=$(ini language); [ -n "$LANGSEL" ] && [ "$LANGSEL" != auto ] && export P
 export SPU_IB_FAST="${SPU_IB_FAST:-1}"
 export VTX_DECODE_SIMD=1 VTX_DECODE_WHOLE=1 VTX_PAGE_CACHE=1
 export FIFOCALL=1 GCM_SEMA_ACQUIRE=1 GCM_SEMA_ACQUIRE_MS=2000
-export RSX_VP_BULK=0 GCM_FAST_FLIP=1 GCM_TICK_LEGACY=0 GCM_IDLE_WAIT_MS=1
-export VTX_STAGE=1 SRV_USED=0 VP_CB_USED=0 VTX_GPU_NORMAL=1
+export RSX_VP_BULK=1 GCM_FAST_FLIP=1 GCM_TICK_LEGACY=0 GCM_IDLE_WAIT_MS=1
+export VTX_STAGE=1 SRV_USED=0 VP_CB_USED=1 VTX_GPU_NORMAL=1
 export RSX_RES_SCALE="${RES:-1}" FXC_O3="${O3:-1}"
 export USLEEP_LOCKREADY=0 USLEEP_LOCKWAKE=1 MOTORSTORM_JOB_POLL_US=30
 export MS_RECOMP_LOGO="${LOGO:-1}"
@@ -153,25 +189,6 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 # Under Proton the Deck controls (and any pad Steam Input wraps) only exist as Steam's virtual XInput pad.
 export PAD_ALLOW_STEAM="${PAD_ALLOW_STEAM:-1}"
 cd "$ROOT"
-
-# Game Mode (gamescope) shows a window only when it carries STEAM_GAME = the app id. Our Steam
-# shortcut's game runs outside Steam's usual launch path and nothing sets it: the game ran, but
-# Game Mode kept showing the launch spinner (or a blank screen). Tag the game's windows (class
-# steam_app_<id>) while the game runs. Needs xwininfo and xprop (SteamOS has both); without, nothing.
-tag_steam_windows() {
-    local id="${SteamAppId:-}" me=$$ w
-    [ -n "$id" ] && [ "$id" != 0 ] && [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] || return 0
-    command -v xwininfo >/dev/null 2>&1 && command -v xprop >/dev/null 2>&1 || return 0
-    local n=0
-    while kill -0 "$me" 2>/dev/null; do
-        # The game's own window only (title "MotorStormPR | ..."); Wine's helper windows stay untagged.
-        for w in $(xwininfo -root -tree 2>/dev/null | awk -v c="\"steam_app_$id\"" '$0 ~ c && /"MotorStormPR \|/ {print $1}'); do
-            xprop -id "$w" STEAM_GAME 2>/dev/null | grep -q '= ' \
-                || xprop -id "$w" -f STEAM_GAME 32c -set STEAM_GAME "$id" 2>/dev/null || true
-        done
-        n=$((n + 1)); if [ $n -lt 300 ]; then sleep 0.2; else sleep 2; fi
-    done
-}
 
 P=""; [ "$USE_WINE" = 0 ] && P=$(find_proton || true)
 if [ -n "$P" ]; then

@@ -10,7 +10,7 @@ time into C/C++, compiled with clang, and run on a D3D12 renderer that speaks RS
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp).
 
-**[Download v0.1.17](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.17)**
+**[Download v0.1.18](https://github.com/OddTrie/MotorstormPCificRift/releases/tag/v0.1.18)**
 for Windows and Linux / Steam Deck. You need your own copy of the game (see
 [Install](#install)).
 
@@ -32,9 +32,10 @@ It boots, it loads races, and you can drive a full race at a steady 30 fps.
   only a brief dip in the first seconds of a race
 - ✅ Mods and cheats, with an in-game menu
 - ✅ Trophies, with progress
-- 🚧 Optional 60 fps mode: close, not steady yet. On Kanaloa Bay a race averages about 59 fps
-  and holds 59-60 most of the time; other tracks may be lower. The start of a race is the
-  weakest part, and the camera can stutter
+- 🚧 Optional 60+ fps mode with no frame limit (VSync keeps it to your screen's refresh rate, or a lower rate you pick):
+  not steady yet. Held to 60, a race on Kanaloa Bay averages about 59 fps and holds 59-60 most of
+  the time; other tracks may be lower. The start of a race is the weakest part, and the camera can
+  stutter
 
 Frame rates above were measured on a high-end PC: Intel Core i9-14900K, NVIDIA GeForce
 RTX 4070, 64 GB DDR4-2133, Windows 11, at 1280x720. The recomp is mostly CPU-bound (PPU and SPU
@@ -53,7 +54,8 @@ in future releases.*
 - **Processor:** this is what matters most. You want a recent, fast desktop processor from
   Intel or AMD with a boost speed of around 5 GHz or more (the "max turbo" or "boost"
   figure on its spec sheet), and at least 6 cores, or 4 cores with hyper-threading. A fast
-  processor with fewer cores beats a slow one with lots of cores.
+  processor with fewer cores beats a slow one with lots of cores. It must support AVX2 (most
+  processors from 2015 or later do); without it the game can't be built, and Setup says so.
 - **Memory (RAM):** 8 GB or more (the game itself uses about 2.5 GB). Slow memory is fine:
   it's developed on a PC whose RAM runs at only 2133 MHz.
 - **Graphics card:** almost anything works, as long as it supports DirectX 12 (the game
@@ -91,10 +93,10 @@ title-specific is generated locally from your own dump.
 Get the installer for your system from the
 [latest release](https://github.com/OddTrie/MotorstormPCificRift/releases/latest):
 
-- **Windows:** `MotorStormPR-0.1.17-windows-x64-setup.exe`. It needs the Visual Studio
-  C++ build tools; the setup offers to add them (a 3-6 GB download).
-- **Linux / Steam Deck:** `MotorStormPR-0.1.17-linux-x64.run`, started with
-  `bash MotorStormPR-0.1.17-linux-x64.run`. No root needed: the build tools are downloaded,
+- **Windows:** `MotorStormPR-0.1.18-windows-x64-setup.exe`. It needs the Visual Studio
+  C++ build tools; the setup offers to add them (a download of about 4 GB).
+- **Linux / Steam Deck:** `MotorStormPR-0.1.18-linux-x64.run`, started with
+  `bash MotorStormPR-0.1.18-linux-x64.run`. No root needed: the build tools are downloaded,
   the game runs through Proton, and it can add itself to Steam.
 
 Point the installer at your disc (the disc folder, `PS3_DISC.SFB` or a decrypted `.iso`).
@@ -110,6 +112,12 @@ game for you and shows its settings on the game's page. A disc folder is played 
 where it is, so keep it; from an `.iso` the game data (12 GB) is copied into the game's
 folder, and the image can then be deleted.
 
+**Unpacked the zip yourself?** Start `MotorStormLauncher.exe` and press **Build game**: it asks for
+your disc (the decrypted `.iso`, or `PS3_DISC.SFB` in the disc folder) and builds the game. On
+Windows the build needs Microsoft's C++ tools: when they are missing, the launcher offers to
+install them (free, about 4 GB).
+**Game disc...** changes the disc later, for example after you moved its folder.
+
 ## Launcher
 
 Start the game with `MotorStormLauncher.exe`. Its four tabs, **Game**, **Mods and cheats**,
@@ -117,7 +125,7 @@ Start the game with `MotorStormLauncher.exe`. Its four tabs, **Game**, **Mods an
 
 - turn mods on or off and choose which one wins when two change the same thing
 - turn cheats on or off
-- pick which screen to play on, 30 or 60 fps, and the volume
+- pick which screen to play on, 30 or 60+ fps, VSync, and the volume
 - pick the game's language. Automatic follows the system language, which in Steam's Game
   Mode is English; any language on your disc can be picked instead (RecompLauncher has
   the same setting, or set `language=fr`, `de`, `es`... in `launcher.ini`)
@@ -147,6 +155,17 @@ prompts ("Press A to Skip", the pause menu's footer) show the key or button you 
 names as your keyboard layout shows them (Ø, Ä...). So do the controls pictures (before your
 first race and in Options > Wireless Controller Configuration) and Photo Mode's controls list;
 on a keyboard, the picture lights the keys you use.
+
+**Vibration and motion steering:** controllers vibrate if the game's own setting is on (Options >
+Wireless Controller Configuration). Besides Xbox-style controllers this works with DualSense, DualShock 4,
+Switch Pro and, over USB, Stadia controllers. With DualSense, DualShock 4 and Switch Pro you can also steer
+by tilting: pick the motion layout on the same page. Both are new, and only the Stadia controller's
+vibration has been tried on a real one so far, so please report what doesn't work.
+
+**Split screen (2 to 4 players):** after picking the number of players, each one presses a button
+on their own controller to join. The keyboard can be one of the players. With more than one
+monitor you can also give each player their own screen (experimental). If a controller drops out during a race,
+the race waits until it is back and a button is pressed on it.
 
 On Linux and the Steam Deck the launcher runs through Proton: open **MotorStorm PCific Rift
 Launcher** from the app menu (or run `motorstorm-pr --launcher`). The plain MotorStorm PCific Rift

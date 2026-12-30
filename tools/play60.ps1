@@ -1,5 +1,5 @@
 # Launch the current 60 FPS target without unattended input or capture diagnostics.
-param([ValidateRange(0,100)][int]$Volume=100,[string]$Display='',[ValidateSet(30,60)][int]$Fps=60,[ValidateSet("1","1.5","2","2.5","3","3.5","4")][string]$ResScale="1",[ValidateSet(0,1)][int]$FxcO3=1,[ValidateSet(0,1)][int]$RecompLogo=1,[ValidateSet(0,1)][int]$Fullscreen=0)
+param([ValidateRange(0,100)][int]$Volume=100,[string]$Display='',[ValidateSet(30,60)][int]$Fps=60,[ValidateSet("1","1.5","2","2.5","3","3.5","4")][string]$ResScale="1",[ValidateSet(0,1)][int]$FxcO3=1,[ValidateSet(0,1)][int]$RecompLogo=1,[ValidateSet(0,1)][int]$Fullscreen=0,[ValidateRange(0,4)][int]$VSync=1)
 $ErrorActionPreference='Stop'
 # A dump made to a FAT32 drive splits each file over 4 GB into name.66600, name.66601, ...; the game
 # opens the whole file (ms2.psarc). Joins the parts back, then deletes them (as installer\windows\build_game.ps1 does).
@@ -83,7 +83,7 @@ try {
     $lang=''; $lini=Join-Path $root 'launcher.ini'
     if(Test-Path -LiteralPath $lini) {foreach($l in Get-Content -LiteralPath $lini) {if($l -match '^\s*language\s*=\s*([A-Za-z-]+)\s*$') {$lang=$Matches[1]}}}
     if($lang -and $lang -ne 'auto') {$env:PS3_LANG=$lang}
-    $env:D3D12_VSYNC='1'
+    $env:D3D12_VSYNC="$VSync"
     $env:VTX_DECODE_SIMD='1'; $env:VTX_DECODE_WHOLE='1'
     $env:VTX_PAGE_CACHE='1'
     $env:FIFOCALL='1'; $env:GCM_SEMA_ACQUIRE='1'; $env:GCM_SEMA_ACQUIRE_MS='2000'

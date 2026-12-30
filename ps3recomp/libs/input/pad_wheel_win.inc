@@ -739,3 +739,126 @@ void cellPad_wheel_speed(float mps)
 }
 
 int cellPad_wheel_active(void) { return s_wheel.on; }
+
+/* ---------------------------------------------------- rumble of generic pads
+ *
+ * A generic HID pad that does not say how its motors work has them, if at all,
+ * behind its driver's force feedback. The pad is still read by
+ * pad_host_win.inc; this thread only plays its rumble, as a sine effect.
+ * It runs from the first such pad on. Wheels and other device types are left
+ * alone. */
+
+typedef struct {
+    LONG gen;                       /* the s_hid[].gen this was looked up for */
+    LPDIRECTINPUTDEVICE8W dev;
+    LPDIRECTINPUTEFFECT fx;
+    LONG mag;
+} PadFF;
+typedef struct { LPDIRECTINPUT8W di; const WCHAR* path; LPDIRECTINPUTDEVICE8W dev; } PadFFPick;
+
+static BOOL CALLBACK pad_ff_enum_cb(LPCDIDEVICEINSTANCEW d, LPVOID ctx)
+{
+    PadFFPick* p = (PadFFPick*)ctx;
+    const DWORD t = GET_DIDEVICE_TYPE(d->dwDevType);
+    if (t != DI8DEVTYPE_GAMEPAD && t != DI8DEVTYPE_JOYSTICK) return DIENUM_CONTINUE;
+    LPDIRECTINPUTDEVICE8W dev = NULL;
+    if (FAILED(IDirectInput8_CreateDevice(p->di, &d->guidInstance, &dev, NULL))) return DIENUM_CONTINUE;
+    DIPROPGUIDANDPATH gp; memset(&gp, 0, sizeof gp);
+    gp.diph.dwSize = sizeof gp; gp.diph.dwHeaderSize = sizeof gp.diph; gp.diph.dwHow = DIPH_DEVICE;
+    if (SUCCEEDED(IDirectInputDevice8_GetProperty(dev, DIPROP_GUIDANDPATH, &gp.diph)) && !_wcsicmp(gp.wszPath, p->path)) {
+        p->dev = dev;
+        return DIENUM_STOP;
+    }
+    IDirectInputDevice8_Release(dev);
+    return DIENUM_CONTINUE;
+}
+
+static void pad_ff_close(PadFF* f)
+{
+    if (f->fx) { IDirectInputEffect_Stop(f->fx); IDirectInputEffect_Release(f->fx); }
+    if (f->dev) { IDirectInputDevice8_Unacquire(f->dev); IDirectInputDevice8_Release(f->dev); }
+    f->fx = NULL; f->dev = NULL; f->mag = 0;
+}
+
+static void pad_ff_open(LPDIRECTINPUT8W di, HWND hw, PadHidDev* dv, PadFF* f)
+{
+    WCHAR path[260];
+    EnterCriticalSection(&dv->cs);
+    wcscpy(path, dv->path);
+    LeaveCriticalSection(&dv->cs);
+    PadFFPick p = { di, path, NULL };
+    IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, pad_ff_enum_cb, &p, DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK);
+    f->dev = p.dev;
+    if (f->dev) {
+        IDirectInputDevice8_SetDataFormat(f->dev, &c_dfDIJoystick2);
+        DIPERIODIC per; memset(&per, 0, sizeof per);
+        per.dwPeriod = 50000;
+        DWORD axes[2] = { DIJOFS_X, DIJOFS_Y };
+        LONG dir[2] = { 0, 0 };
+        DIEFFECT e; memset(&e, 0, sizeof e);
+        e.dwSize = sizeof e;
+        e.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
+        e.dwDuration = INFINITE;
+        e.dwGain = DI_FFNOMINALMAX;
+        e.dwTriggerButton = DIEB_NOTRIGGER;
+        e.cAxes = 2; e.rgdwAxes = axes; e.rglDirection = dir;
+        e.cbTypeSpecificParams = sizeof per; e.lpvTypeSpecificParams = &per;
+        if (SUCCEEDED(IDirectInputDevice8_SetCooperativeLevel(f->dev, hw, DISCL_EXCLUSIVE | DISCL_BACKGROUND)) &&
+            SUCCEEDED(IDirectInputDevice8_Acquire(f->dev)) &&
+            FAILED(IDirectInputDevice8_CreateEffect(f->dev, &GUID_Sine, &e, &f->fx, NULL))) {
+            f->fx = NULL; e.cAxes = 1;
+            if (FAILED(IDirectInputDevice8_CreateEffect(f->dev, &GUID_Sine, &e, &f->fx, NULL))) f->fx = NULL;
+        }
+    }
+    printf("[cellPad] generic pad %04X:%04X %s\n", dv->vid, dv->pid, f->fx ? "rumbles through DirectInput" : "has no rumble Windows can drive");
+    fflush(stdout);
+    if (!f->fx) pad_ff_close(f);
+}
+
+static DWORD WINAPI pad_ff_thread(LPVOID arg)
+{
+    (void)arg;
+    LPDIRECTINPUT8W di = NULL;
+    if (FAILED(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, &IID_IDirectInput8W, (void**)&di, NULL))) return 0;
+    HWND hw = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"PCific rumble", WS_POPUP, 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!hw) return 0;
+    static PadFF ff[PAD_HID_MAX];
+    for (;;) {
+        MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        int any = 0;
+        for (int i = 0; i < PAD_HID_MAX; i++) {
+            PadHidDev* dv = &s_hid[i];
+            PadFF* f = &ff[i];
+            const LONG gen = dv->gen;
+            const int mine = dv->live && dv->kind == HK_GENERIC && !dv->act_id && !pad_wheel_claims_hid(dv->vid, dv->pid)
+                          && !pad_wheel_vendor_guess(dv->vid, dv->pid);
+            if (f->dev && (!mine || f->gen != gen)) pad_ff_close(f);
+            if (!mine) continue;
+            if (f->gen != gen) { f->gen = gen; pad_ff_open(di, hw, dv, f); }
+            if (!f->fx) continue;
+            any = 1;
+            LONG want = s_hid_quit ? 0 : dv->rumble;
+            if ((LONGLONG)GetTickCount64() - dv->rumble_at > PAD_RUMBLE_HOLD_MS) want = 0;
+            LONG mag = (want >> 8) * DI_FFNOMINALMAX / 255 * 8 / 10 + ((want & 0xFF) ? DI_FFNOMINALMAX * 35 / 100 : 0);
+            if (mag > DI_FFNOMINALMAX) mag = DI_FFNOMINALMAX;
+            if (mag == f->mag) continue;
+            DIPERIODIC per; memset(&per, 0, sizeof per);
+            per.dwMagnitude = (DWORD)mag; per.dwPeriod = 50000;
+            DIEFFECT e; memset(&e, 0, sizeof e); e.dwSize = sizeof e;
+            e.cbTypeSpecificParams = sizeof per; e.lpvTypeSpecificParams = &per;
+            HRESULT hr = mag ? IDirectInputEffect_SetParameters(f->fx, &e, DIEP_TYPESPECIFICPARAMS | DIEP_START)
+                             : IDirectInputEffect_Stop(f->fx);
+            if (hr == DIERR_INPUTLOST || hr == (HRESULT)DIERR_NOTEXCLUSIVEACQUIRED || hr == (HRESULT)DIERR_NOTDOWNLOADED) IDirectInputDevice8_Acquire(f->dev);   /* next round */
+            else f->mag = mag;
+        }
+        Sleep(any ? 15 : 250);
+    }
+}
+
+static void pad_ff_start(void)
+{
+    static volatile LONG on;
+    if (InterlockedExchange(&on, 1)) return;
+    HANDLE t = CreateThread(NULL, 0, pad_ff_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+}

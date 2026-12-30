@@ -2,7 +2,7 @@
 # The install folder mirrors the repo root (the launcher finds it by tools\play60.ps1).
 # The player's PC rebuilds recompiled\ and spu\ from their own EBOOT (installer\common\regen_*.py).
 #
-#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.17
+#   . stage.ps1; Invoke-Stage -Stage <dir> -Version 0.1.18
 $ErrorActionPreference = "Stop"
 
 function Copy-Tree([string]$from, [string]$to, [string[]]$xd = @(), [string[]]$xf = @()) {
@@ -52,7 +52,7 @@ function Invoke-Stage([string]$Stage, [string]$Version) {
         "# MotorStorm PCific Rift mods. Written by the game; edit freely while it is closed.",
         "# Mods load top to bottom: when two replace the same file, the lower one wins.",
         "# F10 in game toggles mods and cheats.", "", "[mods]") + $mods + @("", "[cheats]")) -Encoding ascii
-    Set-Content "$Stage\launcher.ini" "[launcher]`r`ndisplay=`r`nfps=30`r`nvolume=100`r`nres_scale=1`r`nfxc_o3=1`r`nrecomp_logo=1`r`nfullscreen=0`r`nname=" -Encoding ascii
+    Set-Content "$Stage\launcher.ini" "[launcher]`r`ndisplay=`r`nfps=30`r`nvolume=100`r`nres_scale=1`r`nfxc_o3=1`r`nrecomp_logo=1`r`nfullscreen=0`r`nvsync=1`r`nname=" -Encoding ascii
     # Addresses and names only: what the lifter needs besides the EBOOT.
     New-Item -ItemType Directory -Force "$Stage\analysis", "$Stage\spu", "$Stage\installer" | Out-Null
     Copy-Item "$repo\analysis\EBOOT.functions.json", "$repo\analysis\EBOOT.imports.json" "$Stage\analysis"
@@ -93,7 +93,7 @@ function Test-Stage([string]$Stage) {
     $allowed = "EBOOT.functions.json", "EBOOT.imports.json"
     $bad = Get-ChildItem -Recurse -File $Stage | Where-Object {
         ($_.Name -match '^(EBOOT\..*|.*\.(iso|psarc|pkg|rap|edat|sdat|self|sprx|elf|rpk|pic)|PARAM\.SFO|pkg_extract\.py|ppu_recomp.*|spu_recomp\..*|jobmods_.*|fmod_dsp_.*|expect\.lua)$' -and $_.Name -notin $allowed) -or
-        ($_.FullName.Substring($Stage.Length) -match '\\(recompiled|hdd0|hdd1|gamedata|game|fw_hle|build|_cache|lobby|fmod_dsp_[A-E])\\')
+        ($_.FullName.Substring($Stage.Length) -match '\\(recompiled|recompiled_native|spu_native|hdd0|hdd1|gamedata|game|fw_hle|build|_cache|lobby|fmod_dsp_[A-E])\\')
     }
     $keys = Get-ChildItem -Recurse -File $Stage -Include *.py, *.c, *.h, *.cpp, *.txt, *.json |
         Select-String -List -Pattern 'PS3_GPKG_KEY|PSP_PKG_KEY|2e7b71d7c9c9a14e|07f2c68290b50d2c' |

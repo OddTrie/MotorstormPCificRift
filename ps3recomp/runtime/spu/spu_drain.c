@@ -159,6 +159,41 @@ void spu_verlet_note(int kind, uint32_t at)
         fprintf(stderr, "[spu-verlet] %ld steps equal, %ld different, %ld left to the lifted code\n", n[0], n[1], n[2]);
 }
 
+/* spu_nat.h: the hand-written native routines. */
+#include "spu_nat.h"
+spu_nat g_nat_cull = { "CULL", -1 }, g_nat_rain = { "RAIN", -1 }, g_nat_bsort = { "BSORT", -1 }, g_nat_vpc = { "VPC", -1 }, g_nat_leaf = { "LEAF", -1 }, g_nat_sway = { "SWAY", -1 }, g_nat_plant = { "PLANT", -1 }, g_nat_mix = { "MIX", -1 }, g_nat_rsmp = { "RSMP", -1 }, g_nat_part = { "PART", -1 };
+int spu_nat_init(spu_nat* r)
+{
+    char k[32]; snprintf(k, sizeof k, "SPU_%s", r->name);
+    const char* e = getenv(k);
+    if (!e || !*e) e = getenv("SPU_NATIVE");
+    int m = (e && *e) ? atoi(e) : 1;
+    if (m < 0 || m > 3) m = 1;
+    if (m != 1) fprintf(stderr, "[spu-nat] %s mode %d\n", r->name, m);
+    return r->mode = m;
+}
+void spu_nat_note(spu_nat* r, int bad, int left, uint32_t n)
+{
+    long long c = __atomic_add_fetch(&r->calls, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&r->items, n, __ATOMIC_RELAXED);
+    if (left) {
+        long long l = __atomic_add_fetch(&r->left, 1, __ATOMIC_RELAXED);
+        if (l <= 5 || l % 5000 == 0) fprintf(stderr, "[spu-nat] %s gave up at line %d (%lld times)\n", r->name, left, l);
+    }
+    if (bad && __atomic_add_fetch(&r->diff, 1, __ATOMIC_RELAXED) <= 20) fprintf(stderr, "[spu-nat] %s MISMATCH %d, %u items\n", r->name, bad, n);
+    if (c == 100 || c == 1000 || (c % 5000 == 0 && (c < 50000 || c % 50000 == 0)))
+        fprintf(stderr, "[spu-nat] %s %lld calls, %lld items, %lld different, %lld left to the lifted code\n", r->name, c, r->items, r->diff, r->left);
+}
+void spu_nat_time(spu_nat* r, int native, uint32_t n, uint64_t cycles)
+{
+    if (cycles > 400000000u) return;      /* the thread was switched out */
+    __atomic_fetch_add(&r->cyc[native], (long long)cycles, __ATOMIC_RELAXED); __atomic_fetch_add(&r->in[native], n, __ATOMIC_RELAXED);
+    long long c = __atomic_add_fetch(&r->c[native], 1, __ATOMIC_RELAXED);
+    if (native && (c == 25 || c == 100 || c == 1000 || c % 5000 == 0) && r->in[0] && r->in[1])
+        fprintf(stderr, "[spu-nat] %s cycles per item: lifted %.0f, native %.0f (%lld / %lld calls)\n", r->name,
+                (double)r->cyc[0] / r->in[0], (double)r->cyc[1] / r->in[1], r->c[0], r->c[1]);
+}
+
 /* spu_ripple.h: the batched ripple loop (Riptide). SPU_RIPPLE=0 off, 2 compare. */
 int g_spu_ripple = -1;
 int spu_ripple_init(void)
@@ -602,6 +637,7 @@ void spu_irqwait_diag(spu_context* ctx)
     fflush(stderr);
 }
 
+int spu_pm_takes(spu_context* ctx, uint32_t handler);   /* spu_pm_kernel.h: 1 = the job manager's interrupt is done */
 void (SPU_FN *spu_take_interrupt(spu_context* ctx,
                           void (SPU_FN *tf)(spu_context*)))(spu_context*)
 {
@@ -627,6 +663,8 @@ void (SPU_FN *spu_take_interrupt(spu_context* ctx,
                     ctx->event_status, ctx->event_mask, w);
         return tf;
     }
+    /* the job manager's own handler (spu_pm_kernel.h), registers untouched */
+    if ((target & SPU_LS_MASK) == 0xA2C && spu_pm_takes(ctx, 0xA2C)) return tf;
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */

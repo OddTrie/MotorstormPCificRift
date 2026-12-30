@@ -16,6 +16,23 @@ STEAMOS = shutil.which("steamos-add-to-steam") is not None
 LICENSE = "https://go.microsoft.com/fwlink/?LinkId=2086102"
 
 
+def old_cpu():
+    """The processor's name when it lacks AVX2, which the game needs, else None. MSPR_CPUINFO: a test's own file."""
+    try:
+        t = open(os.environ.get("MSPR_CPUINFO", "/proc/cpuinfo")).read()
+    except OSError:
+        return None
+    flags = next((l.split(":", 1)[1].split() for l in t.splitlines() if l.startswith("flags")), None)
+    if flags is None or {"avx2", "fma"} <= set(flags):
+        return None
+    return next((l.split(":", 1)[1].strip() for l in t.splitlines() if l.startswith("model name")), "unknown")
+
+
+def warn_cpu(cpu):
+    messagebox.showwarning(TITLE, f"This PC's processor isn't supported, so the game can't be built here.\n\nYour processor: {cpu}\n"
+                                  "The game needs a processor with AVX2.\n\nSetup can still install the files, without building the game.")
+
+
 class Setup:
     def __init__(self, root, dest):
         self.root, self.proc, self.q, self.errors = root, None, queue.Queue(), []
@@ -48,7 +65,7 @@ class Setup:
         ttk.Entry(f, textvariable=self.disc).grid(row=r, column=1, sticky="ew", padx=6, pady=(6, 0))
         ttk.Button(f, text="Browse...", command=self.pick_disc).grid(row=r, column=2, pady=(6, 0))
         r += 1
-        ttk.Label(f, foreground="gray", text="A decrypted .iso, or PS3_DISC.SFB inside a disc folder").grid(row=r, column=1, sticky="w", padx=6)
+        ttk.Label(f, foreground="gray", text="A decrypted .iso, or PS3_DISC.SFB inside a disc folder.\nIf you use a disc folder, keep it: the game plays from it. An .iso can be deleted afterwards.").grid(row=r, column=1, sticky="w", padx=6)
         r += 1
         ttk.Label(f, text="EBOOT").grid(row=r, column=0, sticky="nw", pady=(8, 0))
         eb = ttk.Frame(f)
@@ -96,6 +113,10 @@ class Setup:
         self.go_btn = ttk.Button(btns, text="Install", command=self.start)
         self.go_btn.pack(side="right", padx=6)
         root.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.cpu = old_cpu()
+        if self.cpu:
+            self.build.set("later")
+            root.after(200, warn_cpu, self.cpu)
         self.sync()
 
     def sync(self):
@@ -160,6 +181,8 @@ class Setup:
 
     def start(self):
         building = self.build.get() != "later"
+        if building and self.cpu:
+            return warn_cpu(self.cpu)
         args = ["bash", os.path.join(HERE, "install.sh"), "--machine", "--dest", os.path.expanduser(self.dest.get().strip())]
         if building:
             disc = os.path.expanduser(self.disc.get().strip())

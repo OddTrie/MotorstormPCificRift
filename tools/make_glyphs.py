@@ -635,6 +635,7 @@ def skip_overlay(variant, src):
 # degrees) and the invite/message icon (09EF4679). Generic pads get BACK here, as
 # the game's SELECT word is wrong for every non-PlayStation device.
 RESET_TEX, MAIL_TEX = "886ADE89_A8_600x100", "09EF4679_A8_120x84"
+RESET2_TEX = "69B3222F_A8_600x100"   # the same prompt in split screen: a shorter strip
 SELECT_LABEL = {"xbox": "VIEW", "switch": MINUS, "kbm": "TAB", "generic": "BACK"}
 
 
@@ -666,6 +667,10 @@ def select_badge(variant, w, h, cx, cy, bw, bh, angle=0.0, r=7, line=2.6):
 
 def reset_overlay(variant, src):
     return select_badge(variant, *src.size, 149, 45.5, 68, 34, angle=6.5)
+
+
+def reset2_overlay(variant, src):
+    return select_badge(variant, *src.size, 151, 45.5, 68, 34, angle=6.5)
 
 
 def mail_overlay(variant, src):
@@ -771,7 +776,7 @@ RPO2_TEX = {"ED8AEF13_A8_388x432": photo_overlay, "1C62FDCD_A8_388x432": toggle_
 def overlays(src_dir, outs):
     n = 0
     for tex, fn in ((CTRL_TEX, controls_overlay), (SKIP_TEX, skip_overlay),
-                    (RESET_TEX, reset_overlay), (MAIL_TEX, mail_overlay)):
+                    (RESET_TEX, reset_overlay), (RESET2_TEX, reset2_overlay), (MAIL_TEX, mail_overlay)):
         p = os.path.join(src_dir, tex + ".png")
         if not os.path.exists(p):
             print("no overlay for", tex, "- missing", p); continue

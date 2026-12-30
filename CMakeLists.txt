@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MotorStormPR
-    VERSION 0.1.17
+    VERSION 0.1.18
     LANGUAGES C CXX
     DESCRIPTION "Recompiled PS3 game project (ps3recomp)"
 )
@@ -402,8 +402,14 @@ endif()
 # Compiler-specific flags
 # ---------------------------------------------------------------------------
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    # clang-cl reads -Wall as -Weverything: about 90 MB of warnings per build. Off there. The
+    # SPU function tables need the pointer type mismatch allowed (an error by default in C).
+    if(MSVC)
+        target_compile_options(${PROJECT_NAME} PRIVATE -w -Wno-incompatible-function-pointer-types)
+    else()
+        target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
     target_compile_options(${PROJECT_NAME} PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing
         # The lift spells PPC arithmetic as signed C arithmetic, which must wrap;
         # without this, clang exploits overflow UB (e.g. folds "x*x < 0" to false).
@@ -471,6 +477,15 @@ endif()
 option(PORT_PPU_FMA "Use hardware FMA in the profiled PPU chunks (AVX/FMA host)" ON)
 set(PORT_PPU_FMA_CHUNKS "000;001;002;003;005;006;007;008;009;010;011;013;017;019;021;022;023;028;029;030;031;032;033;034;035;048;049;098;099;100;101;117" CACHE STRING
     "Lifted PPU chunk numbers compiled with hardware FMA")
+# Converted PPU code (installer/common/ppu_native.py) is cut into files differently: all of them.
+if(EXISTS "${RECOMP_DIR}/ppu_nat.h")
+    set(PORT_PPU_FMA_CHUNKS "")
+    file(GLOB _nat_files "${RECOMP_DIR}/ppu_recomp_*.cpp")
+    foreach(_nat_file IN LISTS _nat_files)
+        string(REGEX REPLACE ".*ppu_recomp_([0-9]+)\\.cpp$" "\\1" _nat_number "${_nat_file}")
+        list(APPEND PORT_PPU_FMA_CHUNKS "${_nat_number}")
+    endforeach()
+endif()
 set(PORT_PPU_FMA_OPT_LEVEL "2" CACHE STRING "Optimization level for the selected FMA chunks (1, 2, 3 or s = size)")
 if(PORT_PPU_FMA)
     if(NOT PORT_PPU_FMA_OPT_LEVEL MATCHES "^[123s]$")

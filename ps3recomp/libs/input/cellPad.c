@@ -50,6 +50,8 @@ static double pad_clock(unsigned long long t0_ms)
   #define PAD_BACKEND_XINPUT 0
 #endif
 
+#include "pad_motion.h"
+
 #if PAD_BACKEND_XINPUT
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
@@ -146,10 +148,16 @@ static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE);
  * libpad reports a controller plugged in or taken away. */
 static int s_port_reported[PAD_MAX_HOST_PORTS];
 static int s_port_changed[PAD_MAX_HOST_PORTS];
+/* A player's controller went away in a split-screen race: the game pauses while a port is
+ * missing and drives on in the frame it is back. This port stays "missing" until a button
+ * is pressed on a controller. -1: none. cellPad_host_hold (cellPad_ui.h) tells the notice. */
+static int s_hold_port = -1;
+volatile int cellPad_host_hold = 0;
+static int pad_port_on(u32 i) { return s_host_state[i].connected && (int)i != s_hold_port; }
 static void pad_track_assign(void)
 {
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        const int on = s_host_state[i].connected || i == 0;   /* port 0: the virtual pad */
+        const int on = pad_port_on((u32)i) || i == 0;   /* port 0: the virtual pad */
         if (on != s_port_reported[i]) { s_port_reported[i] = on; s_port_changed[i] = 1; }
     }
 }
@@ -253,7 +261,8 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
 }
 
 static int s_port_xi[PAD_MAX_HOST_PORTS];   /* port is fed by a real XInput pad (rumble) */
-static int s_port_slot[PAD_MAX_HOST_PORTS]; /* ...and from which XInput slot */
+static int s_port_slot[PAD_MAX_HOST_PORTS]; /* ...and from which XInput slot; PAD_SLOT_HID + n = HID pad n */
+#define PAD_SLOT_HID 0x100
 static int s_raw_gk[PAD_MAX_HOST_PORTS];    /* GK_*: the kind of pad the controller polls put here */
 static int s_port_gk[PAD_MAX_HOST_PORTS];   /* ...and what plays this port once players are placed */
 /* A port no XInput pad filled this poll. It is released only at the end of
@@ -912,6 +921,10 @@ static void pad_sdl_scan(void)
         s_sdl_had[port] = 1;
         memset(&s_rumble[port], 0, sizeof s_rumble[port]);   /* nothing left over from before */
         SDL_GameControllerRumble(gc, 0, 0, 0);
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_ACCEL, SDL_TRUE);   /* fails without one: harmless */
+        SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_GYRO, SDL_TRUE);
+#endif
         const char* name = SDL_GameControllerName(gc);
         fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %d)%s\n",
                 back ? "reconnected" : "connected", port, name ? name : "?", (int)id,
@@ -1104,9 +1117,11 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
+#ifdef _WIN32
     /* The keyboard's port still holds what it wrote last poll (left there for
      * readers on other threads): the controller polls skip it. */
     const int kb_kept = s_kb_own && !memcmp(&s_host_state[s_kb_port], &s_kb_wrote, sizeof s_kb_wrote);
+#endif
 #if PAD_BACKEND_XINPUT && defined(_WIN32)   /* controller bindings (cellPad_ui.h) */
     { int c = 0;   /* the first controller's physical buttons, wherever the keyboard is */
       while (c < PAD_MAX_HOST_PORTS && (!s_host_state[c].connected || s_port_stale[c] || (kb_kept && c == s_kb_port))) c++;
@@ -1131,7 +1146,11 @@ static void pad_poll_backend(void)
           if (s_host_state[p].connected && !s_port_stale[p] && !(kb_kept && p == s_kb_port)) {
               ctl[nctl] = s_host_state[p]; cxi[nctl] = s_port_xi[p]; csl[nctl] = s_port_slot[p]; cgk[nctl] = s_raw_gk[p]; nctl++; }
       if (s_nohost && test_pad) nctl = 0;   /* nothing re-reads a test pad: keys merged into it would stay held */
-      while (nctl < test_pad) { pad_host_release(&ctl[nctl]); ctl[nctl].connected = 1; cxi[nctl] = 0; csl[nctl] = 0; cgk[nctl] = GK_XBOX; nctl++; }
+      /* PAD_TEST_GONE=<file>: while it exists the last test pad is unplugged. */
+      int tpads = test_pad;
+      if (test_pad) { static const char* gone = (const char*)-1; if (gone == (const char*)-1) gone = getenv("PAD_TEST_GONE");
+          if (gone && GetFileAttributesA(gone) != INVALID_FILE_ATTRIBUTES) tpads--; }
+      while (nctl < tpads) { pad_host_release(&ctl[nctl]); ctl[nctl].connected = 1; cxi[nctl] = 0; csl[nctl] = 0; cgk[nctl] = GK_XBOX; nctl++; }
       /* Claimed controllers (cellPad_claim) first, at their players' places, then the rest:
        * ctl[] becomes the order the ports are filled in. Keys: XInput slot, else 16 + place. */
       { int key[PAD_MAX_HOST_PORTS];
@@ -1154,6 +1173,23 @@ static void pad_poll_backend(void)
             }
             for (int i = 0; i < n2; i++) { ctl[i] = c2[i]; cxi[i] = x2[i]; csl[i] = s2[i]; cgk[i] = g2[i]; }
         } }
+      { int need = 0, all = 0; unsigned btn = 0; static int down = 1;
+        for (int p = 0; p < 4; p++) { need += cellPad_claim[p] >= 0; all += cellPad_claim[p] != -1; }
+        for (int i = 0; i < nctl; i++) btn |= ctl[i].buttons;
+        for (int p = 0; p < 4; p++) btn |= cellPad_file_btn[p];
+        const int ui = cellPad_host_ui_state ? cellPad_host_ui_state() : CELLPAD_UI_MENU;
+        const int race = all > 1 && cellPad_split_on && cellPad_split_on() && (ui == CELLPAD_UI_DRIVING || ui == CELLPAD_UI_PAUSED);
+        const int was = cellPad_host_hold; int hold = was;
+        if (!race) hold = 0;
+        else if (nctl < need) { hold = 1; down = 1; }
+        else if (hold == 1) { hold = 2; down = 1; }          /* back: wait for a new press */
+        else if (hold == 2 && down) down = btn != 0;
+        else if (hold == 2 && btn) hold = 3;
+        else if (hold == 3 && !btn) hold = 0;                 /* released: the game never sees that press */
+        if (hold != was) { printf("[cellPad] split screen: %s\n", hold == 1 ? "a player's controller is gone, race paused" :
+                                  hold == 2 ? "it is back, waiting for a button" : hold == 3 ? "button pressed" : "on"); fflush(stdout); }
+        s_hold_port = hold && all <= PAD_MAX_HOST_PORTS ? all - 1 : -1;
+        cellPad_host_hold = hold; }
       const int pad_on = nctl > 0 && (!s_nohost || test_pad);
       if (!pad_on) nctl = 0;
       const int kb_on = pad_poll_keyboard(&kb);
@@ -1178,13 +1214,13 @@ static void pad_poll_backend(void)
        * rewritten, so a reader on another thread never sees a port swap. */
       for (int p = 0, q = 0; p < PAD_MAX_HOST_PORTS; p++) {
           s_port_stale[p] = 0;
-          if (own && p == kp) { s_port_xi[p] = 0; s_port_gk[p] = GK_KBM; continue; }
+          if (own && p == kp) { s_port_xi[p] = 0; s_port_slot[p] = 0; s_port_gk[p] = GK_KBM; continue; }
           if (q < nctl) {
               if (memcmp(&s_host_state[p], &ctl[q], sizeof ctl[q])) s_host_state[p] = ctl[q];
               s_port_xi[p] = cxi[q]; s_port_slot[p] = csl[q]; s_port_gk[p] = cgk[q]; q++;
           } else if (s_host_state[p].connected && !(p == 0 && kb_on && !own)) {
-              pad_host_release(&s_host_state[p]); s_port_xi[p] = 0;
-          }
+              pad_host_release(&s_host_state[p]); s_port_xi[p] = 0; s_port_slot[p] = 0;
+          } else s_port_slot[p] = 0;
       }
       if (nctl) pad0 = s_host_state[own && kp == 0 ? 1 : 0].buttons;
       s_kb_port = kp; s_kb_own = own;
@@ -1211,6 +1247,7 @@ static void pad_poll_backend(void)
           else s_host_state[0] = kb;
       } }
 #if PAD_BACKEND_XINPUT
+    pad_hid_rumble_poll();
     /* The wheel joins the first controller's port, not the keyboard's own. */
     if (!s_nohost || cellPad_wheel_active()) pad_wheel_merge(&s_host_state[s_kb_own && s_kb_port == 0 ? 1 : 0]);
 #endif
@@ -1309,6 +1346,37 @@ void cellPad_poll(void)
 
 int (*g_pad_select_hook)(void) = 0;
 int (*g_pad_cross_hook)(void) = 0;
+
+/* The SIXAXIS words of the controller on this port; 0 = it has no motion
+ * sensors (the caller keeps the at-rest reading). PAD_MOTION_FILE=<path>, a
+ * test input: "x y z g" in the file stands in for port 0's sensors. */
+static int pad_motion_get(int p, short out[4])
+{
+    static const char* mf; static int once;
+    if (!once) { once = 1; mf = getenv("PAD_MOTION_FILE"); }
+    if (mf && p == 0) {
+        int v[4], n = 0; FILE* f = fopen(mf, "r");
+        if (f) { n = fscanf(f, "%d %d %d %d", &v[0], &v[1], &v[2], &v[3]); fclose(f); }
+        if (n == 4) { for (int k = 0; k < 4; k++) out[k] = (short)v[k]; return 1; }
+    }
+#if PAD_BACKEND_XINPUT && defined(_WIN32)
+    return pad_hid_motion(p, out);
+#elif PAD_BACKEND_SDL2
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    SDL_GameController* gc = s_sdl_controllers[p];
+    float a[3], g[3] = { 0.0f, 0.0f, 0.0f };
+    if (!gc || !SDL_GameControllerIsSensorEnabled(gc, SDL_SENSOR_ACCEL) ||
+        SDL_GameControllerGetSensorData(gc, SDL_SENSOR_ACCEL, a, 3) != 0 ||
+        (a[0] == 0.0f && a[1] == 0.0f && a[2] == 0.0f)) return 0;
+    if (SDL_GameControllerIsSensorEnabled(gc, SDL_SENSOR_GYRO)) SDL_GameControllerGetSensorData(gc, SDL_SENSOR_GYRO, g, 3);
+    const float ms2 = 1.0f / 9.80665f;
+    pad_motion_ps3(a[0] * ms2, a[1] * ms2, a[2] * ms2, g[1] * 57.29578f, out);
+    return 1;
+#endif
+#endif
+    (void)out;
+    return 0;
+}
 
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
@@ -1680,6 +1748,9 @@ skip_inject: ;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
+        short mw[4];
+        if (pad_motion_get((int)port_no, mw))
+            for (int k = 0; k < 4; k++) data->button[CELL_PAD_BTN_OFFSET_SENSOR_X + k] = (u16)mw[k];
     }
     }  /* end connected block */
 
@@ -1747,7 +1818,7 @@ s32 cellPadGetInfo(CellPadInfo2* info)
      * and have to answer the same way. */
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
-        if (s_host_state[i].connected || i == 0) connected++;
+        if (pad_port_on(i) || i == 0) connected++;
 
     vm_write32(gaddr + 0x00, s_max_connect);
     vm_write32(gaddr + 0x04, connected);
@@ -1758,7 +1829,7 @@ s32 cellPadGetInfo(CellPadInfo2* info)
      * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
     for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
         int on = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
-                  (s_host_state[i].connected || i == 0));
+                  (pad_port_on(i) || i == 0));
         vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
         vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
         vm_write8(gaddr + 0x208 + i, (u8)((on ? CELL_PAD_STATUS_CONNECTED : 0) | pad_status_take(i)));
@@ -1787,7 +1858,7 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
         /* Always present a virtual pad on port 0 (standard emulator behavior) so
          * boot flows that block until a controller is connected can proceed even
          * with no physical device attached. */
-        if (s_host_state[i].connected || i == 0) {
+        if (pad_port_on(i) || i == 0) {
             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
             info->port_setting[i]      = s_port_setting[i];
             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
@@ -1842,7 +1913,7 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
     for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
         /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
          * the ports agree (a game that cross-checks them must see one truth). */
-        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
+        if ((i < PAD_MAX_HOST_PORTS && pad_port_on(i)) || i == 0) {
             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
             info->port_setting[i]      = s_port_setting[i];
             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
@@ -1992,6 +2063,16 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
                       param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], &lo, &hi);
     s_rumble[port_no].lo = lo;
     s_rumble[port_no].hi = hi;
+    { static int log = -1; static unsigned n, nz; static u8 mx[2];   /* PAD_RUMBLE_LOG=1: what the game asks for */
+      if (log < 0) log = getenv("PAD_RUMBLE_LOG") ? 1 : 0;
+      if (log) {
+          const u8 m0 = param->motor[0], m1 = param->motor[1];
+          n++; if (m0 || m1) nz++;
+          if (m0 > mx[0]) mx[0] = m0;
+          if (m1 > mx[1]) mx[1] = m1;
+          if (n == 1 || n % 300 == 0) { printf("[cellPad] rumble: %u calls, %u not zero, highest small %u large %u (port %u)\n", n, nz, mx[0], mx[1], port_no); fflush(stdout); mx[0] = mx[1] = 0; }
+      } }
+    { static int said; if (!said && (lo || hi)) { said = 1; printf("[cellPad] the game's first rumble (port %u)\n", port_no); fflush(stdout); } }
 
 #if PAD_BACKEND_XINPUT
     pad_wheel_rumble(port_no, param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],

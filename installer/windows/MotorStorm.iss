@@ -12,7 +12,7 @@
 ; /BUILD=fast|background|none (default fast; none for /SILENT installs, which never install Visual Studio).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.17"
+  #define AppVersion "0.1.18"
 #endif
 #ifndef Stage
   #define Stage "..\out\stage\windows"
@@ -81,6 +81,8 @@ Type: files; Name: "{app}\installer\common\game.profdata"
 ; Made on the player's PC from their disc.
 Type: filesandordirs; Name: "{app}\build"
 Type: filesandordirs; Name: "{app}\recompiled"
+Type: filesandordirs; Name: "{app}\recompiled_native"
+Type: filesandordirs; Name: "{app}\spu_native"
 Type: filesandordirs; Name: "{app}\spu"
 Type: filesandordirs; Name: "{app}\game"
 Type: filesandordirs; Name: "{app}\fw_hle"
@@ -94,8 +96,8 @@ Type: files; Name: "{app}\*.log"
 const
   BuildToolsUrl = 'https://aka.ms/vs/17/release/vs_BuildTools.exe';
   VsCppComponents = '-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project Microsoft.VisualStudio.Component.VC.Llvm.Clang';
-  VsClang = 'Microsoft.VisualStudio.Component.VC.Llvm.Clang';
-  VsCmake = 'Microsoft.VisualStudio.Component.VC.CMake.Project';
+  { Only the parts the build uses: no workload, no recommended extras. Same list as build_game.ps1. }
+  VsAdd = '--add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.VC.CMake.Project --add Microsoft.VisualStudio.Component.VC.Llvm.Clang --add Microsoft.VisualStudio.Component.Windows11SDK.26100';
   BuildFast = 0;
   BuildBackground = 1;
   BuildNone = 2;
@@ -110,8 +112,9 @@ var
   ProgressPage: TOutputProgressWizardPage;
   SetupErrors: String;
   VsState: Integer;
-  VsPath, VsName, VsProduct: String;
+  VsPath, VsName: String;
   InstallVs: Boolean;
+  CpuTooOld: Boolean;
   BuildResult: String;
 
 function GameBuilt(): Boolean;
@@ -217,7 +220,6 @@ begin
   begin
     VsState := VsWithoutCpp;
     VsName := VsWhere('-property displayName');
-    VsProduct := VsWhere('-property productId');
   end
   else
     VsState := VsMissing;
@@ -239,26 +241,21 @@ var
 begin
   if VsState = VsWithoutCpp then
     Text := VsName + ' is installed, but some of the C++ tools the game is built with (such as the Clang compiler) are missing.' + #13#10#13#10 +
-      'Add them now with the Visual Studio Installer? It downloads about 3 to 6 GB, and Windows asks for administrator permission.'
+      'Add them now with the Visual Studio Installer? It downloads about 4 GB, and Windows asks for administrator permission.'
   else
     Text := 'Building the game needs Microsoft''s C++ tools, and they are not installed.' + #13#10#13#10 +
-      'Download and install Visual Studio Build Tools 2022 with them now? It is free, downloads about 3 to 6 GB, and Windows asks for administrator permission.';
+      'Download and install Visual Studio Build Tools 2022 with them now? It is free, downloads about 4 GB, and Windows asks for administrator permission.';
   Result := MsgBox(Text, mbConfirmation, MB_YESNO) = IDYES;
 end;
 
 procedure RunVsInstall();
 var
   Code: Integer;
-  Workload: String;
 begin
   if VsState = VsWithoutCpp then
   begin
-    if VsProduct = 'Microsoft.VisualStudio.Product.BuildTools' then
-      Workload := 'Microsoft.VisualStudio.Workload.VCTools'
-    else
-      Workload := 'Microsoft.VisualStudio.Workload.NativeDesktop';
     ShellExec('runas', ExpandConstant('{commonpf32}\Microsoft Visual Studio\Installer\setup.exe'),
-      'modify --installPath ' + AddQuotes(VsPath) + ' --add ' + Workload + ' --add ' + VsClang + ' --add ' + VsCmake + ' --includeRecommended --passive --norestart',
+      'modify --installPath ' + AddQuotes(VsPath) + ' ' + VsAdd + ' --passive --norestart',
       '', SW_SHOW, ewWaitUntilTerminated, Code);
   end
   else
@@ -277,7 +274,7 @@ begin
       DownloadPage.Hide;
     end;
     ShellExec('runas', ExpandConstant('{tmp}\vs_BuildTools.exe'),
-      '--add Microsoft.VisualStudio.Workload.VCTools --add ' + VsClang + ' --add ' + VsCmake + ' --includeRecommended --passive --wait --norestart',
+      VsAdd + ' --passive --wait --norestart',
       '', SW_SHOW, ewWaitUntilTerminated, Code);
   end;
   Log(Format('Visual Studio Installer exit code %d', [Code]));
@@ -290,6 +287,29 @@ end;
 function SetThreadExecutionState(esFlags: Cardinal): Cardinal;
   external 'SetThreadExecutionState@kernel32.dll stdcall';
 
+{ The game's code needs AVX2. Windows before 10 2004 does not report it, so no warning there.
+  /CPUTEST=old: a test pretends it is missing. }
+function IsProcessorFeaturePresent(Feature: Cardinal): Boolean;
+  external 'IsProcessorFeaturePresent@kernel32.dll stdcall';
+
+function InitializeSetup(): Boolean;
+var
+  Cpu: String;
+begin
+  Result := True;
+  CpuTooOld := (ExpandConstant('{param:CPUTEST|}') = 'old') or
+    ((GetWindowsVersion() and $FFFF >= 19041) and not IsProcessorFeaturePresent(40));
+  if not CpuTooOld then
+    exit;
+  if not RegQueryStringValue(HKLM, 'HARDWARE\DESCRIPTION\System\CentralProcessor\0', 'ProcessorNameString', Cpu) then
+    Cpu := 'unknown';
+  Log('Processor without AVX2: ' + Trim(Cpu));
+  Result := SuppressibleMsgBox('This PC''s processor isn''t supported, so the game can''t be built here.' + #13#10#13#10 +
+    'Your processor: ' + Trim(Cpu) + #13#10 +
+    'The game needs a processor with AVX2.' + #13#10#13#10 +
+    'Install the files anyway, without building the game?', mbError, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
+end;
+
 procedure InitializeWizard();
 var
   Choice: String;
@@ -301,7 +321,8 @@ begin
     'MotorStorm PCific Rift needs your own copy of MotorStorm for PlayStation 3.',
     'This port is built from MotorStorm, PAL / Europe release (BCES-00129). Choose ONE of these:' + #13#10 +
     '  - a decrypted disc image (.iso), or PS3_DISC.SFB in your disc folder. Setup downloads the official ' +
-    'RPCS3 emulator just to decrypt the game''s EBOOT.BIN, then deletes it;' + #13#10 +
+    'RPCS3 emulator just to decrypt the game''s EBOOT.BIN, then deletes it. ' +
+    'If you use a disc folder, keep it: the game plays from it. An .iso can be deleted afterwards;' + #13#10 +
     '  - or your own decrypted EBOOT.elf, if you already have one.' + #13#10#13#10 +
     'No game files come with this installer.');
   DiscPage.Add('Disc image or PS3_DISC.SFB:', 'PS3 disc (*.iso;PS3_DISC.SFB)|*.iso;PS3_DISC.SFB|All files|*.*', '.iso');
@@ -327,6 +348,8 @@ begin
     BuildPage.SelectedValueIndex := BuildNone
   else
     BuildPage.SelectedValueIndex := BuildFast;
+  if CpuTooOld then
+    BuildPage.SelectedValueIndex := BuildNone;
 
   DownloadPage := CreateDownloadPage('Downloading Visual Studio Build Tools', 'Getting Microsoft''s installer for the C++ tools.', nil);
 end;
@@ -334,7 +357,7 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   { An update keeps the EBOOT that is already there. }
-  Result := (PageID = DiscPage.ID) and HaveEboot();
+  Result := ((PageID = DiscPage.ID) and (CpuTooOld or HaveEboot())) or ((PageID = BuildPage.ID) and CpuTooOld);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -416,6 +439,11 @@ var
   Code: Integer;
 begin
   BuildResult := '';
+  if CpuTooOld then
+  begin
+    BuildResult := 'The game was not built: this PC''s processor isn''t supported (it has no AVX2).';
+    exit;
+  end;
   if BuildPage.SelectedValueIndex = BuildNone then
     exit;
   if VsState <> VsReady then

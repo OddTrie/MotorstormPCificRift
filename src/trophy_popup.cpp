@@ -38,6 +38,7 @@ extern void (*volatile sceNpTrophy_host_unlocked)(int id);
 extern int  (*volatile sceNpTrophy_host_blocked)(void);
 extern void (*volatile sceNpTrophy_host_refused)(int id);
 int ms_mods_any_on(void);
+extern volatile int cellPad_host_hold;     /* cellPad.c: a split-screen race waits for a controller */
 int sceNpTrophy_host_count(void);
 int sceNpTrophy_host_info(int id, const char** name, const char** detail, int* grade,
                           int* hidden, int* unlocked, unsigned long long* when);
@@ -49,7 +50,8 @@ const unsigned char* sceNpTrophy_host_icon(int id, unsigned* size);
 /* ---- icons: the disc's PNGs, decoded with WIC ---- */
 
 /* The trophy's icon (id -1: the game's) scaled to w x h, premultiplied BGRA,
- * top row first; empty when there is none. */
+ * top row first; empty when there is none. A picture of another shape (the game's icon is
+ * wide) keeps its shape, centred with clear edges. */
 extern "C" int trophy_icon_bgra(int id, int w, int h, uint32_t* out)
 {
     unsigned size = 0;
@@ -60,15 +62,21 @@ extern "C" int trophy_icon_bgra(int id, int w, int h, uint32_t* out)
     IWICImagingFactory* f = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) return 0;
     int ok = 0;
+    UINT sw = 0, sh = 0; int fw = w, fh = h;
     IWICStream* st = nullptr; IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr;
     IWICBitmapScaler* sc = nullptr; IWICFormatConverter* cv = nullptr;
     if (SUCCEEDED(f->CreateStream(&st)) && SUCCEEDED(st->InitializeFromMemory((BYTE*)png, size)) &&
         SUCCEEDED(f->CreateDecoderFromStream(st, nullptr, WICDecodeMetadataCacheOnLoad, &dec)) &&
-        SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateBitmapScaler(&sc)) &&
-        SUCCEEDED(sc->Initialize(fr, (UINT)w, (UINT)h, WICBitmapInterpolationModeFant)) &&
+        SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(fr->GetSize(&sw, &sh)) && sw && sh &&
+        ((uint64_t)sw * h > (uint64_t)sh * w ? fh = std::max(1, (int)((uint64_t)sh * w / sw))
+                                             : fw = std::max(1, (int)((uint64_t)sw * h / sh))) &&
+        SUCCEEDED(f->CreateBitmapScaler(&sc)) &&
+        SUCCEEDED(sc->Initialize(fr, (UINT)fw, (UINT)fh, WICBitmapInterpolationModeFant)) &&
         SUCCEEDED(f->CreateFormatConverter(&cv)) &&
         SUCCEEDED(cv->Initialize(sc, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
-        SUCCEEDED(cv->CopyPixels(nullptr, (UINT)w * 4, (UINT)w * h * 4, (BYTE*)out)))
+        (memset(out, 0, (size_t)w * h * 4),
+         SUCCEEDED(cv->CopyPixels(nullptr, (UINT)w * 4, (UINT)w * (h - (h - fh) / 2) * 4 - (UINT)((w - fw) / 2) * 4,
+                                  (BYTE*)(out + (size_t)((h - fh) / 2) * w + (w - fw) / 2)))))
         ok = 1;
     if (cv) cv->Release(); if (sc) sc->Release(); if (fr) fr->Release(); if (dec) dec->Release(); if (st) st->Release();
     f->Release();
@@ -96,6 +104,7 @@ static int g_w = 0, g_h = 0, g_scale_h = 0;
 static unsigned g_gen = 0;
 static const ULONGLONG kShowMs = 5000, kShowUpdateMs = 9000;
 static const int kUpdate = 0x20000;        /* in g_queue: "a new version is out", not a trophy */
+static const int kPad = 0x40000;           /* | 1: a player's controller is gone, | 2: back, press a button */
 static std::string g_update;               /* that version, "" = none known */
 static bool g_menu_seen, g_update_told;
 
@@ -159,14 +168,26 @@ static void update_check_start()
 /* Paints trophy `id` (| kRefused: not earned, mods on) for a backbuffer bh pixels tall. */
 static void paint(int id, int bh)
 {
-    const bool update = id == kUpdate, refused = !update && (id & kRefused) != 0;
+    const int padn = id & kPad ? id & 3 : 0;
+    const bool update = id == kUpdate || padn, refused = !update && (id & kRefused) != 0;
     id = update ? -1 : id & (kRefused - 1);          /* -1: the game's own icon */
     const float s = std::max(0.5f, bh / 720.0f);
-    const int w = (int)(360 * s), h = (int)(76 * s), pad = (int)(10 * s), icon = h - 2 * pad;
+    const int h = (int)(76 * s), pad = (int)(10 * s), icon = h - 2 * pad;
+    int w = (int)(360 * s);
     const char* name = nullptr; int grade = 4;
     char uline[64];
-    if (update) { snprintf(uline, sizeof uline, "Version %s is out", g_update.c_str()); name = uline; }
+    if (padn) name = padn == 1 ? "Turn it back on to continue" : "Press a button on it to continue";
+    else if (update) { snprintf(uline, sizeof uline, "Version %s is out", g_update.c_str()); name = uline; }
     else sceNpTrophy_host_info(id, &name, nullptr, &grade, nullptr, nullptr, nullptr);
+
+    if (update) {                                    /* our own lines are one row: the box is as wide as they are */
+        HDC md = CreateCompatibleDC(nullptr);
+        HFONT mf = CreateFontA(-(int)(19 * s), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, ui_font_name());
+        HGDIOBJ mo = SelectObject(md, mf); SIZE z{};
+        GetTextExtentPoint32A(md, name, (int)strlen(name), &z);
+        SelectObject(md, mo); DeleteObject(mf); DeleteDC(md);
+        w = std::max(w, (int)z.cx + icon + 3 * pad + (int)(12 * s));
+    }
 
     BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader;
     bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
@@ -203,7 +224,8 @@ static void paint(int id, int bh)
     SelectObject(dc, f_small);
     SetTextColor(dc, edge);
     char line1[64];
-    if (update) snprintf(line1, sizeof line1, "Update available on GitHub");
+    if (padn) snprintf(line1, sizeof line1, padn == 1 ? "Controller disconnected" : "Controller connected");
+    else if (update) snprintf(line1, sizeof line1, "Update available on GitHub");
     else if (refused) snprintf(line1, sizeof line1, "Not earned: mods are on");
     else snprintf(line1, sizeof line1, "%s trophy earned", trophy_grade_name(grade));
     RECT r1 = { tx, pad, w - pad, pad + (int)(22 * s) };
@@ -253,6 +275,13 @@ static int layers(unsigned bw, unsigned bh, rsx_host_layer* out, int max)
     int n = 0;
     g_lock.lock();                         /* given back in release() */
     const ULONGLONG now = GetTickCount64();
+    const int hold = cellPad_host_hold, padid = !hold ? -1 : kPad | (hold == 1 ? 1 : 2);
+    if (g_cur >= 0 && (g_cur & kPad) && g_cur != padid) g_cur = -1;
+    if (padid >= 0 && g_cur != padid) {
+        if (g_cur >= 0) g_queue.push_front(g_cur);     /* shown again afterwards */
+        g_cur = padid; g_until = ~0ull;
+        paint(g_cur, (int)bh);
+    }
     if (g_cur >= 0 && now >= g_until) g_cur = -1;
     if (g_cur < 0 && !g_queue.empty()) {
         g_cur = g_queue.front(); g_queue.pop_front();
@@ -267,7 +296,9 @@ static int layers(unsigned bw, unsigned bh, rsx_host_layer* out, int max)
         rsx_host_layer& o = out[n++];
         const int margin = (int)(24 * std::max(0.5f, bh / 720.0f));
         /* top left: the race timer is top right */
-        o.x = margin; o.y = margin; o.w = g_w; o.h = g_h; o.dw = g_w; o.dh = g_h;
+        o.x = margin; o.y = margin;
+        if (g_cur & kPad) { o.x = ((int)bw - g_w) / 2; o.y = (int)(bh * 0.8f); }   /* below the pause menu */
+        o.w = g_w; o.h = g_h; o.dw = g_w; o.dh = g_h;
         o.bgra = (const unsigned char*)g_px.data(); o.gen = g_gen;
     }
     return n;

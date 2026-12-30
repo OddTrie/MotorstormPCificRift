@@ -201,6 +201,13 @@ static int spu_step(spu_context* ctx) {
     }
     if (m == 0x20C20 && g_rt_lr == 0xFFFFFFFF && (ctx->gpr[0]._u32[0] & SPU_LS_MASK) == 0x81F0) mp3_rtrace_enter(ctx);
     if (m == 0x19800) { mp3_rtrace_enter(ctx); if (mp3_hle(ctx)) { if (g_rt_lr == (ctx->pc & SPU_LS_MASK)) mp3_rtrace_leave(ctx); return 0; } mp3_trace(ctx); }
+    {   /* SPU_INTERP_COUNT=1: name every place whose SPU code runs in the interpreter (nothing should) */
+        static int on = -1; if (on < 0) on = getenv("SPU_INTERP_COUNT") ? 1 : 0;
+        if (on) { static volatile long n; static volatile uint32_t seen[256]; const uint32_t key = (uint32_t)ctx->image_id << 18 | m | 1; int q = 0;
+            const long c = InterlockedIncrement(&n); while (q < 256 && seen[q] && seen[q] != key) q++;
+            if (q < 256 && !seen[q]) { seen[q] = key; fprintf(stderr, "[interp] img=%d pc=%05X (instruction %ld)\n", ctx->image_id, m, c); }
+            if (c % 100000 == 0) fprintf(stderr, "[interp] %ld instructions\n", c); }
+    }
     const uint8_t* p = ctx->ls;
     uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
                   | ((uint32_t)p[m+2] << 8) | p[m+3];

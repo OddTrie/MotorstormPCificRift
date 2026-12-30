@@ -613,6 +613,25 @@ static DIR* fd_dir(int fd)
 }
 
 /* ---- handlers ---- */
+/* The game's disk cache is two files: cache.idx lists the blocks, cache.dat holds them. With an
+ * index but no data at all (cache.dat deleted, or empty) FIOS opens both again for ever, on a
+ * blue screen. So before the first open of the index: no data, no index, and FIOS starts an
+ * empty cache as on a first run. A cache.dat that is only cut short it repairs by itself. */
+static void fios_check_index(const char* idx)
+{
+    static volatile long s_done;
+    if (__atomic_exchange_n(&s_done, 1, __ATOMIC_SEQ_CST)) return;
+    const std::string dir(idx, strlen(idx) - 9);   /* without "cache.idx" */
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(dir + "cache.dat", ec);
+    if (ec ? ec != std::errc::no_such_file_or_directory : n != 0) return;
+    if (!std::filesystem::exists(idx, ec)) return;
+    const bool gone = remove(idx) == 0;
+    remove((dir + "prefetched.txt").c_str());
+    fprintf(stderr, "[fs] cache.dat is missing or empty: %s\n",
+            gone ? "the disk cache starts over" : "could not remove cache.idx, delete it by hand");
+}
+
 static void cellFsOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
@@ -626,6 +645,9 @@ static void cellFsOpen(ppu_context* ctx)
     { char dec_path[1200];
       const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
       if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
+
+    { const size_t n = strlen(gpath);
+      if (n > 15 && !strncmp(gpath, "/dev_hdd1/", 10) && !strcmp(gpath + n - 15, "/fios/cache.idx")) fios_check_index(hpath); }
 
     /* fopen() mode strings can't express the PS3/POSIX open semantics (e.g.
      * O_WRONLY without create+truncate, or O_CREAT without O_TRUNC), so build

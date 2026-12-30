@@ -25,7 +25,7 @@
       {
         "id": "vs_build_tools",
         "label": "Microsoft Visual Studio Build Tools",
-        "note": "The game is built on your PC with Microsoft's C++ tools. Installed if this PC doesn't have them (about 3 to 6 GB; Windows asks for permission).",
+        "note": "The game is built on your PC with Microsoft's C++ tools. Installed if this PC doesn't have them (about 4 GB; Windows asks for permission).",
         "os": ["windows"],
         "required": true,
         "args": ["--install-vs"],
@@ -57,6 +57,7 @@
         "launcher/fxc_o3": "1",
         "launcher/recomp_logo": "1",
         "launcher/fullscreen": "0",
+        "launcher/vsync": "1",
         "launcher/language": "auto"
       }
     }
@@ -64,10 +65,10 @@
   "settings": [
     {
       "id": "fps", "label": "Frame rate", "group": "Video",
-      "help": "30 is the original speed and steady. 60 is experimental: the camera can stutter and the frame rate dips.",
+      "help": "30 is the original speed and steady. 60+ has no limit and is experimental: the camera can stutter and the frame rate dips.",
       "choices": [
         { "label": "30 FPS (stable)", "set": { "launcher/fps": "30" } },
-        { "label": "60 FPS (experimental)", "set": { "launcher/fps": "60" } }
+        { "label": "60+ FPS (experimental)", "set": { "launcher/fps": "60" } }
       ],
       "defaults": { "launcher/fps": "30" }
     },
@@ -81,6 +82,15 @@
         { "label": "2880p", "set": { "launcher/res_scale": "4" } }
       ],
       "defaults": { "launcher/res_scale": "1" }
+    },
+    {
+      "id": "vsync", "label": "VSync", "group": "Video",
+      "help": "On keeps to your screen's refresh rate. Off can tear, but 60+ FPS has no limit.",
+      "choices": [
+        { "label": "On", "set": { "launcher/vsync": "1" } },
+        { "label": "Off", "set": { "launcher/vsync": "0" } }
+      ],
+      "defaults": { "launcher/vsync": "1" }
     },
     {
       "id": "fullscreen", "label": "Fullscreen", "group": "Video",
@@ -204,7 +214,7 @@
     "{install}/mods/mods.toml"
   ],
   "folders": {
-    "game": [{ "path": "{install}/game" }],
+    "game": [{ "path": "{install}/game/disc" }],
     "logs": [{ "path": "{install}/analysis/play60" }],
     "mods": [{ "path": "{install}/mods" }]
   },

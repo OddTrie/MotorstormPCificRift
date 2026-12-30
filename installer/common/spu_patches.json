@@ -3,7 +3,26 @@
   [
    3,
    [
+    "#include \"../../runtime/spu/spu_nj_hk.h\"",
     "#include \"../edgezlib_hle.h\""
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_NTASK(ctx, g_nat_zlib, zl_task);"
+   ]
+  ],
+  [
+   623,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, zl_block, spu_0002_at_00F88780_spu_func_000037A0, 5);"
+   ]
+  ],
+  [
+   1516,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, zl_put, spu_0002_at_00F88780_spu_func_00003FF0, 5);"
    ]
   ],
   [
@@ -29,9 +48,52 @@
    [
     "        if (edgezlib_hle_mode() == 2) edgezlib_validate_end(ctx);"
    ]
+  ],
+  [
+   7931,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, zl_fetch, spu_0002_at_00F88780_spu_func_00008EE0, 5);"
+   ]
+  ],
+  [
+   8044,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, sk_flag, spu_0002_at_00F88780_spu_func_00009038, 1);"
+   ]
+  ],
+  [
+   8396,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, sk_taken, spu_0002_at_00F88780_spu_func_000094E0, 1);"
+   ]
+  ],
+  [
+   8476,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, sk_take, spu_0002_at_00F88780_spu_func_000095F8, 1);"
+   ]
+  ],
+  [
+   9845,
+   [
+    "        SPU_NLEAF(ctx, g_nat_zlib, sk_less, spu_0002_at_00F88780_spu_func_0000A848, 1);"
+   ]
   ]
  ],
  "jobmod_e8d076563401_e0F90/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_fx.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   44,
+   [
+    "        SPU_TRAIL(ctx, jobmod_e8d076563401_e0F90_spu_func_00004090);"
+   ]
+  ],
   [
    251,
    [
@@ -85,9 +147,147 @@
     "            free(idiom_ref);",
     "        }"
    ]
+  ],
+  [
+   1249,
+   [
+    "        SPU_NWRAP(ctx, jobmod_e8d076563401_e0F90_spu_func_00004090, 0x48C0, 0x54A0, 0x54C0, 0x35590, 0x5484, 0x5490, 0x5310, 0x5500, 0x4070, 0x4080);"
+   ]
   ]
  ],
  "spu_task_A96C7480/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\""
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_NTASK(ctx, g_nat_hks, hk_main);"
+   ]
+  ],
+  [
+   129,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_jobs_all, spu_task_A96C7480_spu_func_00003178, 1);"
+   ]
+  ],
+  [
+   373,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_task_run, spu_task_A96C7480_spu_func_000034B0, 1);"
+   ]
+  ],
+  [
+   548,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_begin_job, spu_task_A96C7480_spu_func_00003738, 1);"
+   ]
+  ],
+  [
+   728,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_solve_job, spu_task_A96C7480_spu_func_00003998, 3);"
+   ]
+  ],
+  [
+   1168,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_end_job, spu_task_A96C7480_spu_func_00003F90, 1);"
+   ]
+  ],
+  [
+   1370,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_store_job, spu_task_A96C7480_spu_func_00004238, 1);"
+   ]
+  ],
+  [
+   1713,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_pass_job, spu_task_A96C7480_spu_func_00004700, 1);"
+   ]
+  ],
+  [
+   2163,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_pop, spu_task_A96C7480_spu_func_00004D10, 3);"
+   ]
+  ],
+  [
+   2482,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_job_done, spu_task_A96C7480_spu_func_00005170, 3);"
+   ]
+  ],
+  [
+   3390,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_hand_in, spu_task_A96C7480_spu_func_00005E00, 3);"
+   ]
+  ],
+  [
+   3894,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_build, spu_task_A96C7480_spu_func_000064D8, 3);"
+   ]
+  ],
+  [
+   4972,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_bodies, spu_task_A96C7480_spu_func_000072F0, 2);"
+   ]
+  ],
+  [
+   5429,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_move_job, spu_task_A96C7480_spu_func_00007938, 1);"
+   ]
+  ],
+  [
+   5653,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_sort, spu_task_A96C7480_spu_func_00007C48, 4);"
+   ]
+  ],
+  [
+   5795,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_boxes, spu_task_A96C7480_spu_func_00007DE8, 1);"
+   ]
+  ],
+  [
+   6000,
+   [
+    "        SPU_NPRE(ctx, 0x8080);"
+   ]
+  ],
+  [
+   6001,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   6311,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_gather, spu_task_A96C7480_spu_func_00008490, 2);"
+   ]
+  ],
+  [
+   6654,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_move, spu_task_A96C7480_spu_func_00008960, 1);"
+   ]
+  ],
+  [
+   7521,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_joints, spu_task_A96C7480_spu_func_00009568, 1);"
+   ]
+  ],
   [
    10754,
    [
@@ -110,12 +310,381 @@
     "            }",
     "        }"
    ]
+  ],
+  [
+   11480,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_masses, spu_task_A96C7480_spu_func_0000CC68, 16);"
+   ]
+  ],
+  [
+   11498,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_motors, spu_task_A96C7480_spu_func_0000CCA8, 4);"
+   ]
+  ],
+  [
+   11745,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_hinge, spu_task_A96C7480_spu_func_0000D050, 4);"
+   ]
+  ],
+  [
+   12354,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_contacts, spu_task_A96C7480_spu_func_0000D9A0, 16);"
+   ]
+  ],
+  [
+   13901,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_begin_some, spu_task_A96C7480_spu_func_0000EF80, 1);"
+   ]
+  ],
+  [
+   14294,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_end_step, spu_task_A96C7480_spu_func_0000F468, 1);"
+   ]
+  ],
+  [
+   16880,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_one_pass, spu_task_A96C7480_spu_func_000118B8, 1);"
+   ]
+  ],
+  [
+   16906,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_solve, spu_task_A96C7480_spu_func_00011918, 1);"
+   ]
+  ],
+  [
+   18341,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_store, spu_task_A96C7480_spu_func_00012C98, 2);"
+   ]
+  ],
+  [
+   18516,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00012EC0, 4);"
+   ]
+  ],
+  [
+   18573,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00012F80, 4);"
+   ]
+  ],
+  [
+   18626,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_parts, spu_task_A96C7480_spu_func_00013040, 2);"
+   ]
+  ],
+  [
+   18931,
+   [
+    "        SPU_NPRE(ctx, 0x13438);"
+   ]
+  ],
+  [
+   18932,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   19305,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013948, 4);"
+   ]
+  ],
+  [
+   19362,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013A08, 4);"
+   ]
+  ],
+  [
+   19414,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013AC0, 4);"
+   ]
+  ],
+  [
+   19492,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013BE0, 4);"
+   ]
+  ],
+  [
+   19579,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013D10, 4);"
+   ]
+  ],
+  [
+   19650,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013E10, 4);"
+   ]
+  ],
+  [
+   19710,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00013EE8, 4);"
+   ]
+  ],
+  [
+   19841,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_000140C0, 4);"
+   ]
+  ],
+  [
+   19904,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_shape_box, spu_task_A96C7480_spu_func_00014188, 4);"
+   ]
+  ],
+  [
+   19976,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_bounds, spu_task_A96C7480_spu_func_00014290, 4);"
+   ]
+  ],
+  [
+   20111,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_place, spu_task_A96C7480_spu_func_00014488, 2);"
+   ]
+  ],
+  [
+   20517,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_transpose, spu_task_A96C7480_spu_func_00014A50, 4);"
+   ]
+  ],
+  [
+   20642,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_matrix, spu_task_A96C7480_spu_func_00014BF8, 16);"
+   ]
+  ],
+  [
+   20708,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_inverse, spu_task_A96C7480_spu_func_00014CE0, 4);"
+   ]
+  ],
+  [
+   20825,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_atan2, spu_task_A96C7480_spu_func_00014E68, 16);"
+   ]
+  ],
+  [
+   20953,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_rotated, spu_task_A96C7480_spu_func_00015008, 16);"
+   ]
+  ],
+  [
+   21001,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_line, spu_task_A96C7480_spu_func_000150A0, 16);"
+   ]
+  ],
+  [
+   21077,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_cache, spu_task_A96C7480_spu_func_00015198, 4);"
+   ]
+  ],
+  [
+   21551,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_stream_out, spu_task_A96C7480_spu_func_00015790, 1);"
+   ]
+  ],
+  [
+   21682,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_write, spu_task_A96C7480_spu_func_00015948, 4);"
+   ]
+  ],
+  [
+   21846,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_fetch_wait, spu_task_A96C7480_spu_func_00015B60, 3);"
+   ]
+  ],
+  [
+   21868,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_store_wait, spu_task_A96C7480_spu_func_00015BB0, 3);"
+   ]
+  ],
+  [
+   21890,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_store_wait, spu_task_A96C7480_spu_func_00015C00, 3);"
+   ]
+  ],
+  [
+   21912,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_fetch_long, spu_task_A96C7480_spu_func_00015C50, 3);"
+   ]
+  ],
+  [
+   21956,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_stream_in, spu_task_A96C7480_spu_func_00015CE0, 1);"
+   ]
+  ],
+  [
+   22056,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_read, spu_task_A96C7480_spu_func_00015E48, 4);"
+   ]
+  ],
+  [
+   22168,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_put_two, spu_task_A96C7480_spu_func_00015FC0, 16);"
+   ]
+  ],
+  [
+   22319,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hs_put, spu_task_A96C7480_spu_func_000161D8, 16);"
+   ]
+  ],
+  [
+   22405,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_word_write, spu_task_A96C7480_spu_func_00016308, 3);"
+   ]
+  ],
+  [
+   22441,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_word_add, spu_task_A96C7480_spu_func_00016390, 3);"
+   ]
+  ],
+  [
+   22494,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_byte_write, spu_task_A96C7480_spu_func_00016458, 3);"
+   ]
+  ],
+  [
+   22613,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_queue_end, spu_task_A96C7480_spu_func_00016608, 1);"
+   ]
+  ],
+  [
+   22715,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_queue_tell, spu_task_A96C7480_spu_func_00016728, 1);"
+   ]
+  ],
+  [
+   22783,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_queue_out, spu_task_A96C7480_spu_func_00016818, 3);"
+   ]
+  ],
+  [
+   22811,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_queue_in, spu_task_A96C7480_spu_func_00016880, 3);"
+   ]
+  ],
+  [
+   22858,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_job_next, spu_task_A96C7480_spu_func_00016930, 3);",
+    "        SPU_NHELD(ctx);"
+   ]
+  ],
+  [
+   22908,
+   [
+    "        SPU_NPRE(ctx, 0x169EC);"
+   ]
+  ],
+  [
+   22909,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23019,
+   [
+    "        SPU_NPRE(ctx, 0x16B5C);"
+   ]
+  ],
+  [
+   23020,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23739,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_job_get, spu_task_A96C7480_spu_func_00017448, 3);"
+   ]
+  ],
+  [
+   23747,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_up, spu_task_A96C7480_spu_func_00017460, 3);"
+   ]
+  ],
+  [
+   23862,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_down, spu_task_A96C7480_spu_func_000175D8, 3);"
+   ]
+  ],
+  [
+   23940,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_lock_it, spu_task_A96C7480_spu_func_000176D8, 3);"
+   ]
+  ],
+  [
+   24072,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_unlock_it, spu_task_A96C7480_spu_func_000178A8, 3);"
+   ]
+  ],
+  [
+   24184,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, sk_new, spu_task_A96C7480_spu_func_00017A10, 1);"
+   ]
+  ],
+  [
+   24821,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hks, hk_event_out, spu_task_A96C7480_spu_func_00018298, 3);"
+   ]
   ]
  ],
  "jobmod_8c74aed5f4da_e1DA0/spu_recomp.c": [
   [
    3,
    [
+    "#include \"../../runtime/spu/spu_nj_fx.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
     "#include \"../../runtime/spu/spu_verlet.h\""
    ]
   ],
@@ -130,12 +699,26 @@
    [
     "        SPU_VERLET(ctx, 21);"
    ]
+  ],
+  [
+   1627,
+   [
+    "        SPU_NJOB(ctx, g_nat_cloth, nj_cloth_main, jobmod_8c74aed5f4da_e1DA0_spu_func_00005660);"
+   ]
+  ],
+  [
+   2213,
+   [
+    "        SPU_NWRAP(ctx, jobmod_8c74aed5f4da_e1DA0_spu_func_00005660, 0x56D0, 0x5FA0, 0x5FC0, 0x6000, 0x5F84, 0x5F90, 0x5F20, 0x5FC0, 0x40A0, 0x4090);"
+   ]
   ]
  ],
  "jobmod_bca5fcb9f4ce_e13D0/spu_recomp.c": [
   [
    3,
    [
+    "#include \"../../runtime/spu/spu_nj_fx.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
     "#include \"../../runtime/spu/spu_ripple.h\""
    ]
   ],
@@ -143,6 +726,4673 @@
    169,
    [
     "        SPU_RIPPLE(ctx);"
+   ]
+  ],
+  [
+   1002,
+   [
+    "        SPU_NJOB(ctx, g_nat_haze, nj_haze_main, jobmod_bca5fcb9f4ce_e13D0_spu_func_00004CB0);"
+   ]
+  ],
+  [
+   1582,
+   [
+    "        SPU_NWRAP(ctx, jobmod_bca5fcb9f4ce_e13D0_spu_func_00004CB0, 0x4D00, 0x55A0, 0x55C0, 0x55F0, 0x5584, 0x5590, 0x5530, 0x55C0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_67757f5f2148_e2490/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_see.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_cull.h\""
+   ]
+  ],
+  [
+   14,
+   [
+    "        SPU_NCTOR(ctx, 0x67C0, 0, 0);"
+   ]
+  ],
+  [
+   1141,
+   [
+    "        SPU_CULL(ctx);"
+   ]
+  ],
+  [
+   1879,
+   [
+    "        SPU_CULL_END(ctx);"
+   ]
+  ],
+  [
+   1995,
+   [
+    "        SPU_NJOB(ctx, g_nat_see, nj_see_main, jobmod_67757f5f2148_e2490_spu_func_00005B60);"
+   ]
+  ],
+  [
+   2715,
+   [
+    "        SPU_NWRAP(ctx, jobmod_67757f5f2148_e2490_spu_func_00005B60, 0x5DC0, 0x67A0, 0x67C0, 0x6920, 0x6788, 0x6794, 0x65F0, 0x67D0, 0x41F0, 0x4200);"
+   ]
+  ]
+ ],
+ "wws_pm/spu_recomp.h": [
+  [
+   66,
+   [
+    "SPU_FN void wws_pm_spu_func_00000A2C(spu_context* ctx);"
+   ]
+  ]
+ ],
+ "jobmod_f9c84b832738_e2640/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_rain.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_rain.h\""
+   ]
+  ],
+  [
+   1742,
+   [
+    "        SPU_RAIN(ctx);"
+   ]
+  ],
+  [
+   1769,
+   [
+    "        SPU_RAIN_END(ctx);"
+   ]
+  ],
+  [
+   2055,
+   [
+    "        SPU_NJOB(ctx, g_nat_weather, nj_weather_main, jobmod_f9c84b832738_e2640_spu_func_00005E40);"
+   ]
+  ],
+  [
+   2691,
+   [
+    "        SPU_NWRAP(ctx, jobmod_f9c84b832738_e2640_spu_func_00005E40, 0x5F70, 0x6920, 0x6940, 0x6970, 0x6904, 0x6910, 0x67F0, 0x6940, 0x4090, 0x40A0);"
+   ]
+  ]
+ ],
+ "jobmod_d275471d7fa1_e0890/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_bones.h\"",
+    "#include \"../../runtime/spu/spu_bsort.h\""
+   ]
+  ],
+  [
+   276,
+   [
+    "        SPU_BSORT_END(ctx);"
+   ]
+  ],
+  [
+   560,
+   [
+    "        SPU_BSORT(ctx);"
+   ]
+  ],
+  [
+   696,
+   [
+    "        SPU_NWRAPI(ctx, g_nat_bsort, nj_sort_part, 0x4090, 0x4A20, 0x4A40, 0x4A70, 0x4A04, 0x4A10, 0x49E0, 0x4A40, 0x4070, 0x4080, NW_SWAP, 0x4890, 0x10, 0x130);"
+   ]
+  ]
+ ],
+ "jobmod_db10221fa1e7_eEE40/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_world.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_vpc.h\"",
+    "#include \"../../runtime/spu/spu_fill.h\""
+   ]
+  ],
+  [
+   14,
+   [
+    "        SPU_NCTOR(ctx, 0x13700, 0, 0);"
+   ]
+  ],
+  [
+   30,
+   [
+    "        SPU_NCTOR(ctx, 0x13700, 0, 1);"
+   ]
+  ],
+  [
+   37,
+   [
+    "        SPU_NCTOR(ctx, 0x13780, 0, 0);"
+   ]
+  ],
+  [
+   53,
+   [
+    "        SPU_NCTOR(ctx, 0x13780, 0, 1);"
+   ]
+  ],
+  [
+   72,
+   [
+    "        SPU_WORLD_REC(ctx);"
+   ]
+  ],
+  [
+   3990,
+   [
+    "        SPU_VPC(ctx);"
+   ]
+  ],
+  [
+   7638,
+   [
+    "        /* a switch, not a return: as one it threw the host call chain away */ ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;"
+   ]
+  ],
+  [
+   12690,
+   [
+    "        SPU_NCTOR(ctx, 0x13790, 0, 0);"
+   ]
+  ],
+  [
+   12706,
+   [
+    "        SPU_NCTOR(ctx, 0x13790, 0, 1);"
+   ]
+  ],
+  [
+   13712,
+   [
+    "        SPU_NCTOR(ctx, 0x28AC0, 0, 0);"
+   ]
+  ],
+  [
+   13728,
+   [
+    "        SPU_NCTOR(ctx, 0x28AC0, 0, 1);"
+   ]
+  ],
+  [
+   13828,
+   [
+    "        SPU_WORLD_ZERO(ctx, 0x4C);"
+   ]
+  ],
+  [
+   13960,
+   [
+    "        SPU_WORLD_ZERO(ctx, 0x7C);"
+   ]
+  ],
+  [
+   14668,
+   [
+    "        SPU_WORLD_ZERO(ctx, 0x9C);"
+   ]
+  ],
+  [
+   16827,
+   [
+    "        SPU_WORLD(ctx, jobmod_db10221fa1e7_eEE40_spu_func_00011D50);"
+   ]
+  ],
+  [
+   18146,
+   [
+    "        SPU_NWRAP(ctx, jobmod_db10221fa1e7_eEE40_spu_func_00011D50, 0x12770, 0x136D0, 0x136F0, 0x28AD0, 0x136B0, 0x136BC, 0x134D0, 0x137A0, 0x0, 0xF670);"
+   ]
+  ],
+  [
+   18232,
+   [
+    "        SPU_FILL_CLEAR(ctx);"
+   ]
+  ]
+ ],
+ "jobmod_fbfc9202c497_e8110/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_dust.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_fill.h\""
+   ]
+  ],
+  [
+   6005,
+   [
+    "        SPU_DUST(ctx, jobmod_fbfc9202c497_e8110_spu_func_00009210);"
+   ]
+  ],
+  [
+   6078,
+   [
+    "        SPU_FILL_SEED(ctx);"
+   ]
+  ],
+  [
+   9435,
+   [
+    "        SPU_NWRAP(ctx, jobmod_fbfc9202c497_e8110_spu_func_00009210, 0xBA40, 0xCDE0, 0xCE00, 0xCE20, 0xCDC4, 0xCDD0, 0xC290, 0xCE00, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_fa9693a99364_e3950/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_crowd.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_leaf.h\""
+   ]
+  ],
+  [
+   2724,
+   [
+    "        SPU_NJOB(ctx, g_nat_crowd, nj_crowd_main, jobmod_fa9693a99364_e3950_spu_func_00006570);"
+   ]
+  ],
+  [
+   3177,
+   [
+    "        SPU_LEAF(ctx);"
+   ]
+  ],
+  [
+   4210,
+   [
+    "        SPU_NWRAP(ctx, jobmod_fa9693a99364_e3950_spu_func_00006570, 0x7280, 0x7B20, 0x7B40, 0x8360, 0x7B04, 0x7B10, 0x7AB0, 0x7B40, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_36bf670eaedc_e1910/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_sway.h\"",
+    "#include \"../../runtime/spu/spu_nj_sway.h\""
+   ]
+  ],
+  [
+   820,
+   [
+    "        SPU_NJOB(ctx, g_nat_plant, pl_main, jobmod_36bf670eaedc_e1910_spu_func_00004B80);"
+   ]
+  ],
+  [
+   959,
+   [
+    "        SPU_SWAY(ctx);"
+   ]
+  ],
+  [
+   1835,
+   [
+    "        SPU_NFUNC(ctx, g_nat_plant, pl_gone, jobmod_36bf670eaedc_e1910_spu_func_000058F0, 0);"
+   ]
+  ],
+  [
+   1842,
+   [
+    "        SPU_NFUNC(ctx, g_nat_plant, pl_made, jobmod_36bf670eaedc_e1910_spu_func_00005900, 0);"
+   ]
+  ],
+  [
+   1849,
+   [
+    "        SPU_NWRAP(ctx, jobmod_36bf670eaedc_e1910_spu_func_00004B80, 0x5070, 0x5BB0, 0x5BD0, 0xD430, 0x5B94, 0x5BA0, 0x5B40, 0x5BD0, 0x0, 0x0);"
+   ]
+  ]
+ ],
+ "wws_pm/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"spu_fill.h\"",
+    "#include \"spu_pm.h\""
+   ]
+  ],
+  [
+   6,
+   [
+    "        SPU_PM_GO(ctx, PG_START);"
+   ]
+  ],
+  [
+   19,
+   [
+    "/* Port: extra entry 0xA2C (interrupt path into the save-stub generator; otherwise",
+    " * ~50k microstep + interpreter entries a second). */",
+    "SPU_FN void wws_pm_spu_func_00000A2C(spu_context* ctx) {",
+    "        /* nop */;",
+    "        /* nop */;",
+    "        spu_ls_write128(ctx, 0x1520, ctx->gpr[78]);",
+    "        ctx->gpr[78] = spu_il(0);",
+    "        /* branch hint (ignored) */;",
+    "        spu_ls_write128(ctx, 0x3FE80, ctx->gpr[76]);",
+    "        spu_ls_write128(ctx, 0x3FE90, ctx->gpr[77]);",
+    "        spu_ls_write128(ctx, 0x3FEA0, ctx->gpr[78]);",
+    "        spu_ls_write128(ctx, 0x3FEB0, ctx->gpr[79]);",
+    "        ctx->gpr[76] = spu_ila(0x3FEC0);",
+    "        ctx->gpr[77] = spu_ls_read128(ctx, 0xA40);",
+    "        ctx->gpr[78] = spu_ila(0x130);",
+    "        ctx->gpr[79] = spu_ila(0x804);",
+    "        { SPU_DIRECT(ctx, 0xA60, wws_pm_spu_func_00000A60); }",
+    "}",
+    ""
+   ]
+  ],
+  [
+   20,
+   [
+    "        SPU_FILL_STUB(ctx);"
+   ]
+  ],
+  [
+   29,
+   [
+    "        if (SPU_FILL_RUN(ctx, 0xA84)) goto ran_A84;"
+   ]
+  ],
+  [
+   30,
+   [
+    "ran_A84:;"
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_FILL_STUB(ctx);"
+   ]
+  ],
+  [
+   57,
+   [
+    "        if (SPU_FILL_RUN(ctx, 0xAD0)) goto ran_AD0;"
+   ]
+  ],
+  [
+   58,
+   [
+    "ran_AD0:;"
+   ]
+  ],
+  [
+   221,
+   [
+    "        SPU_PM_GO(ctx, PG_MORE);"
+   ]
+  ],
+  [
+   265,
+   [
+    "        SPU_PM_GO(ctx, PG_GETS);"
+   ]
+  ],
+  [
+   295,
+   [
+    "        SPU_PM_GO(ctx, PG_TAG);"
+   ]
+  ],
+  [
+   300,
+   [
+    "        SPU_PM_GO(ctx, PG_UNTAG);"
+   ]
+  ],
+  [
+   311,
+   [
+    "        SPU_PM_GO(ctx, PG_COMMIT);"
+   ]
+  ],
+  [
+   334,
+   [
+    "        SPU_PM_PART(ctx, PM_REUSE, 0x1A48, wws_pm_spu_func_00001A48);"
+   ]
+  ],
+  [
+   485,
+   [
+    "        SPU_PM_PART_END(ctx);"
+   ]
+  ],
+  [
+   508,
+   [
+    "        SPU_PM_GO(ctx, PG_TRACE);"
+   ]
+  ],
+  [
+   548,
+   [
+    "        SPU_PM_GO(ctx, PG_RELEASE);"
+   ]
+  ],
+  [
+   559,
+   [
+    "        SPU_PM_GO(ctx, PG_RELEASES);"
+   ]
+  ],
+  [
+   603,
+   [
+    "        SPU_PM(ctx, PM_LOAD, wws_pm_spu_func_00001B78, 0);"
+   ]
+  ],
+  [
+   1708,
+   [
+    "        if (SPU_FILL_MASK(ctx)) { SPU_RET_REG(ctx, 5); }"
+   ]
+  ],
+  [
+   1877,
+   [
+    "        SPU_PM(ctx, PM_FLUSH, wws_pm_spu_func_00002B20, 4);"
+   ]
+  ],
+  [
+   2234,
+   [
+    "        SPU_PM(ctx, PM_RELEASE, wws_pm_spu_func_00002EC0, 0);"
+   ]
+  ],
+  [
+   2266,
+   [
+    "        SPU_PM(ctx, PM_GET, wws_pm_spu_func_00002F10, 0);"
+   ]
+  ],
+  [
+   2347,
+   [
+    "        SPU_PM(ctx, PM_GRAB, wws_pm_spu_func_00003018, 0);"
+   ]
+  ],
+  [
+   2511,
+   [
+    "        SPU_PM_PART(ctx, PM_DISOWN, 0x32B8, wws_pm_spu_func_000032B8);"
+   ]
+  ],
+  [
+   2539,
+   [
+    "        SPU_PM_PART_END(ctx);"
+   ]
+  ],
+  [
+   2553,
+   [
+    "        SPU_PM(ctx, PM_DONE, wws_pm_spu_func_000032D4, 0);"
+   ]
+  ],
+  [
+   2575,
+   [
+    "        SPU_PM_PART(ctx, PM_FINISH, 0x33B0, wws_pm_spu_func_000033B0);"
+   ]
+  ],
+  [
+   2624,
+   [
+    "        SPU_PM_PART_END(ctx);"
+   ]
+  ],
+  [
+   2868,
+   [
+    "    { 0x00000A2Cu, wws_pm_spu_func_00000A2C, \"wws_pm_spu_func_00000A2C\" },"
+   ]
+  ]
+ ],
+ "spu_0001_at_00F73A00/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\"",
+    "#include \"spu_rsmp.h\"",
+    "#include \"../../runtime/spu/spu_ms.h\"",
+    "#include \"../../runtime/spu/spu_nj_mixer.h\""
+   ]
+  ],
+  [
+   56,
+   [
+    "        SPU_NTASK(ctx, g_nat_mixer, mx_task);"
+   ]
+  ],
+  [
+   420,
+   [
+    "        SPU_MIXER(ctx, MX_EFFECTS, spu_0001_at_00F73A00_spu_func_00003998);"
+   ]
+  ],
+  [
+   899,
+   [
+    "        SPU_MS_END(ctx, ms_reg_in, 81);"
+   ]
+  ],
+  [
+   951,
+   [
+    "        if (ctx->gpr[16]._u32[0] == 0) SPU_MS_REG(ctx, ms_reg_out, 0x413C, spu_0001_at_00F73A00_spu_func_0000413C);"
+   ]
+  ],
+  [
+   1021,
+   [
+    "        SPU_MS_END(ctx, ms_reg_out, 16);"
+   ]
+  ],
+  [
+   1118,
+   [
+    "        SPU_MS_REG(ctx, ms_reg_in, 0x3FB8, spu_0001_at_00F73A00_spu_func_00003FB8);"
+   ]
+  ],
+  [
+   1845,
+   [
+    "        SPU_MIXER(ctx, MX_ENVELOPE, spu_0001_at_00F73A00_spu_func_00004B98);"
+   ]
+  ],
+  [
+   1904,
+   [
+    "        SPU_MIXER(ctx, MX_APPLY, spu_0001_at_00F73A00_spu_func_00004D38);"
+   ]
+  ],
+  [
+   3355,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mixer, mt_window, spu_0001_at_00F73A00_spu_func_00006270, 1);"
+   ]
+  ],
+  [
+   3442,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mixer, mt_turns, spu_0001_at_00F73A00_spu_func_000063B0, 1);"
+   ]
+  ],
+  [
+   4420,
+   [
+    "        SPU_MIXER(ctx, MX_START, spu_0001_at_00F73A00_spu_func_00007280);"
+   ]
+  ],
+  [
+   4898,
+   [
+    "        SPU_MIXER(ctx, MX_STREAMING, spu_0001_at_00F73A00_spu_func_00007890);"
+   ]
+  ],
+  [
+   6063,
+   [
+    "        SPU_MIXER(ctx, MX_OUT, spu_0001_at_00F73A00_spu_func_000087B8);"
+   ]
+  ],
+  [
+   6656,
+   [
+    "        SPU_MIXER_BLOCK(ctx, 0x9AA0, spu_0001_at_00F73A00_spu_func_00009AA0);"
+   ]
+  ],
+  [
+   7551,
+   [
+    "        SPU_MIXER_END(ctx);"
+   ]
+  ],
+  [
+   10720,
+   [
+    "        SPU_MIXER(ctx, MX_FRAMES, spu_0001_at_00F73A00_spu_func_0000C3B8);"
+   ]
+  ],
+  [
+   11461,
+   [
+    "        SPU_RSMP(ctx);"
+   ]
+  ],
+  [
+   12171,
+   [
+    "        SPU_MIXER(ctx, MX_DECODE, spu_0001_at_00F73A00_spu_func_0000D7C8);"
+   ]
+  ],
+  [
+   13148,
+   [
+    "        SPU_MS_GAIN(ctx, spu_0001_at_00F73A00_spu_func_0000E3B0);"
+   ]
+  ],
+  [
+   13215,
+   [
+    "        SPU_RAMP(ctx);"
+   ]
+  ],
+  [
+   14071,
+   [
+    "        SPU_MIXER(ctx, MX_VOICE, spu_0001_at_00F73A00_spu_func_0000EF98);"
+   ]
+  ],
+  [
+   16044,
+   [
+    "        if (ctx->gpr[81]._u32[0] == 0) SPU_MS_REG(ctx, ms_reg_busa, 0x10AA4, spu_0001_at_00F73A00_spu_func_00010AA4);"
+   ]
+  ],
+  [
+   16214,
+   [
+    "        SPU_MS_END(ctx, ms_reg_busa, 81);"
+   ]
+  ],
+  [
+   16467,
+   [
+    "        SPU_MS_REG(ctx, ms_reg_busb, 0x10FC8, spu_0001_at_00F73A00_spu_func_00010FC8);"
+   ]
+  ],
+  [
+   16660,
+   [
+    "        SPU_MS_END(ctx, ms_reg_busb, 82, 22);"
+   ]
+  ],
+  [
+   17330,
+   [
+    "        SPU_MIXER(ctx, MX_BUSSES, spu_0001_at_00F73A00_spu_func_000117D8);"
+   ]
+  ],
+  [
+   17773,
+   [
+    "        SPU_MS_SKIP(ctx);"
+   ]
+  ],
+  [
+   21101,
+   [
+    "        SPU_MIXER(ctx, MX_FETCH, spu_0001_at_00F73A00_spu_func_00014848);"
+   ]
+  ],
+  [
+   22354,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mixer, sk_flag, spu_0001_at_00F73A00_spu_func_00015838, 1);"
+   ]
+  ]
+ ],
+ "jobmod_c73e5d0e1beb_e0D10/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_part.h\""
+   ]
+  ],
+  [
+   189,
+   [
+    "        SPU_NJOB(ctx, g_nat_part, nj_part_pos, jobmod_c73e5d0e1beb_e0D10_spu_func_000042B0);"
+   ]
+  ],
+  [
+   991,
+   [
+    "        SPU_NWRAP(ctx, jobmod_c73e5d0e1beb_e0D10_spu_func_000042B0, 0x4640, 0x4EA0, 0x4EC0, 0x4EE0, 0x4E84, 0x4E90, 0x4E70, 0x4EC0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_cfa6e6130e7c_e0E70/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_part.h\""
+   ]
+  ],
+  [
+   189,
+   [
+    "        SPU_NJOB(ctx, g_nat_part, nj_part_dir_own, jobmod_cfa6e6130e7c_e0E70_spu_func_000042B0);"
+   ]
+  ],
+  [
+   1080,
+   [
+    "        SPU_NWRAP(ctx, jobmod_cfa6e6130e7c_e0E70_spu_func_000042B0, 0x47A0, 0x5020, 0x5040, 0x5060, 0x5004, 0x5010, 0x4FF0, 0x5040, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_6fdd79928a37_e0E70/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_part.h\""
+   ]
+  ],
+  [
+   189,
+   [
+    "        SPU_NJOB(ctx, g_nat_part, nj_part_dir, jobmod_6fdd79928a37_e0E70_spu_func_000042B0);"
+   ]
+  ],
+  [
+   1081,
+   [
+    "        SPU_NWRAP(ctx, jobmod_6fdd79928a37_e0E70_spu_func_000042B0, 0x47A0, 0x5020, 0x5040, 0x5060, 0x5004, 0x5010, 0x4FF0, 0x5040, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_6da525e230d8_e0EB0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_part.h\""
+   ]
+  ],
+  [
+   189,
+   [
+    "        SPU_NJOB(ctx, g_nat_part, nj_part_eye_up, jobmod_6da525e230d8_e0EB0_spu_func_000042B0);"
+   ]
+  ],
+  [
+   1096,
+   [
+    "        SPU_NWRAP(ctx, jobmod_6da525e230d8_e0EB0_spu_func_000042B0, 0x47E0, 0x50A0, 0x50C0, 0x50E0, 0x5084, 0x5090, 0x5050, 0x50C0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_c2fa4adb75ce_e0EA0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_part.h\""
+   ]
+  ],
+  [
+   189,
+   [
+    "        SPU_NJOB(ctx, g_nat_part, nj_part_eye, jobmod_c2fa4adb75ce_e0EA0_spu_func_000042B0);"
+   ]
+  ],
+  [
+   1094,
+   [
+    "        SPU_NWRAP(ctx, jobmod_c2fa4adb75ce_e0EA0_spu_func_000042B0, 0x47D0, 0x50A0, 0x50C0, 0x50E0, 0x5084, 0x5090, 0x5020, 0x50C0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_c19696d1f5b8_e0E10/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_small.h\""
+   ]
+  ],
+  [
+   44,
+   [
+    "        SPU_NJOB(ctx, g_nat_half, nj_half_main, jobmod_c19696d1f5b8_e0E10_spu_func_00004090);"
+   ]
+  ],
+  [
+   1155,
+   [
+    "        SPU_NWRAP(ctx, jobmod_c19696d1f5b8_e0E10_spu_func_00004090, 0x4740, 0x4FA0, 0x4FC0, 0x4FE0, 0x4F84, 0x4F90, 0x4F60, 0x4FC0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_ef26c204ceb8_e0B20/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\"",
+    "#include \"../../runtime/spu/spu_nj_small.h\""
+   ]
+  ],
+  [
+   226,
+   [
+    "        SPU_NJOB(ctx, g_nat_vis, nj_vis_main, jobmod_ef26c204ceb8_e0B20_spu_func_000042D0);"
+   ]
+  ],
+  [
+   892,
+   [
+    "        SPU_NWRAP(ctx, jobmod_ef26c204ceb8_e0B20_spu_func_000042D0, 0x4450, 0x4D20, 0x4D40, 0x4D60, 0x4D04, 0x4D10, 0x4C80, 0x4D40, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_9d1ce14ec739_e0FA0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_bones.h\"",
+    "#include \"../../runtime/spu/spu_nj_small.h\""
+   ]
+  ],
+  [
+   62,
+   [
+    "        SPU_NJOB(ctx, g_nat_oct, nj_oct_one, jobmod_9d1ce14ec739_e0FA0_spu_func_000040D0);"
+   ]
+  ],
+  [
+   416,
+   [
+    "        SPU_NJOB(ctx, g_nat_oct, nj_oct_main, jobmod_9d1ce14ec739_e0FA0_spu_func_00004530);"
+   ]
+  ],
+  [
+   1257,
+   [
+    "SPU_OCT_PART(oct_part, jobmod_9d1ce14ec739_e0FA0_spu_func_00004530, jobmod_9d1ce14ec739_e0FA0_spu_func_000040D0)"
+   ]
+  ],
+  [
+   1258,
+   [
+    "        SPU_NWRAP(ctx, oct_part, 0x48A0, 0x5320, 0x5340, 0x5410, 0x5304, 0x5310, 0x5170, 0x5340, 0x40C0, 0x40B0, 0, 0x4FA0, 0x28, 0x38, 0x50F0, 0x5390, 0x80);"
+   ]
+  ]
+ ],
+ "jobmod_576019cad526_e12040/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\"",
+    "#include \"../../runtime/spu/spu_nj_mp3.h\""
+   ]
+  ],
+  [
+   430,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mp3j, mj_play, jobmod_576019cad526_e12040_spu_func_00004588, 1);"
+   ]
+  ],
+  [
+   8800,
+   [
+    "        SPU_NMP3(ctx, jobmod_576019cad526_e12040_spu_func_0000B758);"
+   ]
+  ],
+  [
+   20222,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mp3j, mj_decode, jobmod_576019cad526_e12040_spu_func_000153D8, 1);"
+   ]
+  ],
+  [
+   20924,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mp3j, mj_make, jobmod_576019cad526_e12040_spu_func_00015D10, 1);"
+   ]
+  ],
+  [
+   21166,
+   [
+    "        SPU_NLEAF(ctx, g_nat_mp3j, mj_job, jobmod_576019cad526_e12040_spu_func_00016040, 1);"
+   ]
+  ]
+ ],
+ "jobmod_36ae9804daf6_e0B10/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   870,
+   [
+    "        SPU_NWRAP(ctx, jobmod_36ae9804daf6_e0B10_spu_func_00004090, 0x4440, 0x4D90, 0x4DB0, 0x4DD0, 0x4D74, 0x4D80, 0x4C60, 0x4DB0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_394b2afd4ab6_e0D20/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   1014,
+   [
+    "        SPU_NWRAP(ctx, jobmod_394b2afd4ab6_e0D20_spu_func_00004090, 0x4650, 0x5010, 0x5030, 0x5050, 0x4FF4, 0x5000, 0x4E80, 0x5030, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_3b724dc82dd4_e7DE0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_car.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   14,
+   [
+    "        SPU_NCTOR(ctx, 0xC300, 0, 0);"
+   ]
+  ],
+  [
+   30,
+   [
+    "        SPU_NCTOR(ctx, 0xC300, 0, 1);"
+   ]
+  ],
+  [
+   2587,
+   [
+    "        SPU_NCTOR(ctx, 0xC310, 0, 0);"
+   ]
+  ],
+  [
+   2603,
+   [
+    "        SPU_NCTOR(ctx, 0xC310, 0, 1);"
+   ]
+  ],
+  [
+   2693,
+   [
+    "        SPU_NCTOR(ctx, 0xC320, 0, 0);"
+   ]
+  ],
+  [
+   2709,
+   [
+    "        SPU_NCTOR(ctx, 0xC320, 0, 1);"
+   ]
+  ],
+  [
+   3094,
+   [
+    "        SPU_NCTOR(ctx, 0xC330, 0, 0);"
+   ]
+  ],
+  [
+   3110,
+   [
+    "        SPU_NCTOR(ctx, 0xC330, 0, 1);"
+   ]
+  ],
+  [
+   4950,
+   [
+    "        SPU_NCTOR(ctx, 0xC340, 0, 0);"
+   ]
+  ],
+  [
+   4966,
+   [
+    "        SPU_NCTOR(ctx, 0xC340, 0, 1);"
+   ]
+  ],
+  [
+   5976,
+   [
+    "        SPU_NCTOR(ctx, 0xC350, 0, 0);"
+   ]
+  ],
+  [
+   5992,
+   [
+    "        SPU_NCTOR(ctx, 0xC350, 0, 1);"
+   ]
+  ],
+  [
+   6949,
+   [
+    "        SPU_NCTOR(ctx, 0xC360, 0, 0);"
+   ]
+  ],
+  [
+   6965,
+   [
+    "        SPU_NCTOR(ctx, 0xC360, 0, 1);"
+   ]
+  ],
+  [
+   7297,
+   [
+    "        SPU_NCTOR(ctx, 0xC370, 0, 0);"
+   ]
+  ],
+  [
+   7313,
+   [
+    "        SPU_NCTOR(ctx, 0xC370, 0, 1);"
+   ]
+  ],
+  [
+   7458,
+   [
+    "        SPU_NCTOR(ctx, 0xC380, 0, 0);"
+   ]
+  ],
+  [
+   7474,
+   [
+    "        SPU_NCTOR(ctx, 0xC380, 0, 1);"
+   ]
+  ],
+  [
+   8485,
+   [
+    "        SPU_NCTOR(ctx, 0xC3A0, 0xC3B0, 0);"
+   ]
+  ],
+  [
+   8510,
+   [
+    "        SPU_NCTOR(ctx, 0xC3A0, 0xC3B0, 1);"
+   ]
+  ],
+  [
+   8524,
+   [
+    "        SPU_NJOB(ctx, g_nat_car, nj_car_main, jobmod_3b724dc82dd4_e7DE0_spu_func_0000B610);"
+   ]
+  ],
+  [
+   9146,
+   [
+    "        SPU_NWRAP(ctx, jobmod_3b724dc82dd4_e7DE0_spu_func_0000B610, 0xB710, 0xC240, 0xC260, 0xC3C0, 0xC228, 0xC234, 0xC1D0, 0xC390, 0x0, 0xB600);"
+   ]
+  ]
+ ],
+ "jobmod_48b4ef089938_e0D70/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_bend.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   306,
+   [
+    "        SPU_BEND_MAIN(ctx, jobmod_48b4ef089938_e0D70_spu_func_00004420);"
+   ]
+  ],
+  [
+   1251,
+   [
+    "        SPU_NWRAP(ctx, jobmod_48b4ef089938_e0D70_spu_func_00004420, 0x46A0, 0x4F20, 0x4F40, 0x4F60, 0x4F04, 0x4F10, 0x4ED0, 0x4F40, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_4b430b624db1_e1BA0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_fx.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   44,
+   [
+    "        SPU_NJOB(ctx, g_nat_hit, nj_hit_main, jobmod_4b430b624db1_e1BA0_spu_func_00004090);"
+   ]
+  ],
+  [
+   2031,
+   [
+    "        SPU_NWRAP(ctx, jobmod_4b430b624db1_e1BA0_spu_func_00004090, 0x54D0, 0x5E90, 0x5EB0, 0x5ED0, 0x5E74, 0x5E80, 0x5D30, 0x5EB0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_77f1fe944811_e0E20/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   1067,
+   [
+    "        SPU_NWRAP(ctx, jobmod_77f1fe944811_e0E20_spu_func_000042B0, 0x4750, 0x5020, 0x5040, 0x5060, 0x5004, 0x5010, 0x4F80, 0x5040, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_89d073841ed6_e6410/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hide.h\"",
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   14,
+   [
+    "        SPU_NCTOR(ctx, 0xA750, 0, 0);"
+   ]
+  ],
+  [
+   30,
+   [
+    "        SPU_NCTOR(ctx, 0xA750, 0, 1);"
+   ]
+  ],
+  [
+   59,
+   [
+    "        SPU_NCTOR(ctx, 0xA760, 0, 0);"
+   ]
+  ],
+  [
+   75,
+   [
+    "        SPU_NCTOR(ctx, 0xA760, 0, 1);"
+   ]
+  ],
+  [
+   82,
+   [
+    "        SPU_NCTOR(ctx, 0xA7A0, 0, 0);"
+   ]
+  ],
+  [
+   98,
+   [
+    "        SPU_NCTOR(ctx, 0xA7A0, 0, 1);"
+   ]
+  ],
+  [
+   6089,
+   [
+    "        SPU_NJOB(ctx, g_nat_hide, nj_hide_main, jobmod_89d073841ed6_e6410_spu_func_00009070);"
+   ]
+  ],
+  [
+   7601,
+   [
+    "        SPU_NWRAP(ctx, jobmod_89d073841ed6_e6410_spu_func_00009070, 0x9D40, 0xA730, 0xA750, 0xA7B0, 0xA71C, 0xA728, 0xA590, 0xA770, 0x0, 0x4170);"
+   ]
+  ]
+ ],
+ "jobmod_f426f1e08c8b_e1780/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   1811,
+   [
+    "        SPU_NWRAP(ctx, jobmod_f426f1e08c8b_e1780_spu_func_00004430, 0x50B0, 0x5920, 0x5940, 0x5970, 0x5904, 0x5910, 0x58E0, 0x5940, 0x42D0, 0x42E0);"
+   ]
+  ]
+ ],
+ "jobmod_fcac026a1df9_e13F0/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nwrap.h\""
+   ]
+  ],
+  [
+   1548,
+   [
+    "        SPU_NWRAP(ctx, jobmod_fcac026a1df9_e13F0_spu_func_00004C60, 0x4D20, 0x56A0, 0x56C0, 0x56E0, 0x5684, 0x5690, 0x5540, 0x56C0, 0x4070, 0x4080);"
+   ]
+  ]
+ ],
+ "jobmod_4d19c909a480_e0B30/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_bones.h\""
+   ]
+  ],
+  [
+   535,
+   [
+    "        SPU_BN_REG(ctx, g_nat_pose, 1, nj_pose, 0x48C0, jobmod_4d19c909a480_e0B30_spu_func_000048C0);"
+   ]
+  ],
+  [
+   695,
+   [
+    "        SPU_BN_END(ctx, g_nat_pose, nj_pose);"
+   ]
+  ],
+  [
+   828,
+   [
+    "        SPU_BN_MAIN(ctx, g_nat_pose, nj_pose_main);"
+   ]
+  ],
+  [
+   909,
+   [
+    "        SPU_NWRAP(ctx, jobmod_4d19c909a480_e0B30_spu_func_00004A10, 0x4030, 0x4D20, 0x4D40, 0x4D50, 0x4D04, 0x4D10, 3, 0, 0x4380, 0, NW_RAW, 0x4B30);"
+   ]
+  ]
+ ],
+ "jobmod_dfabd3521c30_e1210/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_bones.h\""
+   ]
+  ],
+  [
+   37,
+   [
+    "        SPU_NFUNC(ctx, g_nat_aim, nj_aim, jobmod_dfabd3521c30_e1210_spu_func_00004080, 0);"
+   ]
+  ],
+  [
+   984,
+   [
+    "        SPU_BN_MAIN(ctx, g_nat_aim, nj_aim_main);"
+   ]
+  ],
+  [
+   1092,
+   [
+    "        SPU_BN_REG(ctx, g_nat_aim, !ctx->gpr[16]._u32[0], nj_aim_ok, 0x50B0, jobmod_dfabd3521c30_e1210_spu_func_000050B0);"
+   ]
+  ],
+  [
+   1272,
+   [
+    "        SPU_BN_END(ctx, g_nat_aim, nj_aim_ok);"
+   ]
+  ],
+  [
+   1388,
+   [
+    "        SPU_NWRAP(ctx, jobmod_dfabd3521c30_e1210_spu_func_00004D50, 0x49F0, 0x5420, 0x5440, 0x5470, 0x540C, 0x5410, 8, 0, 0, 0, NW_RAW | NW_NOCTORS, 0x5210);"
+   ]
+  ]
+ ],
+ "spu_task_01A3D6AA/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\""
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_NTASK(ctx, g_nat_hkq, hk_main);"
+   ]
+  ],
+  [
+   115,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_collect, spu_task_01A3D6AA_spu_func_00003148, 4);"
+   ]
+  ],
+  [
+   208,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_task_run, spu_task_01A3D6AA_spu_func_00003278, 4);"
+   ]
+  ],
+  [
+   346,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two_put, spu_task_01A3D6AA_spu_func_00003488, 4);"
+   ]
+  ],
+  [
+   380,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two_all, spu_task_01A3D6AA_spu_func_00003508, 4);"
+   ]
+  ],
+  [
+   515,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_jobs_all, spu_task_01A3D6AA_spu_func_000036F0, 4);"
+   ]
+  ],
+  [
+   1274,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_pairs, spu_task_01A3D6AA_spu_func_000040A0, 4);"
+   ]
+  ],
+  [
+   1856,
+   [
+    "        SPU_NPRE(ctx, 0x48C0);"
+   ]
+  ],
+  [
+   1857,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   2091,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_pairs_job, spu_task_01A3D6AA_spu_func_00004BA8, 4);"
+   ]
+  ],
+  [
+   7057,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_fns_none, spu_task_01A3D6AA_spu_func_00008FA8, 4);"
+   ]
+  ],
+  [
+   7122,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_type, spu_task_01A3D6AA_spu_func_00009090, 4);"
+   ]
+  ],
+  [
+   7182,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_mesh, spu_task_01A3D6AA_spu_func_00009178, 4);"
+   ]
+  ],
+  [
+   7256,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_fns_mesh, spu_task_01A3D6AA_spu_func_00009270, 4);"
+   ]
+  ],
+  [
+   7279,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_mesh_triangle, spu_task_01A3D6AA_spu_func_000092B8, 4);"
+   ]
+  ],
+  [
+   8012,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_index_at, spu_task_01A3D6AA_spu_func_00009C98, 4);"
+   ]
+  ],
+  [
+   8248,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_mesh_kind, spu_task_01A3D6AA_spu_func_00009FB0, 4);"
+   ]
+  ],
+  [
+   8263,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_child_at, spu_task_01A3D6AA_spu_func_00009FE0, 4);"
+   ]
+  ],
+  [
+   8393,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_mesh, spu_task_01A3D6AA_spu_func_0000A1A0, 4);"
+   ]
+  ],
+  [
+   8440,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_storage, spu_task_01A3D6AA_spu_func_0000A250, 4);"
+   ]
+  ],
+  [
+   8762,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_child_kind, spu_task_01A3D6AA_spu_func_0000A668, 4);"
+   ]
+  ],
+  [
+   8857,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_tree_rest, spu_task_01A3D6AA_spu_func_0000A7B0, 4);"
+   ]
+  ],
+  [
+   8883,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hs_shape_box, spu_task_01A3D6AA_spu_func_0000A810, 4);"
+   ]
+  ],
+  [
+   8934,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_tree_box, spu_task_01A3D6AA_spu_func_0000A8C0, 4);"
+   ]
+  ],
+  [
+   8993,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_tree, spu_task_01A3D6AA_spu_func_0000A9A0, 4);"
+   ]
+  ],
+  [
+   9164,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_box, spu_task_01A3D6AA_spu_func_0000ABE0, 8);"
+   ]
+  ],
+  [
+   9169,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_box, spu_task_01A3D6AA_spu_func_0000ABE8, 4);"
+   ]
+  ],
+  [
+   9213,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000AC80, 4);"
+   ]
+  ],
+  [
+   9476,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000AFD0, 4);"
+   ]
+  ],
+  [
+   9513,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_box, spu_task_01A3D6AA_spu_func_0000B048, 4);"
+   ]
+  ],
+  [
+   9529,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_capsule, spu_task_01A3D6AA_spu_func_0000B080, 8);"
+   ]
+  ],
+  [
+   9584,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000B130, 4);"
+   ]
+  ],
+  [
+   9616,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_capsule, spu_task_01A3D6AA_spu_func_0000B188, 4);"
+   ]
+  ],
+  [
+   9662,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_capsule, spu_task_01A3D6AA_spu_func_0000B238, 4);"
+   ]
+  ],
+  [
+   9678,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000B270, 4);"
+   ]
+  ],
+  [
+   10353,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_moved, spu_task_01A3D6AA_spu_func_0000BBC0, 4);"
+   ]
+  ],
+  [
+   10369,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_moved, spu_task_01A3D6AA_spu_func_0000BBF8, 4);"
+   ]
+  ],
+  [
+   10404,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000BC68, 4);"
+   ]
+  ],
+  [
+   10501,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hs_shape_box, spu_task_01A3D6AA_spu_func_0000BDC0, 4);"
+   ]
+  ],
+  [
+   10556,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000BE80, 4);"
+   ]
+  ],
+  [
+   10863,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_shifted, spu_task_01A3D6AA_spu_func_0000C2C8, 4);"
+   ]
+  ],
+  [
+   10879,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000C300, 4);"
+   ]
+  ],
+  [
+   10954,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000C3F0, 4);"
+   ]
+  ],
+  [
+   11148,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hs_shape_box, spu_task_01A3D6AA_spu_func_0000C678, 4);"
+   ]
+  ],
+  [
+   11219,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_shifted, spu_task_01A3D6AA_spu_func_0000C778, 4);"
+   ]
+  ],
+  [
+   11254,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_hull, spu_task_01A3D6AA_spu_func_0000C7E8, 8);"
+   ]
+  ],
+  [
+   11262,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_hull, spu_task_01A3D6AA_spu_func_0000C800, 4);"
+   ]
+  ],
+  [
+   11310,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000C8B8, 4);"
+   ]
+  ],
+  [
+   11465,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_hull, spu_task_01A3D6AA_spu_func_0000CAF8, 4);"
+   ]
+  ],
+  [
+   11750,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000CEA0, 4);"
+   ]
+  ],
+  [
+   11994,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_cylinder, spu_task_01A3D6AA_spu_func_0000D218, 8);"
+   ]
+  ],
+  [
+   11999,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_cylinder_step, spu_task_01A3D6AA_spu_func_0000D220, 4);"
+   ]
+  ],
+  [
+   12112,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000D3A8, 4);"
+   ]
+  ],
+  [
+   12182,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000D490, 4);"
+   ]
+  ],
+  [
+   12794,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_cylinder, spu_task_01A3D6AA_spu_func_0000DD00, 4);"
+   ]
+  ],
+  [
+   12911,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_sphere, spu_task_01A3D6AA_spu_func_0000DEC8, 8);"
+   ]
+  ],
+  [
+   12964,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_sphere, spu_task_01A3D6AA_spu_func_0000DF50, 4);"
+   ]
+  ],
+  [
+   13173,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_count_triangle, spu_task_01A3D6AA_spu_func_0000E218, 4);"
+   ]
+  ],
+  [
+   13225,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_box_triangle, spu_task_01A3D6AA_spu_func_0000E2B8, 4);"
+   ]
+  ],
+  [
+   13293,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_points, spu_task_01A3D6AA_spu_func_0000E3C0, 4);"
+   ]
+  ],
+  [
+   13348,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_fns_triangle, spu_task_01A3D6AA_spu_func_0000E480, 4);"
+   ]
+  ],
+  [
+   13364,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_shape_far, spu_task_01A3D6AA_spu_func_0000E4B8, 4);"
+   ]
+  ],
+  [
+   13706,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two7, spu_task_01A3D6AA_spu_func_0000E980, 4);"
+   ]
+  ],
+  [
+   13722,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two8, spu_task_01A3D6AA_spu_func_0000E9B8, 4);"
+   ]
+  ],
+  [
+   13932,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_in_tree, spu_task_01A3D6AA_spu_func_0000ECC0, 2);"
+   ]
+  ],
+  [
+   14258,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_in_tree2, spu_task_01A3D6AA_spu_func_0000F118, 2);"
+   ]
+  ],
+  [
+   14379,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two5, spu_task_01A3D6AA_spu_func_0000F2D0, 4);"
+   ]
+  ],
+  [
+   14388,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two6, spu_task_01A3D6AA_spu_func_0000F2E8, 4);"
+   ]
+  ],
+  [
+   14397,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_in_list, spu_task_01A3D6AA_spu_func_0000F300, 2);"
+   ]
+  ],
+  [
+   14662,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_in_list2, spu_task_01A3D6AA_spu_func_0000F6A0, 2);"
+   ]
+  ],
+  [
+   14688,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two3, spu_task_01A3D6AA_spu_func_0000F700, 4);"
+   ]
+  ],
+  [
+   14704,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two4, spu_task_01A3D6AA_spu_func_0000F738, 4);"
+   ]
+  ],
+  [
+   14720,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_capsule_near, spu_task_01A3D6AA_spu_func_0000F770, 4);"
+   ]
+  ],
+  [
+   15058,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two0, spu_task_01A3D6AA_spu_func_0000FC08, 4);"
+   ]
+  ],
+  [
+   15074,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two1, spu_task_01A3D6AA_spu_func_0000FC40, 4);"
+   ]
+  ],
+  [
+   15090,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_two2, spu_task_01A3D6AA_spu_func_0000FC78, 4);"
+   ]
+  ],
+  [
+   15864,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_flip, spu_task_01A3D6AA_spu_func_00010748, 4);"
+   ]
+  ],
+  [
+   16101,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_meet_bits, spu_task_01A3D6AA_spu_func_00010A58, 4);"
+   ]
+  ],
+  [
+   16209,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_allow_child, spu_task_01A3D6AA_spu_func_00010BC8, 64);"
+   ]
+  ],
+  [
+   16479,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_job_done, spu_task_01A3D6AA_spu_func_00010EF8, 8);"
+   ]
+  ],
+  [
+   16586,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_job_pop, spu_task_01A3D6AA_spu_func_00011060, 8);"
+   ]
+  ],
+  [
+   16789,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_near, spu_task_01A3D6AA_spu_func_000112F8, 2);"
+   ]
+  ],
+  [
+   17097,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_columns, spu_task_01A3D6AA_spu_func_00011758, 4);"
+   ]
+  ],
+  [
+   17209,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_relative, spu_task_01A3D6AA_spu_func_000118D8, 4);"
+   ]
+  ],
+  [
+   17357,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_turned, spu_task_01A3D6AA_spu_func_00011AD8, 4);"
+   ]
+  ],
+  [
+   17376,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_heap_flush, spu_task_01A3D6AA_spu_func_00011B18, 4);"
+   ]
+  ],
+  [
+   17797,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_heap_free, spu_task_01A3D6AA_spu_func_000120B0, 4);"
+   ]
+  ],
+  [
+   17875,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_cache_miss, spu_task_01A3D6AA_spu_func_000121B8, 4);"
+   ]
+  ],
+  [
+   17943,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_cache_init, spu_task_01A3D6AA_spu_func_000122B0, 4);"
+   ]
+  ],
+  [
+   17990,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_cache_get, spu_task_01A3D6AA_spu_func_00012350, 4);"
+   ]
+  ],
+  [
+   18273,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_notes_begin, spu_task_01A3D6AA_spu_func_000126E0, 4);"
+   ]
+  ],
+  [
+   18357,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_notes_end, spu_task_01A3D6AA_spu_func_00012808, 4);"
+   ]
+  ],
+  [
+   18391,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_fetch_wait, spu_task_01A3D6AA_spu_func_00012878, 4);"
+   ]
+  ],
+  [
+   18413,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_store_wait, spu_task_01A3D6AA_spu_func_000128C8, 4);"
+   ]
+  ],
+  [
+   18435,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_store_wait, spu_task_01A3D6AA_spu_func_00012918, 4);"
+   ]
+  ],
+  [
+   18457,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_queue_end, spu_task_01A3D6AA_spu_func_00012968, 4);"
+   ]
+  ],
+  [
+   18559,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_queue_out, spu_task_01A3D6AA_spu_func_00012A88, 4);"
+   ]
+  ],
+  [
+   18587,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_queue_in, spu_task_01A3D6AA_spu_func_00012AF0, 4);"
+   ]
+  ],
+  [
+   18634,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_job_next, spu_task_01A3D6AA_spu_func_00012BA0, 4);"
+   ]
+  ],
+  [
+   18684,
+   [
+    "        SPU_NPRE(ctx, 0x12C5C);"
+   ]
+  ],
+  [
+   18685,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   18795,
+   [
+    "        SPU_NPRE(ctx, 0x12DCC);"
+   ]
+  ],
+  [
+   18796,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   19523,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_up, spu_task_01A3D6AA_spu_func_000136D0, 4);"
+   ]
+  ],
+  [
+   19638,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_down, spu_task_01A3D6AA_spu_func_00013848, 4);"
+   ]
+  ],
+  [
+   19716,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_add_to, spu_task_01A3D6AA_spu_func_00013948, 4);"
+   ]
+  ],
+  [
+   19771,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_lock_it, spu_task_01A3D6AA_spu_func_00013A08, 4);"
+   ]
+  ],
+  [
+   19903,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_unlock_it, spu_task_01A3D6AA_spu_func_00013BD8, 4);"
+   ]
+  ],
+  [
+   23945,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hq_found_at, spu_task_01A3D6AA_spu_func_000171C8, 4);"
+   ]
+  ],
+  [
+   24722,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_deep, spu_task_01A3D6AA_spu_func_00017BD0, 2);"
+   ]
+  ],
+  [
+   25500,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_distance, spu_task_01A3D6AA_spu_func_00018598, 1);"
+   ]
+  ],
+  [
+   26659,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_first_points, spu_task_01A3D6AA_spu_func_00019598, 4);"
+   ]
+  ],
+  [
+   26888,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_first_triangle, spu_task_01A3D6AA_spu_func_00019920, 4);"
+   ]
+  ],
+  [
+   33999,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_mopp, spu_task_01A3D6AA_spu_func_0001FD40, 4);"
+   ]
+  ],
+  [
+   35146,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_mopp_query, spu_task_01A3D6AA_spu_func_00020DC8, 4);"
+   ]
+  ],
+  [
+   37867,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_holder_of, spu_task_01A3D6AA_spu_func_00023258, 4);"
+   ]
+  ],
+  [
+   38130,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkq, hk_event_out, spu_task_01A3D6AA_spu_func_000235A0, 4);"
+   ]
+  ]
+ ],
+ "spu_task_3E057CE7/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\""
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_NTASK(ctx, g_nat_hkc, hk_main);"
+   ]
+  ],
+  [
+   148,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_task_asks, spu_task_3E057CE7_spu_func_000031B8, 1);"
+   ]
+  ],
+  [
+   507,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_say_it, spu_task_3E057CE7_spu_func_00003638, 16);"
+   ]
+  ],
+  [
+   570,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_ask_child, spu_task_3E057CE7_spu_func_00003718, 16);"
+   ]
+  ],
+  [
+   627,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_say_parted, spu_task_3E057CE7_spu_func_000037D8, 16);"
+   ]
+  ],
+  [
+   754,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_say_points, spu_task_3E057CE7_spu_func_00003990, 16);"
+   ]
+  ],
+  [
+   987,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_ask_children, spu_task_3E057CE7_spu_func_00003CB8, 16);"
+   ]
+  ],
+  [
+   1060,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_say_met, spu_task_3E057CE7_spu_func_00003DA8, 16);"
+   ]
+  ],
+  [
+   1377,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_say_parted, spu_task_3E057CE7_spu_func_00004160, 16);"
+   ]
+  ],
+  [
+   1381,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_point_pass, spu_task_3E057CE7_spu_func_00004168, 16);"
+   ]
+  ],
+  [
+   1603,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_found_points, spu_task_3E057CE7_spu_func_00004418, 16);"
+   ]
+  ],
+  [
+   1617,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_materials, spu_task_3E057CE7_spu_func_00004448, 16);"
+   ]
+  ],
+  [
+   2473,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_met, spu_task_3E057CE7_spu_func_00004E98, 16);"
+   ]
+  ],
+  [
+   2487,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_nothing, spu_task_3E057CE7_spu_func_00004EC8, 16);"
+   ]
+  ],
+  [
+   2491,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_queue_new, spu_task_3E057CE7_spu_func_00004ED0, 16);"
+   ]
+  ],
+  [
+   2534,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_note_up, spu_task_3E057CE7_spu_func_00004F50, 16);"
+   ]
+  ],
+  [
+   2543,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_use_agent, spu_task_3E057CE7_spu_func_00004F68, 16);"
+   ]
+  ],
+  [
+   2604,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mark_body, spu_task_3E057CE7_spu_func_00005020, 16);"
+   ]
+  ],
+  [
+   2632,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_note_down, spu_task_3E057CE7_spu_func_00005078, 16);"
+   ]
+  ],
+  [
+   2641,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_set_up, spu_task_3E057CE7_spu_func_00005090, 1);"
+   ]
+  ],
+  [
+   2943,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_pair_job, spu_task_3E057CE7_spu_func_000054A8, 3);"
+   ]
+  ],
+  [
+   3263,
+   [
+    "        SPU_NPART(ctx, g_nat_hkc, hk_pairs, spu_task_3E057CE7_spu_func_00005930, 5, 0x5F50, spu_task_3E057CE7_spu_func_00005F50);"
+   ]
+  ],
+  [
+   3736,
+   [
+    "        SPU_NSTOP(ctx, 0x5F50);"
+   ]
+  ],
+  [
+   4220,
+   [
+    "        SPU_NPRE(ctx, 0x6618);"
+   ]
+  ],
+  [
+   4221,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   4240,
+   [
+    "        SPU_NPRE(ctx, 0x6658);"
+   ]
+  ],
+  [
+   4241,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   4422,
+   [
+    "        SPU_NPRE(ctx, 0x68D8);"
+   ]
+  ],
+  [
+   4423,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   4547,
+   [
+    "        SPU_NPRE(ctx, 0x6AB0);"
+   ]
+  ],
+  [
+   4548,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   4706,
+   [
+    "        SPU_NPRE(ctx, 0x6CC8);"
+   ]
+  ],
+  [
+   4707,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   4902,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_jobs_all, spu_task_3E057CE7_spu_func_00006F70, 1);"
+   ]
+  ],
+  [
+   5024,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_task_run, spu_task_3E057CE7_spu_func_00007100, 1);"
+   ]
+  ],
+  [
+   5138,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contact_out, spu_task_3E057CE7_spu_func_000072B0, 1);"
+   ]
+  ],
+  [
+   5159,
+   [
+    "        SPU_NPRE(ctx, 0x7308);"
+   ]
+  ],
+  [
+   5160,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   5166,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contact_gone, spu_task_3E057CE7_spu_func_00007318, 1);"
+   ]
+  ],
+  [
+   5225,
+   [
+    "        SPU_NPRE(ctx, 0x7408);"
+   ]
+  ],
+  [
+   5226,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   5482,
+   [
+    "        SPU_NPRE(ctx, 0x7770);"
+   ]
+  ],
+  [
+   5483,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   5496,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contacts_out, spu_task_3E057CE7_spu_func_00007788, 32);"
+   ]
+  ],
+  [
+   5591,
+   [
+    "        SPU_NPRE(ctx, 0x78C8);"
+   ]
+  ],
+  [
+   5592,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   5596,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contact_of, spu_task_3E057CE7_spu_func_000078D0, 16);"
+   ]
+  ],
+  [
+   5814,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contact_ask, spu_task_3E057CE7_spu_func_00007BC8, 1);"
+   ]
+  ],
+  [
+   5883,
+   [
+    "        SPU_NPRE(ctx, 0x7CD0);"
+   ]
+  ],
+  [
+   5884,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   5923,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contact_new, spu_task_3E057CE7_spu_func_00007D48, 1);"
+   ]
+  ],
+  [
+   6085,
+   [
+    "        SPU_NPRE(ctx, 0x7FA4);"
+   ]
+  ],
+  [
+   6086,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   6133,
+   [
+    "        SPU_NPRE(ctx, 0x8038);"
+   ]
+  ],
+  [
+   6134,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   6156,
+   [
+    "        SPU_NPRE(ctx, 0x8088);"
+   ]
+  ],
+  [
+   6157,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   6161,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_contact_slot, spu_task_3E057CE7_spu_func_00008090, 1);"
+   ]
+  ],
+  [
+   6503,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_job_pop, spu_task_3E057CE7_spu_func_00008510, 64);"
+   ]
+  ],
+  [
+   6874,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_job_done, spu_task_3E057CE7_spu_func_00008970, 1);"
+   ]
+  ],
+  [
+   8090,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_meet_bits, spu_task_3E057CE7_spu_func_000099E0, 16);"
+   ]
+  ],
+  [
+   8157,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_allow_child, spu_task_3E057CE7_spu_func_00009AB8, 16);"
+   ]
+  ],
+  [
+   8332,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_allow_children, spu_task_3E057CE7_spu_func_00009CC0, 16);"
+   ]
+  ],
+  [
+   8446,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_none, spu_task_3E057CE7_spu_func_00009E18, 1);"
+   ]
+  ],
+  [
+   8511,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_type, spu_task_3E057CE7_spu_func_00009F00, 16);"
+   ]
+  ],
+  [
+   8618,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_mesh, spu_task_3E057CE7_spu_func_0000A098, 1);"
+   ]
+  ],
+  [
+   8668,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mesh_triangle, spu_task_3E057CE7_spu_func_0000A128, 8);"
+   ]
+  ],
+  [
+   9401,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_index_at, spu_task_3E057CE7_spu_func_0000AB08, 64);"
+   ]
+  ],
+  [
+   9637,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mesh_kind, spu_task_3E057CE7_spu_func_0000AE20, 16);"
+   ]
+  ],
+  [
+   9652,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_child_at, spu_task_3E057CE7_spu_func_0000AE50, 64);"
+   ]
+  ],
+  [
+   9782,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_storage, spu_task_3E057CE7_spu_func_0000B010, 1);"
+   ]
+  ],
+  [
+   9796,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_mesh, spu_task_3E057CE7_spu_func_0000B040, 16);"
+   ]
+  ],
+  [
+   9843,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_child_kind, spu_task_3E057CE7_spu_func_0000B0F0, 16);"
+   ]
+  ],
+  [
+   9938,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_storage_boxes, spu_task_3E057CE7_spu_func_0000B238, 2);"
+   ]
+  ],
+  [
+   10245,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_bv, spu_task_3E057CE7_spu_func_0000B658, 1);"
+   ]
+  ],
+  [
+   10251,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_tree_rest, spu_task_3E057CE7_spu_func_0000B668, 16);"
+   ]
+  ],
+  [
+   10387,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_box, spu_task_3E057CE7_spu_func_0000B858, 4);"
+   ]
+  ],
+  [
+   10392,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_box, spu_task_3E057CE7_spu_func_0000B860, 1);"
+   ]
+  ],
+  [
+   10412,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_box, spu_task_3E057CE7_spu_func_0000B8A8, 1);"
+   ]
+  ],
+  [
+   10456,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mid_box, spu_task_3E057CE7_spu_func_0000B940, 1);"
+   ]
+  ],
+  [
+   10462,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000B950, 64);"
+   ]
+  ],
+  [
+   10488,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_box, spu_task_3E057CE7_spu_func_0000B9B0, 1);"
+   ]
+  ],
+  [
+   10523,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000BA20, 64);"
+   ]
+  ],
+  [
+   10560,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_capsule, spu_task_3E057CE7_spu_func_0000BA98, 4);"
+   ]
+  ],
+  [
+   10565,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_capsule, spu_task_3E057CE7_spu_func_0000BAA0, 1);"
+   ]
+  ],
+  [
+   10585,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000BAE8, 64);"
+   ]
+  ],
+  [
+   10617,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mid_cylinder, spu_task_3E057CE7_spu_func_0000BB40, 1);"
+   ]
+  ],
+  [
+   10631,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_capsule, spu_task_3E057CE7_spu_func_0000BB70, 1);"
+   ]
+  ],
+  [
+   10645,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_capsule, spu_task_3E057CE7_spu_func_0000BBA0, 32);"
+   ]
+  ],
+  [
+   10691,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000BC50, 64);"
+   ]
+  ],
+  [
+   10726,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_child_moved, spu_task_3E057CE7_spu_func_0000BCC0, 8);"
+   ]
+  ],
+  [
+   10752,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_moved, spu_task_3E057CE7_spu_func_0000BD20, 1);"
+   ]
+  ],
+  [
+   10772,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_moved, spu_task_3E057CE7_spu_func_0000BD68, 4);"
+   ]
+  ],
+  [
+   10807,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000BDD8, 64);"
+   ]
+  ],
+  [
+   10904,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_moved, spu_task_3E057CE7_spu_func_0000BF30, 8);"
+   ]
+  ],
+  [
+   10959,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mid_moved, spu_task_3E057CE7_spu_func_0000BFF0, 1);"
+   ]
+  ],
+  [
+   11019,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000C0C8, 64);"
+   ]
+  ],
+  [
+   11109,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_moved, spu_task_3E057CE7_spu_func_0000C218, 1);"
+   ]
+  ],
+  [
+   11241,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_child_shifted, spu_task_3E057CE7_spu_func_0000C3E8, 8);"
+   ]
+  ],
+  [
+   11267,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_shifted, spu_task_3E057CE7_spu_func_0000C448, 1);"
+   ]
+  ],
+  [
+   11287,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mid_shifted, spu_task_3E057CE7_spu_func_0000C490, 1);"
+   ]
+  ],
+  [
+   11335,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000C538, 64);"
+   ]
+  ],
+  [
+   11410,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000C628, 64);"
+   ]
+  ],
+  [
+   11459,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_shifted, spu_task_3E057CE7_spu_func_0000C6D0, 1);"
+   ]
+  ],
+  [
+   11571,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_shifted, spu_task_3E057CE7_spu_func_0000C840, 8);"
+   ]
+  ],
+  [
+   11642,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_shifted, spu_task_3E057CE7_spu_func_0000C940, 4);"
+   ]
+  ],
+  [
+   11677,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_hull, spu_task_3E057CE7_spu_func_0000C9B0, 4);"
+   ]
+  ],
+  [
+   11685,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_hull, spu_task_3E057CE7_spu_func_0000C9C8, 1);"
+   ]
+  ],
+  [
+   11705,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_hull, spu_task_3E057CE7_spu_func_0000CA10, 16);"
+   ]
+  ],
+  [
+   11753,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mid_hull, spu_task_3E057CE7_spu_func_0000CAC8, 1);"
+   ]
+  ],
+  [
+   11759,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_hull, spu_task_3E057CE7_spu_func_0000CAD8, 1);"
+   ]
+  ],
+  [
+   11987,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000CDF0, 64);"
+   ]
+  ],
+  [
+   12142,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000D030, 64);"
+   ]
+  ],
+  [
+   12386,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_cylinder, spu_task_3E057CE7_spu_func_0000D3A8, 4);"
+   ]
+  ],
+  [
+   12391,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_cylinder, spu_task_3E057CE7_spu_func_0000D3B0, 1);"
+   ]
+  ],
+  [
+   12446,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mid_cylinder, spu_task_3E057CE7_spu_func_0000D458, 8);"
+   ]
+  ],
+  [
+   12522,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000D578, 64);"
+   ]
+  ],
+  [
+   12592,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000D660, 64);"
+   ]
+  ],
+  [
+   12720,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_cylinder, spu_task_3E057CE7_spu_func_0000D838, 1);"
+   ]
+  ],
+  [
+   12852,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_cylinder, spu_task_3E057CE7_spu_func_0000DA30, 32);"
+   ]
+  ],
+  [
+   12969,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_sphere, spu_task_3E057CE7_spu_func_0000DBF8, 1);"
+   ]
+  ],
+  [
+   12974,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_sphere, spu_task_3E057CE7_spu_func_0000DC00, 1);"
+   ]
+  ],
+  [
+   12994,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_sphere, spu_task_3E057CE7_spu_func_0000DC48, 1);"
+   ]
+  ],
+  [
+   13014,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000DC90, 8);"
+   ]
+  ],
+  [
+   13020,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000DCA0, 8);"
+   ]
+  ],
+  [
+   13046,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_ball, spu_task_3E057CE7_spu_func_0000DCE0, 1);"
+   ]
+  ],
+  [
+   13064,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_count_triangle, spu_task_3E057CE7_spu_func_0000DD20, 4);"
+   ]
+  ],
+  [
+   13128,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_all_triangle, spu_task_3E057CE7_spu_func_0000DDF8, 1);"
+   ]
+  ],
+  [
+   13186,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_box_triangle, spu_task_3E057CE7_spu_func_0000DED8, 16);"
+   ]
+  ],
+  [
+   13254,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_points, spu_task_3E057CE7_spu_func_0000DFE0, 64);"
+   ]
+  ],
+  [
+   13309,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fns_triangle\r, spu_task_3E057CE7_spu_func_0000E0A0, 1);"
+   ]
+  ],
+  [
+   13329,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_shape_far, spu_task_3E057CE7_spu_func_0000E0E8, 32);"
+   ]
+  ],
+  [
+   13411,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_weld, spu_task_3E057CE7_spu_func_0000E218, 8);"
+   ]
+  ],
+  [
+   13966,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_way_boxed, spu_task_3E057CE7_spu_func_0000E9F8, 8);"
+   ]
+  ],
+  [
+   14105,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_way_make, spu_task_3E057CE7_spu_func_0000EBF0, 8);"
+   ]
+  ],
+  [
+   14505,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_array_put, spu_task_3E057CE7_spu_func_0000F1C0, 32);"
+   ]
+  ],
+  [
+   14703,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_transposed, spu_task_3E057CE7_spu_func_0000F458, 64);"
+   ]
+  ],
+  [
+   14780,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_columns, spu_task_3E057CE7_spu_func_0000F580, 32);"
+   ]
+  ],
+  [
+   14846,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_inverted\r, spu_task_3E057CE7_spu_func_0000F668, 64);"
+   ]
+  ],
+  [
+   14882,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_product, spu_task_3E057CE7_spu_func_0000F6F0, 8);"
+   ]
+  ],
+  [
+   14931,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_relative, spu_task_3E057CE7_spu_func_0000F788, 32);"
+   ]
+  ],
+  [
+   15036,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_transform, spu_task_3E057CE7_spu_func_0000F8F8, 32);"
+   ]
+  ],
+  [
+   15200,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_pointed\r, spu_task_3E057CE7_spu_func_0000FB28, 32);"
+   ]
+  ],
+  [
+   15250,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_turned, spu_task_3E057CE7_spu_func_0000FBE0, 16);"
+   ]
+  ],
+  [
+   15269,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_heap_flush, spu_task_3E057CE7_spu_func_0000FC20, 1);"
+   ]
+  ],
+  [
+   15694,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_heap_free, spu_task_3E057CE7_spu_func_000101B8, 1);"
+   ]
+  ],
+  [
+   15772,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_heap_flush_all, spu_task_3E057CE7_spu_func_000102C0, 1);"
+   ]
+  ],
+  [
+   15821,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_heap_more, spu_task_3E057CE7_spu_func_00010348, 1);"
+   ]
+  ],
+  [
+   16167,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_heap_alloc, spu_task_3E057CE7_spu_func_000107C0, 1);"
+   ]
+  ],
+  [
+   16234,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_heap_init, spu_task_3E057CE7_spu_func_00010890, 1);"
+   ]
+  ],
+  [
+   16487,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_cache_miss, spu_task_3E057CE7_spu_func_00010BE0, 32);"
+   ]
+  ],
+  [
+   16563,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_cache_init, spu_task_3E057CE7_spu_func_00010CD8, 1);"
+   ]
+  ],
+  [
+   16617,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_cache_get, spu_task_3E057CE7_spu_func_00010D78, 128);"
+   ]
+  ],
+  [
+   16909,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_notes_buffer, spu_task_3E057CE7_spu_func_000110F8, 1);"
+   ]
+  ],
+  [
+   16936,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_notes_flush, spu_task_3E057CE7_spu_func_00011148, 1);"
+   ]
+  ],
+  [
+   16943,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_notes_begin, spu_task_3E057CE7_spu_func_00011158, 1);"
+   ]
+  ],
+  [
+   17020,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_notes_reset, spu_task_3E057CE7_spu_func_00011270, 1);"
+   ]
+  ],
+  [
+   17027,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_notes_flush, spu_task_3E057CE7_spu_func_00011280, 1);"
+   ]
+  ],
+  [
+   17033,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_notes_end, spu_task_3E057CE7_spu_func_00011290, 1);"
+   ]
+  ],
+  [
+   17067,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fetch_wait, spu_task_3E057CE7_spu_func_00011300, 64);",
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_fetch, spu_task_3E057CE7_spu_func_00011300, 128);"
+   ]
+  ],
+  [
+   17089,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_store_wait, spu_task_3E057CE7_spu_func_00011350, 64);"
+   ]
+  ],
+  [
+   17111,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_store_wait, spu_task_3E057CE7_spu_func_000113A0, 64);",
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_store\r, spu_task_3E057CE7_spu_func_000113A0, 128);"
+   ]
+  ],
+  [
+   17133,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_word_write, spu_task_3E057CE7_spu_func_000113F0, 64);"
+   ]
+  ],
+  [
+   17169,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_word_add, spu_task_3E057CE7_spu_func_00011478, 64);"
+   ]
+  ],
+  [
+   17234,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_byte_write, spu_task_3E057CE7_spu_func_00011540, 64);"
+   ]
+  ],
+  [
+   17274,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_word_read, spu_task_3E057CE7_spu_func_000115C8, 64);"
+   ]
+  ],
+  [
+   17311,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_queue_end, spu_task_3E057CE7_spu_func_00011640, 1);"
+   ]
+  ],
+  [
+   17413,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_queue_tell, spu_task_3E057CE7_spu_func_00011760, 1);"
+   ]
+  ],
+  [
+   17485,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_queue_out, spu_task_3E057CE7_spu_func_00011850, 1);"
+   ]
+  ],
+  [
+   17513,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_queue_in, spu_task_3E057CE7_spu_func_000118B8, 1);"
+   ]
+  ],
+  [
+   17564,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_job_next, spu_task_3E057CE7_spu_func_00011968, 1);"
+   ]
+  ],
+  [
+   17618,
+   [
+    "        SPU_NPRE(ctx, 0x11A24);"
+   ]
+  ],
+  [
+   17619,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   17745,
+   [
+    "        SPU_NPRE(ctx, 0x11B94);"
+   ]
+  ],
+  [
+   17746,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   18465,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_job_get, spu_task_3E057CE7_spu_func_00012480, 1);"
+   ]
+  ],
+  [
+   18473,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_up, spu_task_3E057CE7_spu_func_00012498, 1);"
+   ]
+  ],
+  [
+   18588,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_down, spu_task_3E057CE7_spu_func_00012610, 1);"
+   ]
+  ],
+  [
+   18666,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_rough_of, spu_task_3E057CE7_spu_func_00012710, 16);"
+   ]
+  ],
+  [
+   18713,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_add_to, spu_task_3E057CE7_spu_func_000127B0, 64);"
+   ]
+  ],
+  [
+   18768,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_lock_it, spu_task_3E057CE7_spu_func_00012870, 1);"
+   ]
+  ],
+  [
+   18900,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_unlock_it, spu_task_3E057CE7_spu_func_00012A40, 1);"
+   ]
+  ],
+  [
+   19012,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, sk_new, spu_task_3E057CE7_spu_func_00012BA8, 1);"
+   ]
+  ],
+  [
+   19416,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_agent_mesh, spu_task_3E057CE7_spu_func_00013130, 1);"
+   ]
+  ],
+  [
+   19441,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_sort1, spu_task_3E057CE7_spu_func_00013188, 64);"
+   ]
+  ],
+  [
+   19613,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_body_holder, spu_task_3E057CE7_spu_func_00013368, 32);"
+   ]
+  ],
+  [
+   19618,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_candidate_keys\r, spu_task_3E057CE7_spu_func_00013370, 16);"
+   ]
+  ],
+  [
+   19962,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mesh_agent, spu_task_3E057CE7_spu_func_00013840, 8);"
+   ]
+  ],
+  [
+   20122,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_agent_meshes, spu_task_3E057CE7_spu_func_00013A70, 1);"
+   ]
+  ],
+  [
+   20147,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_sort3, spu_task_3E057CE7_spu_func_00013AC8, 32);"
+   ]
+  ],
+  [
+   20299,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_sort2, spu_task_3E057CE7_spu_func_00013C80, 32);"
+   ]
+  ],
+  [
+   20467,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_children_boxed, spu_task_3E057CE7_spu_func_00013E70, 4);"
+   ]
+  ],
+  [
+   20770,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_meshes_agent\r, spu_task_3E057CE7_spu_func_00014238, 4);"
+   ]
+  ],
+  [
+   21148,
+   [
+    "        SPU_NPRE(ctx, 0x14730);"
+   ]
+  ],
+  [
+   21149,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   21230,
+   [
+    "        SPU_NPRE(ctx, 0x14820);"
+   ]
+  ],
+  [
+   21231,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   21648,
+   [
+    "        SPU_NPRE(ctx, 0x14D50);"
+   ]
+  ],
+  [
+   21649,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   21750,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_agent_list, spu_task_3E057CE7_spu_func_00014E80, 1);"
+   ]
+  ],
+  [
+   21775,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_list_end, spu_task_3E057CE7_spu_func_00014ED8, 16);"
+   ]
+  ],
+  [
+   21781,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_track_new, spu_task_3E057CE7_spu_func_00014EE8, 8);"
+   ]
+  ],
+  [
+   21813,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_list_agent, spu_task_3E057CE7_spu_func_00014F60, 8);"
+   ]
+  ],
+  [
+   21977,
+   [
+    "        SPU_NPRE(ctx, 0x15180);"
+   ]
+  ],
+  [
+   21978,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   21989,
+   [
+    "        SPU_NPRE(ctx, 0x151B0);"
+   ]
+  ],
+  [
+   21990,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22066,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_track_end, spu_task_3E057CE7_spu_func_000152C8, 8);"
+   ]
+  ],
+  [
+   22187,
+   [
+    "        SPU_NPRE(ctx, 0x15480);"
+   ]
+  ],
+  [
+   22188,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22260,
+   [
+    "        SPU_NPRE(ctx, 0x15568);"
+   ]
+  ],
+  [
+   22261,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22336,
+   [
+    "        SPU_NPRE(ctx, 0x1565C);"
+   ]
+  ],
+  [
+   22337,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22386,
+   [
+    "        SPU_NPRE(ctx, 0x156F0);"
+   ]
+  ],
+  [
+   22387,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22499,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_track_child, spu_task_3E057CE7_spu_func_00015880, 4);"
+   ]
+  ],
+  [
+   22784,
+   [
+    "        SPU_NPRE(ctx, 0x15C5C);"
+   ]
+  ],
+  [
+   22785,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22889,
+   [
+    "        SPU_NPRE(ctx, 0x15DA0);"
+   ]
+  ],
+  [
+   22890,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22922,
+   [
+    "        SPU_NPRE(ctx, 0x15E18);"
+   ]
+  ],
+  [
+   22923,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22939,
+   [
+    "        SPU_NPRE(ctx, 0x15E5C);"
+   ]
+  ],
+  [
+   22940,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   22986,
+   [
+    "        SPU_NPRE(ctx, 0x15EF8);"
+   ]
+  ],
+  [
+   22987,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23142,
+   [
+    "        SPU_NPRE(ctx, 0x16120);"
+   ]
+  ],
+  [
+   23143,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23164,
+   [
+    "        SPU_NPRE(ctx, 0x16178);"
+   ]
+  ],
+  [
+   23165,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23337,
+   [
+    "        SPU_NPRE(ctx, 0x163E8);"
+   ]
+  ],
+  [
+   23338,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23359,
+   [
+    "        SPU_NPRE(ctx, 0x16440);"
+   ]
+  ],
+  [
+   23360,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23425,
+   [
+    "        SPU_NPRE(ctx, 0x16528);"
+   ]
+  ],
+  [
+   23426,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23472,
+   [
+    "        SPU_NPRE(ctx, 0x165D8);"
+   ]
+  ],
+  [
+   23473,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23498,
+   [
+    "        SPU_NPRE(ctx, 0x16628);"
+   ]
+  ],
+  [
+   23499,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23522,
+   [
+    "        SPU_NPRE(ctx, 0x16688);"
+   ]
+  ],
+  [
+   23523,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23618,
+   [
+    "        SPU_NPRE(ctx, 0x167F8);"
+   ]
+  ],
+  [
+   23619,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23694,
+   [
+    "        SPU_NPRE(ctx, 0x16900);"
+   ]
+  ],
+  [
+   23695,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23718,
+   [
+    "        SPU_NPRE(ctx, 0x16960);"
+   ]
+  ],
+  [
+   23719,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23876,
+   [
+    "        SPU_NPRE(ctx, 0x16BA0);"
+   ]
+  ],
+  [
+   23877,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   23893,
+   [
+    "        SPU_NPRE(ctx, 0x16BE4);"
+   ]
+  ],
+  [
+   23894,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24081,
+   [
+    "        SPU_NPRE(ctx, 0x16E80);"
+   ]
+  ],
+  [
+   24082,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24101,
+   [
+    "        SPU_NPRE(ctx, 0x16ED0);"
+   ]
+  ],
+  [
+   24102,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24162,
+   [
+    "        SPU_NPRE(ctx, 0x16F94);"
+   ]
+  ],
+  [
+   24163,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24201,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_track_children, spu_task_3E057CE7_spu_func_00017008, 4);"
+   ]
+  ],
+  [
+   24510,
+   [
+    "        SPU_NPRE(ctx, 0x17448);"
+   ]
+  ],
+  [
+   24511,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24574,
+   [
+    "        SPU_NPRE(ctx, 0x17518);"
+   ]
+  ],
+  [
+   24575,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24592,
+   [
+    "        SPU_NPRE(ctx, 0x17550);"
+   ]
+  ],
+  [
+   24593,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24699,
+   [
+    "        SPU_NPRE(ctx, 0x176A8);"
+   ]
+  ],
+  [
+   24700,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24734,
+   [
+    "        SPU_NPRE(ctx, 0x17728);"
+   ]
+  ],
+  [
+   24735,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24758,
+   [
+    "        SPU_NPRE(ctx, 0x17778);"
+   ]
+  ],
+  [
+   24759,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24779,
+   [
+    "        SPU_NPRE(ctx, 0x177BC);"
+   ]
+  ],
+  [
+   24780,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24821,
+   [
+    "        SPU_NPRE(ctx, 0x17858);"
+   ]
+  ],
+  [
+   24822,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24845,
+   [
+    "        SPU_NPRE(ctx, 0x178A8);"
+   ]
+  ],
+  [
+   24846,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   24871,
+   [
+    "        SPU_NPRE(ctx, 0x17900);"
+   ]
+  ],
+  [
+   24872,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25157,
+   [
+    "        SPU_NPRE(ctx, 0x17D04);"
+   ]
+  ],
+  [
+   25158,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25185,
+   [
+    "        SPU_NPRE(ctx, 0x17D64);"
+   ]
+  ],
+  [
+   25186,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25216,
+   [
+    "        SPU_NPRE(ctx, 0x17DD0);"
+   ]
+  ],
+  [
+   25217,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25282,
+   [
+    "        SPU_NPRE(ctx, 0x17EB8);"
+   ]
+  ],
+  [
+   25283,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25320,
+   [
+    "        SPU_NPRE(ctx, 0x17F28);"
+   ]
+  ],
+  [
+   25321,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25346,
+   [
+    "        SPU_NPRE(ctx, 0x17F90);"
+   ]
+  ],
+  [
+   25347,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25373,
+   [
+    "        SPU_NPRE(ctx, 0x17FEC);"
+   ]
+  ],
+  [
+   25374,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25471,
+   [
+    "        SPU_NPRE(ctx, 0x18154);"
+   ]
+  ],
+  [
+   25472,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25631,
+   [
+    "        SPU_NPRE(ctx, 0x18358);"
+   ]
+  ],
+  [
+   25632,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25655,
+   [
+    "        SPU_NPRE(ctx, 0x183A8);"
+   ]
+  ],
+  [
+   25656,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25685,
+   [
+    "        SPU_NPRE(ctx, 0x18410);"
+   ]
+  ],
+  [
+   25686,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25849,
+   [
+    "        SPU_NPRE(ctx, 0x18668);"
+   ]
+  ],
+  [
+   25850,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25873,
+   [
+    "        SPU_NPRE(ctx, 0x186B8);"
+   ]
+  ],
+  [
+   25874,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   25898,
+   [
+    "        SPU_NPRE(ctx, 0x186FC);"
+   ]
+  ],
+  [
+   25899,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   26047,
+   [
+    "        SPU_NPRE(ctx, 0x18928);"
+   ]
+  ],
+  [
+   26048,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   26092,
+   [
+    "        SPU_NPRE(ctx, 0x189B4);"
+   ]
+  ],
+  [
+   26093,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   26120,
+   [
+    "        SPU_NPRE(ctx, 0x18A14);"
+   ]
+  ],
+  [
+   26121,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   26151,
+   [
+    "        SPU_NPRE(ctx, 0x18A80);"
+   ]
+  ],
+  [
+   26152,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   26209,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_agent_convex, spu_task_3E057CE7_spu_func_00018B28, 1);"
+   ]
+  ],
+  [
+   26235,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_convex_end, spu_task_3E057CE7_spu_func_00018B88, 16);"
+   ]
+  ],
+  [
+   26364,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_convex_end, spu_task_3E057CE7_spu_func_00018D60, 16);"
+   ]
+  ],
+  [
+   26368,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_convex_new, spu_task_3E057CE7_spu_func_00018D68, 16);"
+   ]
+  ],
+  [
+   26457,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_convex_ask, spu_task_3E057CE7_spu_func_00018EA8, 16);"
+   ]
+  ],
+  [
+   26604,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_convex_agent, spu_task_3E057CE7_spu_func_000190D8, 16);"
+   ]
+  ],
+  [
+   28463,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_deep, spu_task_3E057CE7_spu_func_0001A9A8, 2);"
+   ]
+  ],
+  [
+   29241,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_distance, spu_task_3E057CE7_spu_func_0001B370, 16);"
+   ]
+  ],
+  [
+   30404,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_closest, spu_task_3E057CE7_spu_func_0001C370, 16);"
+   ]
+  ],
+  [
+   30598,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_first_points, spu_task_3E057CE7_spu_func_0001C640, 16);"
+   ]
+  ],
+  [
+   30827,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_first_triangle, spu_task_3E057CE7_spu_func_0001C9C8, 16);"
+   ]
+  ],
+  [
+   31282,
+   [
+    "        SPU_NPRE(ctx, 0x1D038);"
+   ]
+  ],
+  [
+   31283,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   31384,
+   [
+    "        SPU_NPRE(ctx, 0x1D198);"
+   ]
+  ],
+  [
+   31385,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   31550,
+   [
+    "        SPU_NPRE(ctx, 0x1D3E4);"
+   ]
+  ],
+  [
+   31551,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   32180,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_impact, spu_task_3E057CE7_spu_func_0001DC78, 8);"
+   ]
+  ],
+  [
+   32731,
+   [
+    "        SPU_NPRE(ctx, 0x1E4B0);"
+   ]
+  ],
+  [
+   32732,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   32761,
+   [
+    "        SPU_NPRE(ctx, 0x1E528);"
+   ]
+  ],
+  [
+   32762,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   33411,
+   [
+    "        SPU_NPRE(ctx, 0x1EDD4);"
+   ]
+  ],
+  [
+   33412,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   33423,
+   [
+    "        SPU_NPRE(ctx, 0x1EE04);"
+   ]
+  ],
+  [
+   33424,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   33589,
+   [
+    "        SPU_NPRE(ctx, 0x1F068);"
+   ]
+  ],
+  [
+   33590,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   33619,
+   [
+    "        SPU_NPRE(ctx, 0x1F0E0);"
+   ]
+  ],
+  [
+   33620,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   33758,
+   [
+    "        SPU_NPRE(ctx, 0x1F2F0);"
+   ]
+  ],
+  [
+   33759,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   33969,
+   [
+    "        SPU_NPRE(ctx, 0x1F5D8);"
+   ]
+  ],
+  [
+   33970,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   34617,
+   [
+    "        SPU_NPRE(ctx, 0x1FE20);"
+   ]
+  ],
+  [
+   34618,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   34694,
+   [
+    "        SPU_NPRE(ctx, 0x1FF2C);"
+   ]
+  ],
+  [
+   34695,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   35393,
+   [
+    "        SPU_NPRE(ctx, 0x207FC);"
+   ]
+  ],
+  [
+   35394,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   35430,
+   [
+    "        SPU_NPRE(ctx, 0x20870);"
+   ]
+  ],
+  [
+   35431,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   35460,
+   [
+    "        SPU_NPRE(ctx, 0x208C8);"
+   ]
+  ],
+  [
+   35461,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   35735,
+   [
+    "        SPU_NPRE(ctx, 0x20C98);"
+   ]
+  ],
+  [
+   35736,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   39269,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mopp, spu_task_3E057CE7_spu_func_00023CC8, 32);"
+   ]
+  ],
+  [
+   40420,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_mopp_query, spu_task_3E057CE7_spu_func_00024D50, 32);"
+   ]
+  ],
+  [
+   40596,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_overlap_pairs\r, spu_task_3E057CE7_spu_func_00024FE8, 8);"
+   ]
+  ],
+  [
+   41128,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_holder_of, spu_task_3E057CE7_spu_func_000256A8, 32);"
+   ]
+  ],
+  [
+   41184,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_tree_box, spu_task_3E057CE7_spu_func_00025760, 32);"
+   ]
+  ],
+  [
+   41401,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hkc, hk_event_out, spu_task_3E057CE7_spu_func_00025A10, 1);"
+   ]
+  ]
+ ],
+ "spu_task_A93FC5F2/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\""
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_NTASK(ctx, g_nat_hka, hk_main);"
+   ]
+  ],
+  [
+   742,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_ragdoll_job, spu_task_A93FC5F2_spu_func_00003958, 1);"
+   ]
+  ],
+  [
+   3322,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_blend_job, spu_task_A93FC5F2_spu_func_00005D50, 1);"
+   ]
+  ],
+  [
+   4766,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_jobs_all, spu_task_A93FC5F2_spu_func_00006FC0, 1);"
+   ]
+  ],
+  [
+   5000,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_task_run, spu_task_A93FC5F2_spu_func_00007298, 1);"
+   ]
+  ],
+  [
+   5081,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_add_floats, spu_task_A93FC5F2_spu_func_000073C0, 16);"
+   ]
+  ],
+  [
+   5318,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_last_track, spu_task_A93FC5F2_spu_func_000076C0, 16);"
+   ]
+  ],
+  [
+   5411,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_add_top, spu_task_A93FC5F2_spu_func_000077C0, 16);"
+   ]
+  ],
+  [
+   5597,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_add, spu_task_A93FC5F2_spu_func_00007A70, 4);"
+   ]
+  ],
+  [
+   6075,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_way, spu_task_A93FC5F2_spu_func_00008090, 4);"
+   ]
+  ],
+  [
+   6164,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_to_model, spu_task_A93FC5F2_spu_func_000081C8, 4);"
+   ]
+  ],
+  [
+   6272,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_keep_length, spu_task_A93FC5F2_spu_func_00008350, 4);"
+   ]
+  ],
+  [
+   6492,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_to_local, spu_task_A93FC5F2_spu_func_00008630, 4);"
+   ]
+  ],
+  [
+   6677,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_pose_local, spu_task_A93FC5F2_spu_func_000088C0, 4);"
+   ]
+  ],
+  [
+   7071,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_model_set, spu_task_A93FC5F2_spu_func_00008E38, 16);"
+   ]
+  ],
+  [
+   7085,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_model_get, spu_task_A93FC5F2_spu_func_00008E68, 16);"
+   ]
+  ],
+  [
+   7099,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_map, spu_task_A93FC5F2_spu_func_00008E98, 4);"
+   ]
+  ],
+  [
+   9076,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_sample_mirrored, spu_task_A93FC5F2_spu_func_0000A9D0, 16);"
+   ]
+  ],
+  [
+   10960,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_sample, spu_task_A93FC5F2_spu_func_0000C308, 4);"
+   ]
+  ],
+  [
+   12594,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_count_sphere, spu_task_A93FC5F2_spu_func_0000D8B8, 8);"
+   ]
+  ],
+  [
+   12599,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_job_pop, spu_task_A93FC5F2_spu_func_0000D8C0, 8);"
+   ]
+  ],
+  [
+   12887,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_take_apart, spu_task_A93FC5F2_spu_func_0000DCA0, 16);"
+   ]
+  ],
+  [
+   12923,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_take_apart, spu_task_A93FC5F2_spu_func_0000DD28, 16);"
+   ]
+  ],
+  [
+   12933,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_settle, spu_task_A93FC5F2_spu_func_0000DD48, 4);"
+   ]
+  ],
+  [
+   13255,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_quaternion, spu_task_A93FC5F2_spu_func_0000E1D0, 16);"
+   ]
+  ],
+  [
+   13448,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_between, spu_task_A93FC5F2_spu_func_0000E4A8, 16);"
+   ]
+  ],
+  [
+   13753,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_turned, spu_task_A93FC5F2_spu_func_0000E8E0, 4);"
+   ]
+  ],
+  [
+   13772,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_point, spu_task_A93FC5F2_spu_func_0000E920, 16);"
+   ]
+  ],
+  [
+   14178,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_heap_flush, spu_task_A93FC5F2_spu_func_0000EF18, 4);"
+   ]
+  ],
+  [
+   14599,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_heap_free, spu_task_A93FC5F2_spu_func_0000F4B0, 4);"
+   ]
+  ],
+  [
+   14677,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_heap_more, spu_task_A93FC5F2_spu_func_0000F5B8, 4);"
+   ]
+  ],
+  [
+   15023,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_heap_alloc, spu_task_A93FC5F2_spu_func_0000FA30, 4);"
+   ]
+  ],
+  [
+   15340,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_notes_begin, spu_task_A93FC5F2_spu_func_0000FE20, 4);"
+   ]
+  ],
+  [
+   15428,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_notes_end, spu_task_A93FC5F2_spu_func_0000FF48, 4);"
+   ]
+  ],
+  [
+   15462,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_fetch_wait, spu_task_A93FC5F2_spu_func_0000FFB8, 4);"
+   ]
+  ],
+  [
+   15484,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_store_wait, spu_task_A93FC5F2_spu_func_00010008, 4);"
+   ]
+  ],
+  [
+   15506,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_store_wait, spu_task_A93FC5F2_spu_func_00010058, 4);"
+   ]
+  ],
+  [
+   15528,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_fetch_long, spu_task_A93FC5F2_spu_func_000100A8, 16);"
+   ]
+  ],
+  [
+   15563,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_queue_end, spu_task_A93FC5F2_spu_func_00010118, 4);"
+   ]
+  ],
+  [
+   15665,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_queue_out, spu_task_A93FC5F2_spu_func_00010238, 4);"
+   ]
+  ],
+  [
+   15693,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_queue_in, spu_task_A93FC5F2_spu_func_000102A0, 4);"
+   ]
+  ],
+  [
+   15740,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_job_next, spu_task_A93FC5F2_spu_func_00010350, 4);"
+   ]
+  ],
+  [
+   15790,
+   [
+    "        SPU_NPRE(ctx, 0x1040C);"
+   ]
+  ],
+  [
+   15791,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   15901,
+   [
+    "        SPU_NPRE(ctx, 0x1057C);"
+   ]
+  ],
+  [
+   15902,
+   [
+    "        SPU_NPOST(ctx);"
+   ]
+  ],
+  [
+   16629,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_up, spu_task_A93FC5F2_spu_func_00010E80, 4);"
+   ]
+  ],
+  [
+   16744,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_down, spu_task_A93FC5F2_spu_func_00010FF8, 4);"
+   ]
+  ],
+  [
+   17052,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_columns, spu_task_A93FC5F2_spu_func_00011418, 4);"
+   ]
+  ],
+  [
+   17138,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_ragdoll, spu_task_A93FC5F2_spu_func_00011548, 4);"
+   ]
+  ],
+  [
+   17350,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_ragdoll_from, spu_task_A93FC5F2_spu_func_00011828, 4);"
+   ]
+  ],
+  [
+   17490,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_drive_to, spu_task_A93FC5F2_spu_func_00011A28, 16);"
+   ]
+  ],
+  [
+   17688,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, an_keyframe, spu_task_A93FC5F2_spu_func_00011CE8, 4);"
+   ]
+  ],
+  [
+   18516,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_lock_it, spu_task_A93FC5F2_spu_func_000128C8, 4);"
+   ]
+  ],
+  [
+   18648,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_unlock_it, spu_task_A93FC5F2_spu_func_00012A98, 4);"
+   ]
+  ],
+  [
+   20817,
+   [
+    "        SPU_NLEAF(ctx, g_nat_hka, hk_event_out, spu_task_A93FC5F2_spu_func_00014818, 4);"
+   ]
+  ]
+ ],
+ "spu_0000_at_00F5A500/spu_recomp.c": [
+  [
+   3,
+   [
+    "#include \"../../runtime/spu/spu_nj_hk.h\""
+   ]
+  ],
+  [
+   48,
+   [
+    "        SPU_NTASK(ctx, g_nat_bink, bk_task);"
+   ]
+  ],
+  [
+   741,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_fill_h, spu_0000_at_00F5A500_spu_func_000038C8, 37);"
+   ]
+  ],
+  [
+   2212,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_numbers, spu_0000_at_00F5A500_spu_func_00004B48, 37);"
+   ]
+  ],
+  [
+   2575,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_kinds, spu_0000_at_00F5A500_spu_func_00004FF8, 37);"
+   ]
+  ],
+  [
+   3370,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_steps, spu_0000_at_00F5A500_spu_func_00005A38, 37);"
+   ]
+  ],
+  [
+   13424,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_frame, spu_0000_at_00F5A500_spu_func_0000E700, 1);"
+   ]
+  ],
+  [
+   14860,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_block, spu_0000_at_00F5A500_spu_func_0000FB60, 37);"
+   ]
+  ],
+  [
+   14877,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_block_twice, spu_0000_at_00F5A500_spu_func_0000FB88, 37);"
+   ]
+  ],
+  [
+   15316,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_block_add, spu_0000_at_00F5A500_spu_func_000101F8, 37);"
+   ]
+  ],
+  [
+   17212,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_coefs, spu_0000_at_00F5A500_spu_func_000120A8, 37);"
+   ]
+  ],
+  [
+   19300,
+   [
+    "        SPU_NLEAF(ctx, g_nat_bink, bk_sound, spu_0000_at_00F5A500_spu_func_00013CA8, 1);"
    ]
   ]
  ]
