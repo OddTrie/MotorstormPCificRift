@@ -167,7 +167,8 @@ int spu_nat_init(spu_nat* r)
     char k[32]; snprintf(k, sizeof k, "SPU_%s", r->name);
     const char* e = getenv(k);
     if (!e || !*e) e = getenv("SPU_NATIVE");
-    int m = (e && *e) ? atoi(e) : 1;
+    /* MIXER is off unless asked for: it loses streams, so sounds go missing (GitHub #42). SPU_MIXER=1 turns it on. */
+    int m = (e && *e) ? atoi(e) : strcmp(r->name, "MIXER") != 0;
     if (m < 0 || m > 3) m = 1;
     if (m != 1) fprintf(stderr, "[spu-nat] %s mode %d\n", r->name, m);
     return r->mode = m;
