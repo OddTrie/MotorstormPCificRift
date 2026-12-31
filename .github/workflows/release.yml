@@ -1,0 +1,117 @@
+# Builds the four release files on GitHub and puts them in a DRAFT release: nobody sees it (and the
+# update check does not find it) until it is published by hand on the Releases page.
+#
+# Actions > Release > Run workflow: pick the branch and type the version. The version in
+# CMakeLists.txt has to be the same. MotorStormLauncher.exe is shipped as committed: after a change
+# in src/launcher, build and commit it first.
+#
+# The Epic Online Services SDK and eos.ini are not in the repository. They come from the zip of
+# the latest published release, which has both.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, for example 0.1.19"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  compile:
+    # The game itself cannot be built here (it needs the disc). This only finds compile errors in
+    # the runtime, ps3recomp.
+    name: Compile the runtime
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile
+        shell: cmd
+        run: |
+          call tools\vsenv.cmd || exit /b 1
+          cmake -S ps3recomp -B "%RUNNER_TEMP%\rt" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "-DCMAKE_C_FLAGS=/arch:AVX2 /clang:-mfma" "-DCMAKE_CXX_FLAGS=/EHsc /arch:AVX2 /clang:-mfma" || exit /b 1
+          cmake --build "%RUNNER_TEMP%\rt" --target ps3recomp_runtime || exit /b 1
+
+  package:
+    name: Package and draft
+    needs: compile
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "'$env:VERSION' is not a version like 0.1.19" }
+          $in = [regex]::Match([IO.File]::ReadAllText("$PWD\CMakeLists.txt"), '(?m)^\s+VERSION (\d+\.\d+\.\d+)').Groups[1].Value
+          if ($in -ne $env:VERSION) { throw "CMakeLists.txt says $in, not $env:VERSION. Change it and commit first." }
+          $tags = @(gh release list --limit 200 --json tagName --jq '.[].tagName')
+          if ($LASTEXITCODE) { throw "Could not list the releases" }
+          if ($tags -contains "v$env:VERSION") { throw "There is a release or draft v$env:VERSION already." }
+
+      - name: Get the EOS SDK and eos.ini from the latest release
+        run: |
+          $old = "$env:RUNNER_TEMP\old"
+          gh release download --pattern '*-windows-x64.zip' --dir "$env:RUNNER_TEMP\zip"
+          if ($LASTEXITCODE) { throw "Downloading the latest release failed" }
+          Expand-Archive (Get-ChildItem "$env:RUNNER_TEMP\zip\*.zip" | Select-Object -First 1).FullName $old
+          Copy-Item "$old\third_party\eos-sdk" (Join-Path (Split-Path $PWD) "EOS") -Recurse
+          New-Item -ItemType Directory -Force build | Out-Null
+          Copy-Item "$old\eos.ini" build\eos.ini
+
+      - name: Windows line endings for the Windows scripts
+        run: |
+          git ls-files '*.cmd' '*.bat' '*.ps1' | ForEach-Object {
+              $p = Join-Path $PWD $_; $b = [IO.File]::ReadAllBytes($p); $l = [Text.Encoding]::Latin1
+              [IO.File]::WriteAllBytes($p, $l.GetBytes(($l.GetString($b) -replace "`r?`n", "`r`n")))
+          }
+
+      - name: Inno Setup 6
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+              choco install innosetup --version 6.2.2 -y --no-progress
+              if ($LASTEXITCODE) { throw "Installing Inno Setup failed" }
+          }
+
+      - name: Package
+        run: |
+          foreach ($s in "windows\package_windows.ps1", "linux\package_linux.ps1") {
+              powershell -NoProfile -ExecutionPolicy Bypass -File "installer\$s" -Version $env:VERSION
+              if ($LASTEXITCODE) { throw "$s failed" }
+          }
+
+      - name: Compare with the latest release
+        run: |
+          function Files($d) { $d = (Resolve-Path $d).Path; Get-ChildItem $d -Recurse -File | ForEach-Object { $_.FullName.Substring($d.Length + 1) } }
+          $diff = Compare-Object @(Files "$env:RUNNER_TEMP\old") @(Files installer\out\portable\windows)
+          $gone = @($diff | Where-Object SideIndicator -eq '<=' | ForEach-Object InputObject)
+          $new = @($diff | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject)
+          @("### Files compared with the latest release", "", "Gone ($($gone.Count)):", '```') + $gone +
+              @('```', "New ($($new.Count)):", '```') + $new + @('```') | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($gone) { Write-Host "::warning::$($gone.Count) file(s) of the latest release are not in this one. Check the summary before publishing." }
+
+      - name: Make the draft release
+        run: |
+          $f = @(Get-ChildItem "installer\dist\MotorStormPR-$env:VERSION-*" | ForEach-Object FullName)
+          if ($f.Count -ne 4) { throw "Expected 4 files, found $($f.Count)" }
+          gh release create "v$env:VERSION" $f --draft --target $env:GITHUB_SHA --title "v$env:VERSION" --notes "Write the notes here before publishing."
+          if ($LASTEXITCODE) { throw "Making the draft failed" }
